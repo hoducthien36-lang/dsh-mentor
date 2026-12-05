@@ -41,8 +41,8 @@
         "zh-cn": "导师模式（Mentor）· 思维导图任务督导"
       },
       "description": {
-        "en": "Clean-room, zero-dependency task supervision & independent verification plugin for DeepSeek Harness with an Apple-style interactive Mind-Map UI, DAG plan review, real diff audit, mutation testing, and Git Worktree isolation.",
-        "zh-cn": "面向 DeepSeek Harness 的洁净室、零外部依赖任务督导与独立审查插件：内置苹果风交互式思维导图面板、DAG 计划审查、前置硬检查、真实 Diff 审计、变异测试防空洞、卡死熔断与 Git Worktree 物理隔离。"
+        "en": "Clean-room, zero-dependency self-driving task supervision & verification plugin for DeepSeek Harness: Apple-style Mind-Map UI, Human-Attention Inbox, Fast-First Triage, ARBITER Zero-FS Counterexample Probe Sandbox, Never-Again Rule Compiler, 1-Turn Inline Review, Review-ROI Governor, and Git Worktree Airlock.",
+        "zh-cn": "面向 DeepSeek Harness 的洁净室、零外部依赖自驱动任务督导与独立审查插件：内置苹果风交互式思维导图与待人拍板收件箱、快审分诊与乐观计划审计、ARBITER 零文件系统反例沙箱、「错一次永不再犯」规则编译器、1-Turn 内联审阅、Review-ROI 预算治理与 Git Worktree 物理隔离合并气闸。"
       },
       "icon": "./icon.svg",
       "author": "hoducthien36-lang",
@@ -69,6 +69,18 @@
         "sortKeys": {}
       },
       "versions": [
+        {
+          "version": "2.4.1",
+          "publishTimestamp": 1796466840,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/hoducthien36-lang/dsh-mentor.git",
+            "commit": "3bce8f6a7c1cb9bfadca3a07bc1f8ba59ed4fd60"
+          },
+          "engines": {
+            "dsh": ">=0.2.1"
+          }
+        },
         {
           "version": "1.0.0",
           "publishTimestamp": 1795769535,
