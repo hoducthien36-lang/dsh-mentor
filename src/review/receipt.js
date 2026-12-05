@@ -63,7 +63,9 @@ export function buildVerificationReceipt(task, options = {}) {
   let totalRemoved = 0;
   const undeclaredSet = new Set();
   const outsideSet = new Set();
+  const tamperBlocks = [];
   const tamperWarnings = [];
+  const securityBlocks = Array.isArray(task.securityBlocks) ? task.securityBlocks : [];
   let hasAnyDiffAudit = false;
   let usedNonGitMode = false;
   let hadTruncatedDiff = false;
@@ -87,6 +89,9 @@ export function buildVerificationReceipt(task, options = {}) {
     }
     for (const u of Array.isArray(audit.undeclaredFiles) ? audit.undeclaredFiles : []) undeclaredSet.add(u);
     for (const o of Array.isArray(audit.outsideWritePaths) ? audit.outsideWritePaths : []) outsideSet.add(o);
+    for (const b of Array.isArray(audit.tamperScan?.blocks) ? audit.tamperScan.blocks : []) {
+      tamperBlocks.push({ stageId: sid, ...b });
+    }
     for (const w of Array.isArray(audit.tamperScan?.warnings) ? audit.tamperScan.warnings : []) {
       tamperWarnings.push({ stageId: sid, ...w });
     }
@@ -150,8 +155,14 @@ export function buildVerificationReceipt(task, options = {}) {
   if (outsideSet.size > 0) {
     unverified.push(`存在超出声明 writePaths 写域的真实改动文件：${[...outsideSet].slice(0, 10).join("、")}。`);
   }
+  if (tamperBlocks.length > 0) {
+    unverified.push(`防改测试/Trojan 扫描触发 ${tamperBlocks.length} 条硬拦截，请复核历史阻断原因与最终修复。`);
+  }
+  if (securityBlocks.length > 0) {
+    unverified.push(`零信任策略与污点守卫触发 ${securityBlocks.length} 条运行时硬拦截（含 TFA / 危险命令 / 写域越界）。`);
+  }
   if (tamperWarnings.length > 0) {
-    unverified.push(`防改测试扫描产出 ${tamperWarnings.length} 条软告警（如断言弱化/跳过标记），请人工确认属合法变更。`);
+    unverified.push(`防改测试扫描产出 ${tamperWarnings.length} 条软告警（如断言弱化/跳过标记/AI 粘贴重复），请人工确认属合法变更。`);
   }
   if (openBlocking.length > 0 || openAdvisory.length > 0) {
     unverified.push(`仍有未关闭整改项：blocking ${openBlocking.length} 条、advisory ${openAdvisory.length} 条。`);
@@ -174,7 +185,7 @@ export function buildVerificationReceipt(task, options = {}) {
     `- **目标**：${mdEscapeInline(task.objective)}`,
     `- **状态**：\`${task.phase}\` · 计划 \`v${task.planVersion ?? 0}\` · 严格度 \`${rigorTier}\` · 阶段通过 \`${acceptedStages}/${stages.length}\` · 总返工 \`${totalReworks}\` 次`,
     `- **宿主真实改动**：${hasAnyDiffAudit ? `${allChanged.length} 个文件（\`+${totalAdded} / -${totalRemoved}\` 行）` : "无记录"}${undeclaredSet.size ? ` · ⚠ 未声明 ${undeclaredSet.size} 个` : ""}${outsideSet.size ? ` · ⚠ 越写域 ${outsideSet.size} 个` : ""}`,
-    `- **防改测试扫描**：${tamperWarnings.length === 0 ? "通过（0 硬拦截 / 0 软告警）" : `0 硬拦截 / ${tamperWarnings.length} 软告警`}`,
+    `- **防改测试扫描**：${tamperBlocks.length === 0 && tamperWarnings.length === 0 ? "通过（0 硬拦截 / 0 软告警）" : `${tamperBlocks.length} 硬拦截 / ${tamperWarnings.length} 软告警`}${securityBlocks.length ? ` · 运行时策略硬拦截 ${securityBlocks.length} 次` : ""}`,
     `- **独立审查记录**：共 ${reviews.length} 轮（人工放行 ${waivedReviews.length} 轮），未关闭问题 blocking ${openBlocking.length} / advisory ${openAdvisory.length}`,
     "",
   ];
@@ -229,7 +240,9 @@ export function buildVerificationReceipt(task, options = {}) {
     totalRemovedLines: totalRemoved,
     undeclaredFiles: [...undeclaredSet],
     outsideWritePaths: [...outsideSet],
+    tamperBlocksCount: tamperBlocks.length,
     tamperWarningsCount: tamperWarnings.length,
+    securityBlocksCount: securityBlocks.length,
     stageRows,
     unverified,
     markdown: mdLines.join("\n"),

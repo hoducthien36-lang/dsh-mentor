@@ -21,6 +21,7 @@ export const ERR = Object.freeze({
   STAGE_DUP: "E_STAGE_DUP",
   WRITEPATH_CONFLICT: "E_WRITEPATH_CONFLICT",
   EMPTY_PLAN: "E_EMPTY_PLAN",
+  PLAN_INVALID: "E_PLAN_INVALID",
   PLAN_CITATION_SCOPE: "E_PLAN_CITATION_SCOPE",
   // 阶段验收
   DEP_NOT_READY: "E_DEP_NOT_READY",
@@ -77,6 +78,7 @@ export const ERR = Object.freeze({
   WORKSPACE_REQUIRED: "E_WORKSPACE_REQUIRED",
   TASK_MISMATCH: "E_TASK_MISMATCH",
   TASK_EXISTS: "E_TASK_EXISTS",
+  INVALID_INPUT: "E_INVALID_INPUT",
   // 兜底
   INTERNAL: "E_INTERNAL",
 });
@@ -108,6 +110,7 @@ export const FAILURE_GUIDANCE = Object.freeze({
   [ERR.ILLEGAL_TRANSITION]: { recovery: "correct-input", retryable: false },
   [ERR.TASK_MISMATCH]: { recovery: "correct-input", retryable: false },
   [ERR.TASK_EXISTS]: { recovery: "correct-input", retryable: false },
+  [ERR.INVALID_INPUT]: { recovery: "correct-input", retryable: false },
   [ERR.WORKSPACE_REQUIRED]: { recovery: "correct-input", retryable: false },
   [ERR.NO_TASK]: { recovery: "correct-input", retryable: false },
   [ERR.STAGE_UNKNOWN]: { recovery: "correct-input", retryable: false },
@@ -116,6 +119,7 @@ export const FAILURE_GUIDANCE = Object.freeze({
   [ERR.EVIDENCE_OUTSIDE]: { recovery: "correct-input", retryable: false },
   [ERR.EVIDENCE_UNKNOWN]: { recovery: "correct-input", retryable: false },
   [ERR.PRECHECK_FAILED]: { recovery: "correct-input", retryable: false },
+  [ERR.PLAN_INVALID]: { recovery: "correct-input", retryable: false },
   [ERR.CHECKS_REQUIRED]: { recovery: "correct-input", retryable: false },
   [ERR.REVIEW_COVERAGE]: { recovery: "correct-input", retryable: false },
   [ERR.REVIEW_VERDICT]: { recovery: "correct-input", retryable: false },

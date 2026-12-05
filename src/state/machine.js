@@ -108,6 +108,7 @@ export const NODE_RUN_STATUS = Object.freeze({
   PENDING: "pending", // 等主轴执行
   RUNNING: "running", // 并行派发中（worker 未回）
   AWAITING_INTEGRATION: "awaiting-integration", // worker 全回，等主轴做集成检查
+  PROVISIONAL: "provisional", // v2.1 M3 (H2.1)：确定性门禁绿灯并已合入影子树，异步 Show 审查在途
   REPORTED: "reported", // 已上报证据，待审查
   REWORK: "rework", // 审查打回
   ACCEPTED: "accepted", // 审查通过
@@ -279,6 +280,18 @@ export function checkCompletionReadiness(task) {
     unmet.push({
       code: ERR.BLOCKING_FINDING_OPEN,
       message: `仍有 ${openBlocking.length} 条 blocking finding 未关闭`,
+    });
+  }
+
+  // v2.1 M3 (H2.2)：严禁在存在在途异步审查（queued/running）或 provisional 节点时提前结单
+  const pendingReviews = (task.reviewJobs ?? []).filter(
+    (j) => j && j.planVersion === task.planVersion && ["queued", "running"].includes(j.status),
+  );
+  const provisionalRuns = (task.nodeRuns ?? []).filter((r) => r && r.status === NODE_RUN_STATUS.PROVISIONAL);
+  if (pendingReviews.length > 0 || provisionalRuns.length > 0) {
+    unmet.push({
+      code: "unmet_async_review_pending",
+      message: `仍有 ${pendingReviews.length} 个在途异步审查 / ${provisionalRuns.length} 个待定（provisional）阶段尚未落定`,
     });
   }
 

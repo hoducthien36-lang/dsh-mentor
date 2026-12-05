@@ -9,6 +9,8 @@
  * （起会话在 s3 接线层，用 ctx.agents.create）。
  */
 
+import { globMatchesPath } from "../runtime/lessons.js";
+
 /** 上限硬边界：配置只能落在 [1,16]，1..16 之外一律拒收 */
 export const MIN_PARALLEL = 1;
 export const MAX_PARALLEL = 16;
@@ -70,7 +72,17 @@ export function normalizeMaxParallel(value) {
   return value;
 }
 
-/** 判断两个相对路径是否互相覆盖（相等、或一方是另一方的目录前缀） */
+function staticGlobPrefix(pat) {
+  const segs = String(pat ?? "").split("/");
+  const out = [];
+  for (const s of segs) {
+    if (!s || s.includes("*") || s.includes("?")) break;
+    out.push(s);
+  }
+  return out.join("/");
+}
+
+/** 判断两个相对路径是否互相覆盖（相等、目录前缀、或含 * / ? 通配符的写域重叠） */
 export function pathsOverlap(a, b) {
   const norm = (value) => {
     const parts = String(value ?? "").replace(/\\/gu, "/").split("/");
@@ -91,6 +103,26 @@ export function pathsOverlap(a, b) {
   // 非空路径规范化为根（如 .、./、src/..）代表整个工作区。
   if (pa.length === 0 || pb.length === 0) return true;
   if (pa === pb) return true;
+  const aIsGlob = pa.includes("*") || pa.includes("?");
+  const bIsGlob = pb.includes("*") || pb.includes("?");
+  if (aIsGlob || bIsGlob) {
+    if (aIsGlob && !bIsGlob) {
+      if (globMatchesPath(pa, pb)) return true;
+      const pre = staticGlobPrefix(pa);
+      // 字面量目录是 glob 静态前缀的祖先（如 pb="src", pa="src/*.js"）时必然重叠
+      return !pre || pre === pb || pre.startsWith(`${pb}/`);
+    }
+    if (bIsGlob && !aIsGlob) {
+      if (globMatchesPath(pb, pa)) return true;
+      const pre = staticGlobPrefix(pb);
+      return !pre || pre === pa || pre.startsWith(`${pa}/`);
+    }
+    // 两者均为 glob：静态目录前缀为空或互相覆盖时保守判重叠
+    const preA = staticGlobPrefix(pa);
+    const preB = staticGlobPrefix(pb);
+    if (!preA || !preB) return true;
+    return preA === preB || preA.startsWith(`${preB}/`) || preB.startsWith(`${preA}/`);
+  }
   return pa.startsWith(`${pb}/`) || pb.startsWith(`${pa}/`);
 }
 

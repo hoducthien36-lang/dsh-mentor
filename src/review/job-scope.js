@@ -10,7 +10,7 @@ export function latestReviewJob(task, job) {
 export function isRetryableReview(task, job) {
   if (job.status !== "failed" || job.planVersion !== task.planVersion || latestReviewJob(task, job)?.id !== job.id) return false;
   if (job.kind === "stage") {
-    return (task.nodeRuns ?? []).some(run => run.stageId === job.stageId && run.attempt === job.attempt && run.status === "reported");
+    return (task.nodeRuns ?? []).some(run => run.stageId === job.stageId && run.attempt === job.attempt && (run.status === "reported" || run.status === "provisional"));
   }
   return task.pendingCheckpoint?.kind === job.kind;
 }

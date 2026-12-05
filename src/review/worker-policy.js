@@ -41,10 +41,18 @@ export const WORKER_FORBIDDEN_SAMPLES = Object.freeze([
   "wait_agent",
 ]);
 
+/** worker 仅允许调用的 4 个 mentor_* 工具白名单（与 worker-runtime.js 严格一致） */
+export const WORKER_ALLOWED_MENTOR_TOOLS = Object.freeze([
+  "mentor_task_status",
+  "mentor_team_context",
+  "mentor_team_note",
+  "mentor_team_deliver",
+]);
+
 /**
  * 判断 worker 调用某个工具是否越界。
  *
- * 规则：命中危险族 → 越界；其余（read/glob/grep/write/edit 以及未知只读类）→ 放行。
+ * 规则：mentor_* 仅放行显式白名单；命中危险族 → 越界；其余（read/glob/grep/write/edit 以及未知只读类）→ 放行。
  * 写域不在这里判——write/edit 的目标路径由 restrictMentorChild 的 writeGuard 负责。
  *
  * @param {unknown} name 工具名
@@ -54,7 +62,7 @@ export function isForbiddenWorkerTool(name) {
   if (typeof name !== "string") return false;
   const value = name.trim();
   if (value.length === 0) return false;
-  if (value.startsWith("mentor_")) return false;
+  if (value.startsWith("mentor_")) return !WORKER_ALLOWED_MENTOR_TOOLS.includes(value);
   return WORKER_FORBIDDEN_PATTERNS.some((pattern) => pattern.test(value));
 }
 
@@ -144,11 +152,14 @@ export function startWorkerWatchdog({
     }
     return null;
   };
+  // 定时器后台轮询兜底吞掉已销毁会话的瞬态异常，防止未捕获异常拖垮宿主进程；直接调 tick() 保持原异常语义
+  const safeTick = () => { try { return tick(); } catch { return null; } };
 
   if (typeof setIntervalImpl === "function") {
-    timer = setIntervalImpl(tick, intervalMs);
+    timer = setIntervalImpl(safeTick, intervalMs);
   } else if (typeof setInterval === "function") {
-    timer = setInterval(tick, intervalMs);
+    timer = setInterval(safeTick, intervalMs);
+    timer?.unref?.();
   }
 
   return { tick, stop, isStopped: () => stopped };

@@ -38,10 +38,10 @@ export function amendedRuns(task, stages, criteria, planVersion) {
       keptStages.push(run.stageId);
       const old = run.reports.at(-1);
       const report = {...old, id:"rep_"+randomUUID(), planVersion, at:Date.now(),
-        carriedFrom:{reportId:old.id, planVersion:old.planVersion, reviewId:approvals.get(run.stageId)}};
+        carriedFrom:{reportId:old.id, planVersion:old.carriedFrom?.planVersion ?? old.planVersion, reviewId:approvals.get(run.stageId)}};
       return {...run, recheck:null, reports:[...run.reports, report]};
     }
-    if (!["reported","accepted","running","awaiting-integration"].includes(run.status)) return {...run, recheck:null};
+    if (!["reported","accepted","provisional","running","awaiting-integration"].includes(run.status)) return {...run, recheck:null};
     resetStages.push(run.stageId);
     return {...run, status:"rework", attempt:(run.attempt??0)+1, recheck:null, batchId:null,
       workerSessionId:null, workerStatus:null, failedReason:null};

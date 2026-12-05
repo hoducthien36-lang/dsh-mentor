@@ -116,9 +116,16 @@ export function computeNextStep(task) {
     const runs=task.nodeRuns??[];
     if(runs.some(r=>r.status==="awaiting-integration"))return {code:"INTEGRATE",text:"并行工作已返回，主会话需要核对汇总成果后提交阶段证据。",allowedActions:["mentor_stage_report","mentor_task_continue","mentor_task_pause","mentor_task_clear"]};
     const ready=readyNodes(task.stages??[],runs);
+    const hasProvisional=runs.some(r=>r.status==="provisional");
     if(!ready.length&&pending.length)return {code:"REVIEW_IN_PROGRESS",text:"独立审查正在进行，可在审查页查看输出。",allowedActions:["mentor_task_pause","mentor_task_clear"]};
     if(!ready.length&&runs.some(r=>r.status==="running"))return {code:"WORK_IN_PROGRESS",text:"阶段执行中，可在智能体页查看当前活动。",allowedActions:["mentor_task_pause","mentor_task_clear"]};
-    if(task.stages?.length&&task.stages.every(s=>runs.some(r=>r.stageId===s.id&&r.status==="accepted")))return {code:"READY_TO_COMPLETE",text:"所有阶段已通过，请提交整体交付证据并请求独立整体验收。",allowedActions:["mentor_completion_request","mentor_task_continue","mentor_task_pause","mentor_task_clear"]};
+    const openBlocking = (task.findings ?? []).filter(f => f && f.severity === "blocking" && f.status !== "closed");
+    if(!pending.length&&!hasProvisional&&![PHASES.PLANNING,PHASES.AWAITING_APPROVAL].includes(task.phase)&&task.stages?.length&&task.stages.every(s=>runs.some(r=>r.stageId===s.id&&r.status==="accepted"))){
+      if(openBlocking.length){
+        return {code:"OPEN_BLOCKING_FINDINGS",text:`所有阶段虽已通过，但仍有 ${openBlocking.length} 条未闭环阻断项（如整体验收修订或 SARIF 阻断），请先响应修复或关闭后再请求整体验收。`,allowedActions:["mentor_finding_respond","mentor_plan_amend","mentor_rework_stage","mentor_task_pause","mentor_task_clear"]};
+      }
+      return {code:"READY_TO_COMPLETE",text:"所有阶段已通过，请提交整体交付证据并请求独立整体验收。",allowedActions:["mentor_completion_request","mentor_task_continue","mentor_task_pause","mentor_task_clear"]};
+    }
   }
   switch (task.phase) {
     case PHASES.ARCHIVED:
@@ -178,29 +185,35 @@ export function computeNextStep(task) {
       };
     }
     case PHASES.REVIEWING: {
-      // 2026-11-04 修（真机反馈「看不到进度」）：原来不管审查结果如何，
-      // reviewing 一律回「已提交审查，等待裁决」。但 pass 之后节点已 accepted、
-      // phase 仍故意留在 reviewing（completion 要求 reviewing），于是状态条一直
-      // 显示「导师审查中」，而实际上该继续推下一个节点或直接请求完成。
-      // 现在按「最近裁决 + 就绪节点」给出真实下一步。
+      // 2026-11-04 修（真机反馈「看不到进度」）：按「最近裁决 + 就绪节点」给出真实下一步。
+      // v2.1 M1 修（消除兄弟阶段误堵）：即使有其他阶段正在审查（last 未更新或非 pass），
+      // 只要 DAG 中仍有独立的 readyNodes，就必须放行推进兄弟阶段，绝不因为一个阶段在审而锁死全图。
       const last = (task.reviews ?? []).at(-1);
-      const ready = readyNodes(task.stages ?? [], task.nodeRuns ?? []);
+      const runs = task.nodeRuns ?? [];
+      const ready = readyNodes(task.stages ?? [], runs);
+      const pendingJobs = (task.reviewJobs ?? []).filter(
+        (j) => j.planVersion === task.planVersion && ["queued", "running"].includes(j.status),
+      );
+      const hasProvisional = runs.some((r) => r && r.status === "provisional");
 
-      if (last && last.verdict === "pass") {
-        if (ready.length > 0) {
-          return {
-            code: "REVIEW_PASSED",
-            text: `最近一次审查通过。可以继续推进：${ready.join("、")}。执行后用 mentor_stage_report 上报证据。`,
-            allowedActions: [
-              "mentor_stage_report",
-              "mentor_plan_amend",
-              "mentor_task_pause",
-              "mentor_task_clear",
-            ],
-          };
-        }
+      if (ready.length > 0) {
+        const passed = Boolean(last && last.verdict === "pass");
+        return {
+          code: passed ? "REVIEW_PASSED" : "EXECUTE",
+          text: passed
+            ? `最近一次审查通过。可以继续推进：${ready.join("、")}。执行后用 mentor_stage_report 上报证据。`
+            : `可以并行推进独立就绪节点：${ready.join("、")}（其他在途审查将异步完成）。执行后用 mentor_stage_report 上报证据。`,
+          allowedActions: [
+            "mentor_stage_report",
+            "mentor_plan_amend",
+            "mentor_task_pause",
+            "mentor_task_clear",
+          ],
+        };
+      }
 
-        const accepted = (task.nodeRuns ?? []).filter((r) => r && r.status === "accepted").length;
+      if (last && last.verdict === "pass" && !pendingJobs.length && !hasProvisional) {
+        const accepted = runs.filter((r) => r && r.status === "accepted").length;
         const total = (task.stages ?? []).length;
         if (total > 0 && accepted === total) {
           return {

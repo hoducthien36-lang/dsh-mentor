@@ -12,8 +12,13 @@ export const MAX_AUTO_RECHECKS_PER_PLAN = 3;
 
 function sameWorkspaceFile(root, a, b) {
   if (typeof a !== "string" || typeof b !== "string") return false;
-  if (root) return path.relative(path.resolve(root, a), path.resolve(root, b)) === "";
-  return pathsOverlap(a, b) && pathsOverlap(b, a) && a.replace(/\\/gu, "/") === b.replace(/\\/gu, "/");
+  if (typeof root === "string" && root.trim()) {
+    return path.relative(path.resolve(root, a), path.resolve(root, b)) === "";
+  }
+  const na = a.replace(/\\/gu, "/").replace(/^\.\//u, "");
+  const nb = b.replace(/\\/gu, "/").replace(/^\.\//u, "");
+  if (process.platform === "win32") return na.toLowerCase() === nb.toLowerCase();
+  return na === nb;
 }
 
 function denialMatches(expectedError, message, denial) {
@@ -54,7 +59,7 @@ export function captureReceipts(events, criteria, sessionId, root) {
     const message = (m.content ?? []).filter(c => c.type === "text").map(c => c.text).join("\n");
     for (const {id: criterionId, observe} of wanted) {
       if (receipts.has(criterionId) || observe.tool !== call.name || observe.outcome !== (m.isError ? "error" : "success")) continue;
-      if (observe.target && (typeof target !== "string" || path.relative(path.resolve(root, observe.target), path.resolve(root, target)) !== "")) continue;
+      if (observe.target && !sameWorkspaceFile(root, observe.target, target)) continue;
       const denial = m.isError ? workerDenial(message) : null;
       if (observe.errorCode && denial?.code !== observe.errorCode) continue;
       if (observe.errorContains && !message.includes(observe.errorContains)) continue;
@@ -96,6 +101,7 @@ export function captureMainReceipts(task, args, sid, events) {
     }
     const ids = new Set(args.receiptCallIds);
     const matched = list.filter(e => e.time >= run.startedAt && (
+      e.type === "request/header" ||
       (e.type === "tool/call" && ids.has(e.data?.callId)) ||
       (e.type === "tool/result" && ids.has(e.data?.message?.toolCallId ?? e.data?.message?.source?.callId))
     ));
@@ -124,8 +130,9 @@ export function captureMainReceipts(task, args, sid, events) {
   if (!Number.isFinite(windowStart)) return undefined;
 
   const usedCallIds = new Set(
-    (run?.reports ?? [])
-      .filter(r => r.planVersion === task.planVersion)
+    (task.nodeRuns ?? [])
+      .flatMap(nr => (nr?.reports ?? []))
+      .filter(r => r && r.planVersion === task.planVersion)
       .flatMap(r => (r.bindings ?? []).map(b => b.receipt?.callId).filter(Boolean)),
   );
   const scopedEvents = list.filter(e => {
@@ -157,7 +164,7 @@ export function collectBindings(task, params, verified, read, root, mainReceipts
     const file = {file:ref.file, textSha256:files.get(ref.file)};
     if (ref.scope !== "file") {
       if (!lines.has(ref.file)) {
-        const text=read(path.resolve(root,ref.file));
+        const text=read(root ? path.resolve(root,ref.file) : ref.file);
         if (digest(text)!==file.textSha256) invalid("绑定期间文件发生变化，请重新提交",{file:ref.file});
         lines.set(ref.file,text.split(/\r?\n/));
       }
@@ -203,14 +210,19 @@ export function changedBindings(bindings, root, read = file => readEvidenceText(
   for (const {criterionId,file} of bindings ?? []) {
     if (!file) continue;
     if (!cache.has(file.file)) {
-      try { const text=read(path.resolve(root,file.file)); cache.set(file.file,{hash:digest(text),lines:text.split(/\r?\n/)}); }
-      catch { cache.set(file.file,null); }
+      try {
+        const targetPath = typeof root === "string" && root.trim() ? path.resolve(root, file.file) : file.file;
+        const text = read(targetPath);
+        cache.set(file.file, { hash: digest(text), lines: text.split(/\r?\n/) });
+      } catch {
+        cache.set(file.file, null);
+      }
     }
     const content=cache.get(file.file);
     if (content?.hash === file.textSha256) continue;
     if (content && file.lineSha256) {
       if (content.lines[file.line-1] !== undefined && digest(content.lines[file.line-1]) === file.lineSha256) continue;
-      const matches=content.lines.filter(line => line.includes(file.snippet) && digest(line) === file.lineSha256);
+      const matches=content.lines.filter(line => (!file.snippet || line.includes(file.snippet)) && digest(line) === file.lineSha256);
       if (matches.length === 1) continue;
     }
     stale.add(criterionId);
@@ -218,18 +230,27 @@ export function changedBindings(bindings, root, read = file => readEvidenceText(
   return [...stale];
 }
 
-function isSupersededByDependent(task, stageId, fileRel) {
+function isSupersededByDependent(task, stageId, fileRel, read, cache) {
   const dependents = collectDependents(task.stages ?? [], stageId);
   if (!dependents.size) return false;
+  const diskHash = cache?.get(fileRel)?.hash ?? null;
+  if (!diskHash) return false;
   for (const depStage of task.stages ?? []) {
     if (!dependents.has(depStage.id)) continue;
     if (!(depStage.writePaths ?? []).some(wp => pathsOverlap(wp, fileRel))) continue;
     const depRun = (task.nodeRuns ?? []).find(r => r.stageId === depStage.id && r.status === "accepted");
     const depReport = depRun?.reports?.at(-1);
     if (!depReport || depReport.planVersion !== task.planVersion) continue;
-    const matchedFile = (depReport.evidenceFiles ?? []).some(f => sameWorkspaceFile(task.workspaceRoot, f.file, fileRel));
-    const matchedBinding = (depReport.bindings ?? []).some(b => b.file && sameWorkspaceFile(task.workspaceRoot, b.file.file, fileRel));
-    if (matchedFile || matchedBinding) return true;
+    const matchedFile = (depReport.evidenceFiles ?? []).find(f => sameWorkspaceFile(task.workspaceRoot, f.file, fileRel));
+    const matchedBinding = (depReport.bindings ?? []).find(b => b.file && sameWorkspaceFile(task.workspaceRoot, b.file.file, fileRel))?.file;
+    if (!matchedFile && !matchedBinding) continue;
+    const depSha = matchedFile?.textSha256 ?? matchedBinding?.textSha256 ?? null;
+    // 满足以下任一条件才视为被下游合法接管，避免吞掉“下游验收后篡改上游绑定行”的静默攻击：
+    // 1) 磁盘整文件哈希与下游验收快照完全一致（验收后零变动）；
+    // 2) 下游最新 owner 自身也已命中 changedBindings 漂移（交给最新 owner 报告，不重复报上游）。
+    if (depSha && depSha === diskHash) return true;
+    const depBindingsForFile = (depReport.bindings ?? []).filter(b => b.file && sameWorkspaceFile(task.workspaceRoot, b.file.file, fileRel));
+    if (depBindingsForFile.length > 0 && changedBindings(depBindingsForFile, task.workspaceRoot, read, cache).length > 0) return true;
   }
   return false;
 }
@@ -237,7 +258,7 @@ function isSupersededByDependent(task, stageId, fileRel) {
 export function evidenceImpact(task, stageId, { read, fingerprint = false, acceptedOnly = false } = {}) {
   const cache = new Map(), changes = [];
   for (const run of task.nodeRuns ?? []) {
-    if (stageId && run.stageId !== stageId || !["accepted","reported"].includes(run.status)) continue;
+    if (stageId && run.stageId !== stageId || !["accepted","provisional","reported"].includes(run.status)) continue;
     if (acceptedOnly && run.status !== "accepted") continue;
     const report=run.reports?.at(-1);
     if (!report?.bindings?.length) continue;
@@ -251,7 +272,7 @@ export function evidenceImpact(task, stageId, { read, fingerprint = false, accep
           return boundFiles.some(({ file }) => {
             const diskHash = cache.get(file.file)?.hash ?? null;
             if (diskHash === file.textSha256) return false;
-            return !isSupersededByDependent(task, run.stageId, file.file);
+            return !isSupersededByDependent(task, run.stageId, file.file, read, cache);
           });
         })
       : rawIds;
@@ -303,21 +324,25 @@ export function recheckScope(task, changes) {
   const affected = [], retainedStages = [];
   for (const run of task.nodeRuns ?? []) {
     if (run.status !== "accepted") continue;
-    const report = run.reports.at(-1);
+    const report = run.reports?.at(-1);
     const stageId = run.stageId;
     if (!changed.has(stageId) && !downstream.has(stageId)) {
-      retainedStages.push({stageId, reportId:report?.id});
+      retainedStages.push({stageId, reportId:report?.id ?? null});
       continue;
     }
-    const stage = task.stages.find(s => s.id === stageId);
-    const review = task.reviews.findLast(r => r.scope?.stageId === stageId && r.scope?.attempt === run.attempt &&
-      (r.scope?.planVersion == null || r.scope.planVersion === task.planVersion) &&
-      r.verdict === "pass" && !r.selfReviewed);
-    const retainedCriterionIds = stage.criterionIds.filter(id => review && !downstream.has(stageId) &&
-      !changed.get(stageId)?.criterionIds.includes(id) && report.bindings?.some(b => b.criterionId === id) &&
+    const stage = (task.stages ?? []).find(s => s && s.id === stageId);
+    const stageCriteriaIds = Array.isArray(stage?.criterionIds) ? stage.criterionIds : [];
+    // v2.1 M3 (H4.1)：严禁从 deterministic-gates（Ship）阶段继承 retainedCriterionIds，只认真实独立 LLM 审查
+    const review = run.verifiedBy === "deterministic-gates"
+      ? null
+      : (task.reviews ?? []).findLast(r => r?.scope?.stageId === stageId && r.scope?.attempt === run.attempt &&
+          (r.scope?.planVersion == null || r.scope.planVersion === task.planVersion) &&
+          r.verdict === "pass" && !r.selfReviewed);
+    const retainedCriterionIds = stageCriteriaIds.filter(id => review && !downstream.has(stageId) &&
+      !changed.get(stageId)?.criterionIds.includes(id) && report?.bindings?.some(b => b.criterionId === id) &&
       review.checks?.some(c => c.status === "passed" && c.criterionIds?.includes(id)));
-    affected.push({stageId, attempt:run.attempt+1, priorReportId:report.id, reviewId:review?.id,
-      criterionIds:stage.criterionIds.filter(id => !retainedCriterionIds.includes(id)), retainedCriterionIds,
+    affected.push({stageId, attempt:run.attempt+1, priorReportId:report?.id ?? null, reviewId:review?.id,
+      criterionIds:stageCriteriaIds.filter(id => !retainedCriterionIds.includes(id)), retainedCriterionIds,
       reason:changed.has(stageId) ? "所引用的文件证据变化" : "依赖阶段需要重新验收"});
   }
   return {affected, dependentStageIds:[...downstream], retainedStages};

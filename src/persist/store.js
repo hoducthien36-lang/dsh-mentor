@@ -13,8 +13,13 @@ import path from "node:path";
 
 import { ERR, MentorError } from "../errors.js";
 
+const WIN_RETRYABLE_RENAME_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
+const RENAME_BACKOFF_MS = [10, 25, 50, 100, 200];
+
+const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
+
 /**
- * 原子写入任意可序列化对象为 JSON。
+ * 原子写入任意可序列化对象为 JSON（v2.2 M2：UUID 临时文件名防同毫秒碰撞 + Windows EPERM/EBUSY 指数退避重试）。
  *
  * @param {string} filePath 目标文件绝对路径
  * @param {unknown} data
@@ -23,7 +28,7 @@ export async function atomicWriteJson(filePath, data) {
   const dir = path.dirname(filePath);
   await fs.mkdir(dir, { recursive: true });
 
-  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  const tmp = `${filePath}.${process.pid}.${Date.now()}.${randomUUID().slice(0, 8)}.tmp`;
   const text = `${JSON.stringify(data, null, 2)}\n`;
 
   let handle;
@@ -32,17 +37,39 @@ export async function atomicWriteJson(filePath, data) {
     await handle.writeFile(text, "utf8");
     // 落盘后再改名，保证 rename 之后读到的是完整内容
     await handle.sync();
+  } catch (err) {
+    if (handle) { try { await handle.close(); } catch {} handle = null; }
+    await fs.rm(tmp, { force: true }).catch(() => {});
+    throw err;
   } finally {
-    if (handle) await handle.close();
+    if (handle) {
+      try {
+        await handle.close();
+      } catch (closeErr) {
+        await fs.rm(tmp, { force: true }).catch(() => {});
+        throw closeErr;
+      }
+    }
   }
 
-  try {
-    await fs.rename(tmp, filePath);
-  } catch (err) {
-    // rename 失败要清掉临时文件，避免堆积
-    await fs.rm(tmp, { force: true });
-    throw err;
+  const retryOnWin = process.platform === "win32";
+  let lastErr = null;
+  for (let attempt = 0; attempt <= RENAME_BACKOFF_MS.length; attempt += 1) {
+    try {
+      await fs.rename(tmp, filePath);
+      return;
+    } catch (err) {
+      lastErr = err;
+      if (retryOnWin && attempt < RENAME_BACKOFF_MS.length && WIN_RETRYABLE_RENAME_CODES.has(err?.code)) {
+        await sleepMs(RENAME_BACKOFF_MS[attempt]);
+        continue;
+      }
+      break;
+    }
   }
+  // rename 失败要清掉临时文件，避免堆积
+  await fs.rm(tmp, { force: true }).catch(() => {});
+  throw lastErr;
 }
 
 /**
@@ -126,6 +153,13 @@ export async function writeState(filePath, state, options = {}) {
   const { expectedRevision } = options;
   if (expectedRevision !== undefined) {
     const current = await readState(filePath);
+    if (current.corrupt) {
+      throw new MentorError(
+        ERR.STATE_CORRUPT,
+        `目标状态文件已损坏，拒绝在未隔离前静默覆写：${current.reason ?? "corrupt JSON"}`,
+        { filePath, reason: current.reason ?? null },
+      );
+    }
     const currentRevision = current.state ? current.state.revision : 0;
     if (currentRevision !== expectedRevision) {
       throw new MentorError(

@@ -17,6 +17,7 @@ import { isUtf8 } from "node:buffer";
 
 import { EVIDENCE_PREVIEW_BYTES, isSensitivePath } from "./evidence-reader.js";
 import { ERR, MentorError, assertOrThrow } from "../errors.js";
+import { parseHashlineAnchor, verifyHashlineAnchor } from "../runtime/hashline.js";
 
 /**
  * 本模块使用的错误码（SPEC §3 已登记）。
@@ -63,11 +64,16 @@ export function normalizeEvidence(items) {
       return {file, scope:"file"};
     }
     const snippet = typeof item.snippet === "string" ? item.snippet : "";
+    const anchor = typeof item.anchor === "string" ? item.anchor.trim() : "";
     const line = item.line;
 
     if (file.length === 0) missing.push("file");
     if (line !== undefined && (!Number.isInteger(line) || line < 1)) missing.push("line");
-    if (snippet.trim().length === 0) missing.push("snippet");
+    if (anchor) {
+      if (!parseHashlineAnchor(anchor)) missing.push("anchor");
+    } else if (snippet.trim().length === 0) {
+      missing.push("snippet");
+    }
 
     assertOrThrow(
       missing.length === 0,
@@ -76,7 +82,12 @@ export function normalizeEvidence(items) {
       { index, missing },
     );
 
-    return { file, line, snippet };
+    return {
+      file,
+      line,
+      ...(anchor ? { anchor } : {}),
+      ...(snippet ? { snippet } : {}),
+    };
   });
 }
 
@@ -90,7 +101,8 @@ export function normalizeEvidence(items) {
 export function isOutsideRoot(root, file) {
   const abs = path.resolve(root, file);
   const rel = path.relative(root, abs);
-  return rel === ".." || rel.startsWith(".." + path.sep) || path.isAbsolute(rel);
+  return rel === ".." || rel.startsWith(".." + path.sep) || path.isAbsolute(rel) ||
+    (process.platform === "win32" && rel.includes(":"));
 }
 
 /** 去掉行首缩进空白，避免「缩进不同」被当成不命中 */
@@ -116,9 +128,10 @@ export function checkEvidenceSync(items, readSync, options = {}) {
   const misses = [];
   const verified = [];
   let hits = 0;
+  const fileKey = (p) => (process.platform === "win32" ? path.resolve(p).toLowerCase() : path.resolve(p));
   const sources = new Map();
   const evidenceFiles = new Map();
-  const wholeFiles = new Set(evidence.filter(ref => ref.scope === "file").map(ref => path.resolve(root ?? ".", ref.file)));
+  const wholeFiles = new Set(evidence.filter(ref => ref.scope === "file").map(ref => fileKey(path.resolve(root ?? ".", ref.file))));
 
   for (const item of evidence) {
     if (isSensitivePath(item.file)) {
@@ -131,10 +144,11 @@ export function checkEvidenceSync(items, readSync, options = {}) {
     }
 
     const filename = root ? path.resolve(root, item.file) : item.file;
-    let source = sources.get(filename);
+    const sourceKey = fileKey(filename);
+    let source = sources.get(sourceKey);
     try {
       if (!source) {
-        const whole = wholeFiles.has(path.resolve(filename));
+        const whole = wholeFiles.has(sourceKey);
         const raw = readSync(filename, whole ? EVIDENCE_PREVIEW_BYTES : undefined);
         if (whole && raw instanceof Uint8Array && !isUtf8(raw)) {
           throw new MentorError(CODE.EVIDENCE_MISMATCH, "全文登记需要有效的 UTF-8 文本");
@@ -145,7 +159,7 @@ export function checkEvidenceSync(items, readSync, options = {}) {
         }
         source = { lines: text.split(/\r?\n/u) };
         if (options.fingerprint || whole) source.sha256 = createHash("sha256").update(text, "utf8").digest("hex");
-        sources.set(filename, source);
+        sources.set(sourceKey, source);
       }
     } catch (err) {
       misses.push({
@@ -163,6 +177,18 @@ export function checkEvidenceSync(items, readSync, options = {}) {
       continue;
     }
     const { lines } = source;
+    // v2.0 M1: 支持 Hashline 2-char base36 行锚点直接核验（如 anchor: "42:k9"）
+    if (item.anchor) {
+      const av = verifyHashlineAnchor(lines, item.anchor, { window: 5, snippet: item.snippet || null });
+      if (!av.ok) {
+        misses.push({ ...item, reason: av.reason, nearby: av.nearby ?? null, actualAtLine: av.actualAtLine ?? null });
+        continue;
+      }
+      hits += 1;
+      verified.push({ ...item, line: av.matchedLine, matchedAt: av.matchedLine, anchor: av.anchor, anchorTier: av.tier });
+      if (source.sha256) evidenceFiles.set(item.file, { file: item.file, textSha256: source.sha256 });
+      continue;
+    }
     if (item.line > lines.length) {
       misses.push({ ...item, reason: "line-out-of-range", totalLines: lines.length });
       continue;
@@ -217,6 +243,7 @@ export async function checkEvidence(items, readFile, options = {}) {
   const cache = new Map();
   for (const item of evidence) {
     if (root && isOutsideRoot(root, item.file)) continue;
+    if (isSensitivePath(item.file)) continue;
     const abs = root ? path.resolve(root, item.file) : item.file;
     if (cache.has(abs)) continue;
     try {

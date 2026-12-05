@@ -20,8 +20,9 @@ export const WAKE_LOG_LIMIT = 20;
  * 为什么不是只用 stageId：同一阶段 `revise → 修 → 再报 → pass` 是两次不同结果，
  * 只按 stageId 去重会把 pass 吞掉；带 verdict 还能合并 reviewer 重试写下的同向裁决。
  */
-export function wakeKey({ stageId, attempt, verdict } = {}) {
-  return `${String(stageId ?? "")}/${String(attempt ?? "")}/${String(verdict ?? "")}`;
+export function wakeKey({ stageId, attempt, verdict, planVersion } = {}) {
+  const base = `${String(stageId ?? "")}/${String(attempt ?? "")}/${String(verdict ?? "")}`;
+  return Number.isInteger(planVersion) ? `v${planVersion}/${base}` : base;
 }
 
 /** 统计未关闭的 finding，按严重度分开 */
@@ -49,8 +50,8 @@ export function countOpenFindings(task) {
  * @returns {{wake:boolean, reason:string, key:string}}
  */
 export function shouldWake(task, options = {}) {
-  const { stageId, attempt, verdict } = options;
-  const key = wakeKey({ stageId, attempt, verdict });
+  const { stageId, attempt, verdict, planVersion } = options;
+  const key = wakeKey({ stageId, attempt, verdict, planVersion });
 
   const valid =
     typeof stageId === "string" && stageId.length > 0 &&

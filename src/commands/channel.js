@@ -166,6 +166,16 @@ export function formatStatus(store) {
 
   const unresolved = payload.unresolved ?? { total: 0, blocking: 0 };
   lines.push(`未解决整改：共 ${unresolved.total}，blocking ${unresolved.blocking}`);
+  if (payload.v21) {
+    const effBits = [];
+    if (payload.v21.efficiencyProfile) effBits.push(`档位=${payload.v21.efficiencyProfile}`);
+    if (payload.v21.riskTier) effBits.push(`轨道=${payload.v21.riskTier}`);
+    if (payload.v21.metrics?.summaryText) effBits.push(payload.v21.metrics.summaryText);
+    if (payload.v21.trustBattery) {
+      effBits.push(`信任=${payload.v21.trustBattery.level}% (预算 ${payload.v21.trustBattery.errorBudgetRemaining}/${payload.v21.trustBattery.maxErrorBudget})`);
+    }
+    if (effBits.length > 0) lines.push(`效率：${effBits.join(" · ")}`);
+  }
   lines.push(`下一步：${payload.nextStep?.text ?? "未知"}`);
   return lines.join("\n");
 }

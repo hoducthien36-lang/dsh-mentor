@@ -113,6 +113,9 @@ export function reviewerHint(report) {
   if (r.maxWidth > 1) {
     return `并行度：${r.nodeCount} 节点 / ${r.serialRounds} 轮 / 最大宽度 ${r.maxWidth}（存在并行轮次）。`;
   }
+  if (r.nodeCount === 2) {
+    return "并行度：2 节点 / 2 轮（小规模因果串行，无需为凑并行强行拆细）。";
+  }
   return `并行度：${r.nodeCount} 节点 / ${r.serialRounds} 轮 / 最大宽度 1（完全串行）——请要求作者说明为何不能拆并行。`;
 }
 
@@ -152,4 +155,104 @@ export function recommendParallelBatch(stages, readyNodeIds, runningNodeIds = []
   }
   return { stageIds: selected.map((stage) => stage.id), activeCount: active.length,
     maxParallel: limit, availableSlots: Math.max(0, limit - active.length) };
+}
+
+const CONTRACT_PATH_RE = /(?:^|\/)(?:types?|contracts?|schemas?|interfaces?|constants?|rpc|index\.[cm]?[jt]sx?|machine\.js|errors\.js|package\.json)(?:\/|$|\.)/iu;
+
+/**
+ * v2.1 M2 + H5.1：契约先行 BuildPlan（对齐 NP-Bench Algorithm 1 + Co-Coder Hub 隔离 + STALE 130-Token 契约卡）。
+ *
+ * 1. 自动识别修改公共接口/类型/Schema/Hub 文件的阶段，固定编入串行 Wave 0（契约锁）；
+ * 2. Wave 1+ 按写域互斥 + 并发甜点区封顶（<=4）贪心图着色分波；
+ * 3. 生成 ~130-Token 只读契约不变量卡片（contractCard），供 Wave 1+ 并行 Worker 消费且禁止修改 Wave 0 文件。
+ */
+export function buildContractPlan(stages, { maxParallel = 4, decomposability = null } = {}) {
+  const rawList = Array.isArray(stages) ? stages.filter((s) => s?.id) : [];
+  const safeCap = Math.max(1, Math.min(normalizeMaxParallel(maxParallel), 4));
+  const hubSet = new Set(Array.isArray(decomposability?.hubStages) ? decomposability.hubStages : []);
+
+  // P1-5：先按依赖拓扑排序，消除输入顺序对 Wave 0 分类的影响
+  const { waves: topoWaves, leftover: topoLeftover } = computeWaves(rawList);
+  const byId = new Map(rawList.map((s) => [s.id, s]));
+  const list = [...topoWaves.flat(), ...topoLeftover].map((id) => byId.get(id)).filter(Boolean);
+
+  // 构建耦合边集合（P1-5：coupledPairs 绝不安排在同一波次并发）
+  const coupledMap = new Map();
+  for (const pair of Array.isArray(decomposability?.coupledPairs) ? decomposability.coupledPairs : []) {
+    if (!Array.isArray(pair) || pair.length < 2) continue;
+    const [a, b] = pair;
+    if (!coupledMap.has(a)) coupledMap.set(a, new Set());
+    if (!coupledMap.has(b)) coupledMap.set(b, new Set());
+    coupledMap.get(a).add(b);
+    coupledMap.get(b).add(a);
+  }
+
+  const wave0Stages = [];
+  const wave0IdSet = new Set();
+  const restStages = [];
+  for (const s of list) {
+    const writes = Array.isArray(s.writePaths) ? s.writePaths : [];
+    const isContractStage = hubSet.has(s.id) ||
+      s.isContractWave === true ||
+      writes.some((p) => CONTRACT_PATH_RE.test(String(p).replace(/\\/gu, "/")));
+    const hasDepsOutsideWave0 = (s.dependsOn ?? []).some((d) => !wave0IdSet.has(d));
+    if (isContractStage && !hasDepsOutsideWave0 && list.length >= 2) {
+      wave0Stages.push(s);
+      wave0IdSet.add(s.id);
+    } else {
+      restStages.push(s);
+    }
+  }
+
+  // 若开启 Fail-Closed 且 decomposability 明确判定不可分解，则强制退回串行
+  const effectiveCap = decomposability && decomposability.decomposable === false ? 1 : safeCap;
+  const wave0Ids = wave0Stages.map((s) => s.id);
+  const wave0Files = [...new Set(wave0Stages.flatMap((s) => s.writePaths ?? []))];
+
+  const waves = [];
+  if (wave0Ids.length > 0) {
+    const w0Sched = executionWaves(wave0Stages, 1);
+    waves.push(...w0Sched.waves);
+  }
+  if (restStages.length > 0) {
+    // 遵守依赖 + 写域互斥 + coupledPairs 互斥 + Hub 阶段独立成波（禁止与任何兄弟并发）
+    const done = new Set(wave0Ids);
+    const remaining = [...restStages];
+    let guard = 0;
+    while (done.size < wave0Ids.length + restStages.length && guard <= restStages.length + 1) {
+      guard += 1;
+      const candidates = remaining.filter((s) => !done.has(s.id) && (s.dependsOn ?? []).every((d) => done.has(d)));
+      if (!candidates.length) break;
+      const selected = [];
+      for (const stage of candidates) {
+        if (selected.length >= effectiveCap) break;
+        const isHub = hubSet.has(stage.id);
+        if (isHub && selected.length > 0) continue;
+        if (selected.some((sel) => hubSet.has(sel.id))) break;
+        if (selected.some((sel) => coupledMap.get(stage.id)?.has(sel.id))) continue;
+        if (!findWriteConflicts([...selected, stage]).length) {
+          selected.push(stage);
+          if (isHub) break;
+        }
+      }
+      if (!selected.length) break;
+      waves.push(selected.map((s) => s.id));
+      for (const s of selected) done.add(s.id);
+    }
+  }
+
+  const maxWidth = waves.reduce((m, w) => Math.max(m, w.length), 0);
+  const contractCard = wave0Files.length > 0
+    ? `[Wave 0 锁定契约卡 · 仅只读消费，Wave 1+ 严禁修改] 锁定阶段：${wave0Ids.join(", ")}；锁定文件：${wave0Files.slice(0, 8).join(", ")}；不变量：所有并行 Worker 必须严格遵守 Wave 0 已导出的函数签名、数据结构与错误码，禁止擅自改写公共接口。`
+    : "";
+
+  return {
+    waves,
+    wave0StageIds: wave0Ids,
+    wave0LockedFiles: wave0Files,
+    maxWidth,
+    effectiveMaxParallel: effectiveCap,
+    contractCard,
+    autoParallelEligible: maxWidth >= 2 && (decomposability ? decomposability.decomposable !== false : true),
+  };
 }

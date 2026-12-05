@@ -198,7 +198,7 @@ export function validatePlan(plan) {
 
   // --- 必须有入口（至少一个无依赖的 stage） ---
   const hasEntry = stages.some(
-    (s) => !Array.isArray(s.dependsOn) || s.dependsOn.length === 0,
+    (s) => s && (!Array.isArray(s.dependsOn) || s.dependsOn.length === 0),
   );
   if (!hasEntry) {
     errors.push({
@@ -348,21 +348,37 @@ export function topoSort(stages) {
  * @param {Array} nodeRuns  形如 [{ stageId, attempt, status }]
  * @returns {string[]} 就绪 stage id（按计划原始顺序）
  */
-export function readyNodes(stages, nodeRuns) {
+export function readyNodes(stages, nodeRuns, { allowProvisional = false } = {}) {
   const accepted = new Set(
     (nodeRuns ?? [])
       .filter((r) => r && r.status === "accepted")
       .map((r) => r.stageId),
   );
+  const provisional = allowProvisional
+    ? new Set(
+        (nodeRuns ?? [])
+          .filter((r) => r && r.status === "provisional")
+          .map((r) => r.stageId),
+      )
+    : new Set();
+
+  // H6.1 深度=1 守卫：仅当某 provisional 节点自身的前置依赖已全部 accepted，才允许下游再前瞻 1 步
+  const byId = new Map((stages ?? []).filter((s) => s?.id).map((s) => [s.id, s]));
+  const depth1Provisional = new Set();
+  for (const pid of provisional) {
+    const pStage = byId.get(pid);
+    const pDeps = Array.isArray(pStage?.dependsOn) ? pStage.dependsOn : [];
+    if (pDeps.every((d) => accepted.has(d))) depth1Provisional.add(pid);
+  }
 
   const ready = [];
   for (const s of stages) {
     if (!s || !s.id) continue;
     const deps = Array.isArray(s.dependsOn) ? s.dependsOn : [];
-    // 就绪 = 依赖全部接受 且 自身尚未被接受（已做完的不再"可开始"）
+    // 就绪 = 依赖全部接受（或 depth-1 provisional）且 自身尚未被接受
     const run = (nodeRuns ?? []).find((r) => r && r.stageId === s.id);
     const available = !run || run.status === "pending" || run.status === "rework";
-    if (deps.every((d) => accepted.has(d)) && available) {
+    if (deps.every((d) => accepted.has(d) || depth1Provisional.has(d)) && available) {
       ready.push(s.id);
     }
   }
@@ -404,17 +420,30 @@ export function collectDependents(stages, rootId) {
 }
 
 /**
- * 提交某节点前的依赖闸门（SPEC §2.3）：
- * 依赖未全部 accepted 则抛 E_DEP_NOT_READY。
+ * 提交某节点前的依赖闸门（SPEC §2.3；v2.1 H2.2 支持可选 allowProvisional=true 用于深度=1 推测前瞻，结单永不启用）。
+ * 依赖未全部满足则抛 E_DEP_NOT_READY。
  */
-export function assertDependenciesReady(stage, nodeRuns) {
+export function assertDependenciesReady(stage, nodeRuns, { allowProvisional = false, stages = null } = {}) {
   const accepted = new Set(
     (nodeRuns ?? [])
       .filter((r) => r && r.status === "accepted")
       .map((r) => r.stageId),
   );
+  const stageById = Array.isArray(stages) ? new Map(stages.filter((s) => s?.id).map((s) => [s.id, s])) : null;
+  const isDepth1Provisional = (id) => {
+    if (!stageById) return true;
+    const st = stageById.get(id);
+    if (!st) return false;
+    const up = Array.isArray(st.dependsOn) ? st.dependsOn : [];
+    return up.every((d) => accepted.has(d));
+  };
+  const allowed = new Set(
+    (nodeRuns ?? [])
+      .filter((r) => r && (r.status === "accepted" || (allowProvisional && r.status === "provisional" && isDepth1Provisional(r.stageId))))
+      .map((r) => r.stageId),
+  );
   const deps = Array.isArray(stage?.dependsOn) ? stage.dependsOn : [];
-  const missing = deps.filter((d) => !accepted.has(d));
+  const missing = deps.filter((d) => !allowed.has(d));
   if (missing.length > 0) {
     throw new MentorError(
       ERR.DEP_NOT_READY,
@@ -422,6 +451,53 @@ export function assertDependenciesReady(stage, nodeRuns) {
       { stageId: stage.id, missing },
     );
   }
+}
+
+/**
+ * v2.1 M3 + H6.2：3 图全气闸污点闭包（超越 collectDependents，防止跨分支隐性污染）。
+ *
+ * 当推测阶段 stageId 判 revise 回滚时，联合计算三类受污染阶段并原子作废：
+ *   1. DAG 显式下游：collectDependents(task.stages, stageId)；
+ *   2. 证据读污点：任意阶段的报告 evidenceFiles/bindings 引用了 stageId 改动过的文件；
+ *   3. 4-Hop 反向导入污点：任意阶段的 writePaths 或 evidenceFiles 与 reverseImporters 相交。
+ */
+export function computeAirlockTaintClosure({ task, stageId, changedFiles = [], reverseImporters = [] } = {}) {
+  const norm = (p) => {
+    const clean = String(p ?? "").replace(/\\/gu, "/").replace(/^\.\//u, "");
+    return process.platform === "win32" ? clean.toLowerCase() : clean;
+  };
+  const tainted = collectDependents(task?.stages ?? [], stageId);
+  const changedList = [...new Set((changedFiles ?? []).map(norm).filter(Boolean))];
+  const revList = [...new Set((reverseImporters ?? []).map(norm).filter(Boolean))];
+  const changedSet = new Set(changedList);
+  const revSet = new Set(revList);
+
+  if (changedSet.size > 0 || revSet.size > 0) {
+    const stageById = new Map((task?.stages ?? []).map((s) => [s.id, s]));
+    for (const run of task?.nodeRuns ?? []) {
+      if (!run?.stageId || run.stageId === stageId || tainted.has(run.stageId)) continue;
+      const st = stageById.get(run.stageId);
+      const writes = (st?.writePaths ?? []).map(norm).filter(Boolean);
+      const evFiles = (run.reports ?? []).flatMap((rep) => [
+        ...(rep?.evidenceFiles ?? []).map((f) => norm(f?.file ?? f)),
+        ...(rep?.evidenceRefs ?? []).map((ref) => norm(ref?.file ?? ref)),
+        ...(rep?.bindings ?? []).map((b) => norm(b?.file?.file)),
+      ]).filter(Boolean);
+
+      const hitEvidenceRead = evFiles.some((f) => changedSet.has(f));
+      const hitImportTaint =
+        writes.some((w) => revSet.has(w) || revList.some((r) => pathsOverlap(w, r))) ||
+        evFiles.some((f) => revSet.has(f));
+      if (hitEvidenceRead || hitImportTaint) {
+        tainted.add(run.stageId);
+        for (const child of collectDependents(task?.stages ?? [], run.stageId)) {
+          tainted.add(child);
+        }
+      }
+    }
+  }
+  tainted.delete(stageId);
+  return tainted;
 }
 
 /**

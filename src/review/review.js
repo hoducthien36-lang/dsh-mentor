@@ -156,7 +156,7 @@ export function assertEvidenceRefs(task, evidenceIds, where = "evidenceIds") {
  * quotes/evidenceText 若同时给出，则做引文校验：任一条逐字找不到即抛
  * E_QUOTE_NOT_FOUND，details.missed 带未命中的原片段（不改写成近似）。
  */
-export function createFinding({ reviewId, stageId, severity, text, quotes, evidenceText, id, at }) {
+export function createFinding({ reviewId, stageId, severity, text, quotes, evidenceText, anchor, semiFormalTrace, refutationCheck, probeVerification, unverified, id, at }) {
   assertOrThrow(
     SEVERITIES.includes(severity),
     ERR.INTERNAL,
@@ -169,13 +169,15 @@ export function createFinding({ reviewId, stageId, severity, text, quotes, evide
     "finding 文本不能为空",
   );
 
-  const q = verifyQuotes(quotes, evidenceText);
-  assertOrThrow(
-    q.ok,
-    ERR.QUOTE_NOT_FOUND,
-    `finding 引文在被审证据中未命中：${q.missed.join(" / ")}`,
-    { missed: q.missed, checked: q.checked },
-  );
+  if (typeof evidenceText === "string") {
+    const q = verifyQuotes(quotes, evidenceText);
+    assertOrThrow(
+      q.ok,
+      ERR.QUOTE_NOT_FOUND,
+      `finding 引文在被审证据中未命中：${q.missed.join(" / ")}`,
+      { missed: q.missed, checked: q.checked },
+    );
+  }
 
   return {
     id: id ?? nextId("f"),
@@ -186,6 +188,11 @@ export function createFinding({ reviewId, stageId, severity, text, quotes, evide
     severity,
     text: text.trim(),
     quotes: Array.isArray(quotes) ? quotes.filter((x) => typeof x === "string" && x.trim()).map((x) => x.trim()) : [],
+    ...(typeof anchor === "string" && anchor.trim() ? { anchor: anchor.trim() } : {}),
+    ...(semiFormalTrace && typeof semiFormalTrace === "object" ? { semiFormalTrace } : {}),
+    ...(typeof refutationCheck === "string" && refutationCheck.trim() ? { refutationCheck: refutationCheck.trim() } : {}),
+    ...(probeVerification && typeof probeVerification === "object" ? { probeVerification } : {}),
+    ...(unverified === true ? { unverified: true } : {}),
     status: FINDING_STATUS.OPEN,
     responses: [],
     resolvedByReviewId: null,
@@ -219,6 +226,23 @@ export function prepareReviewFindings(task, { stageId, verdict, findings = [], e
           f.severity === severity && f.text?.trim() === text)
       : null;
     if (existing) referenced.add(existing.id); else fresh.push(item);
+  }
+  if (verdict === VERDICT.REVISE) {
+    const hasBlockingFresh = fresh.some((item) => {
+      const sev = typeof item === "string" ? SEVERITY.BLOCKING : (item?.severity ?? SEVERITY.BLOCKING);
+      return sev === SEVERITY.BLOCKING;
+    });
+    const hasBlockingReferenced = [...referenced].some((id) => {
+      const found = (task.findings ?? []).find((f) => f && f.id === id);
+      return !found || found.severity === SEVERITY.BLOCKING;
+    });
+    if ((fresh.length > 0 || referenced.size > 0) && !hasBlockingFresh && !hasBlockingReferenced) {
+      throw new MentorError(
+        ERR.REVIEW_VERDICT,
+        "revise 裁决必须至少包含一条 severity=\"blocking\" 的问题；若仅有 advisory 建议，请改判 verdict=\"pass\" 并附带 advisory findings",
+        { verdict, advisoryOnly: true },
+      );
+    }
   }
   return { findings: fresh, existingFindingIds: [...referenced] };
 }
@@ -501,10 +525,14 @@ export function applyReview(task, review) {
   // 2026-11-09：pass 可以关闭本阶段的 open finding —— finding 通常在上一轮 revise 提出，
   // 等到 pass 才关，跨 review，所以不能用「同一 review 产出」判定。
   // 关闭动作仍只发生在审查方（markedResolved），执行方没有关闭入口。
-  findings=findings.map(f=>marked.has(f.id)?closeFinding(f,review.id,{allowOpen:true}):f);
+  findings = findings.map((f) => {
+    if (!marked.has(f.id)) return f;
+    if (isReplay && f.status === FINDING_STATUS.CLOSED && f.resolvedByReviewId === review.id) return f;
+    return closeFinding(f, review.id, { allowOpen: true });
+  });
 
-  // 3. 审查历史
-  const reviews = [...(task.reviews ?? []), review];
+  // 3. 审查历史（重放同一 review.id 时保持幂等，不重复追加）
+  const reviews = isReplay ? [...(task.reviews ?? [])] : [...(task.reviews ?? []), review];
 
   // 4. 节点运行状态
   const { stageId, attempt } = review.scope ?? {};
@@ -531,13 +559,12 @@ export function applyReview(task, review) {
         ...(!isPass && run.workerSessionId != null ? { workerSessionId: null } : {}),
       };
     }
-    // 2026-11-04 修 P1-5：原来只失效 accepted 的后继。若后继处于 reported
-    // （已上报等审）就不会被失效 —— reviewer 仍可能给它 pass，那个 pass 的依据
-    // 是被废弃的上游结果。accepted 与 reported 都必须失效。
+    // 2026-11-04 修 P1-5 + v2.1 M3 (H2.3)：全 5 态级联失效。
+    // 不仅失效 accepted / reported，还要把推测运行中的 provisional / awaiting-integration / running 后继一并置回 rework！
     if (
       !isPass &&
       dependents.has(run.stageId) &&
-      (run.status === "accepted" || run.status === "reported")
+      ["accepted", "provisional", "reported", "awaiting-integration", "running"].includes(run.status)
     ) {
       invalidated.push(run.stageId);
       return {

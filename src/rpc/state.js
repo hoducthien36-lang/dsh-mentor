@@ -12,6 +12,7 @@
 import { readyNodes } from "../plan/dag.js";
 import { unresolvedSummary } from "../review/review.js";
 import { allowedTransitions, computeNextStep, isLive } from "../state/guard.js";
+import { computeEfficiencyMetrics } from "../runtime/efficiency-profile.js";
 
 /**
  * 由当前任务对象组出快照。
@@ -21,6 +22,55 @@ import { allowedTransitions, computeNextStep, isLive } from "../state/guard.js";
  */
 export function buildStatePayload(task) {
   if (!task) return { task: null };
+
+  const metrics = computeEfficiencyMetrics(task);
+  const provisionalCount = metrics.provisionalCount;
+  const hasV21 = Boolean(
+    task.efficiencyProfile ||
+    task.lastRiskTier ||
+    task.trustBatterySnapshot ||
+    task.contractPlan ||
+    task.speculationDisabled === true ||
+    task.completionMode === "verified-certificate-reuse" ||
+    task.expressPlanReviewSkipped === true ||
+    provisionalCount > 0 ||
+    metrics.shipCount > 0 ||
+    metrics.inlineHits > 0 ||
+    metrics.precheckCacheHits > 0 ||
+    metrics.reviewTimeMs.totalReviewMs > 0 ||
+    metrics.runningSpeculativeCount > 0,
+  );
+  const v21Summary = hasV21
+    ? {
+        ...(task.efficiencyProfile ? { efficiencyProfile: task.efficiencyProfile } : {}),
+        ...(task.lastRiskTier ? { riskTier: task.lastRiskTier } : {}),
+        ...(task.completionMode ? { completionMode: task.completionMode } : {}),
+        provisionalCount,
+        runningSpeculativeCount: metrics.runningSpeculativeCount,
+        speculationDisabled: task.speculationDisabled === true,
+        metrics,
+        ...(task.contractPlan
+          ? {
+              contractWave0: {
+                stageIds: task.contractPlan.wave0StageIds ?? [],
+                lockedFilesCount: (task.contractPlan.wave0LockedFiles ?? []).length,
+                maxWidth: task.contractPlan.maxWidth ?? 1,
+                autoParallelEligible: task.contractPlan.autoParallelEligible === true,
+              },
+            }
+          : {}),
+        ...(task.trustBatterySnapshot
+          ? {
+              trustBattery: {
+                level: task.trustBatterySnapshot.level ?? 70,
+                errorBudgetRemaining: task.trustBatterySnapshot.errorBudgetRemaining ?? 3,
+                maxErrorBudget: task.trustBatterySnapshot.maxErrorBudget ?? 3,
+                consecutiveCleanLlmTasks: task.trustBatterySnapshot.consecutiveCleanLlmTasks ?? 0,
+              },
+            }
+          : {}),
+      }
+    : null;
 
   return {
     taskId: task.id,
@@ -55,6 +105,9 @@ export function buildStatePayload(task) {
     ...(task.stuckEvents?.length ? { stuckEvents: task.stuckEvents } : {}),
     ...(task.lastMutations && Object.keys(task.lastMutations).length ? { lastMutations: task.lastMutations } : {}),
     ...(task.mcpSchemaAlerts?.length ? { mcpSchemaAlerts: task.mcpSchemaAlerts } : {}),
+    ...(task.securityBlocks?.length ? { securityBlocks: task.securityBlocks } : {}),
+    ...(task.timeTravelBranches?.length ? { timeTravelBranches: task.timeTravelBranches } : {}),
+    ...(v21Summary ? { v21: v21Summary } : {}),
     reviewJobs: task.reviewJobs ?? [],
     reviewDispatches: task.reviewDispatches ?? [],
     wakeDispatches: task.wakeDispatches ?? [],

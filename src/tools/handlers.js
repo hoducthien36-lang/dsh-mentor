@@ -51,6 +51,7 @@ import { BLOCK, allowedTransitions, assertWritable, isLive } from "../state/guar
 import { setPhase, restorePhase } from "../runtime/phase-writer.js";
 import { buildStatePayload } from "../rpc/state.js";
 import { collectDependents, readyNodes, validatePlan, verificationPoint, stageAttemptRef, reviewOrderConflict, reviewOrderMessage } from "../plan/dag.js";
+import { evaluateSpeculationGuard } from "../runtime/trust-battery.js";
 import {
   VERDICT,
   applyReview,
@@ -400,14 +401,16 @@ export const planAmend = guard((store, params) => {
   }
 
   const planVersion = (task.planVersion ?? 0) + 1;
-  const resolvedReviewIds = new Set(resolvedOrderIssues.map(issue => issue.reviewId).filter(Boolean));
   const resolvedOrderCriteria = new Set(resolvedOrderIssues.map(issue => issue.criterionId).filter(Boolean));
   const amendedFindings = resolvedOrderIssues.length
     ? (task.findings ?? []).map(f => {
         if (f.status === "closed") return f;
-        const matchesOrder = (f.reviewOrder?.planVersion === task.planVersion &&
-          (!resolvedOrderCriteria.size || resolvedOrderCriteria.has(f.reviewOrder.criterionId))) ||
-          (f.reviewId && resolvedReviewIds.has(f.reviewId));
+        // v2.0 M0 (B5): 仅精准关闭 reviewOrder 指向当前已解决顺序冲突的 finding，绝不因同 reviewId 误关无关缺陷
+        const matchesOrder = Boolean(
+          f.reviewOrder &&
+          f.reviewOrder.planVersion === task.planVersion &&
+          (!resolvedOrderCriteria.size || resolvedOrderCriteria.has(f.reviewOrder.criterionId)),
+        );
         return matchesOrder
           ? forceCloseFinding(f, `计划修订已解决验收顺序冲突（planVersion ${planVersion}）`, "plan-amend")
           : f;
@@ -981,10 +984,10 @@ export const reworkStage = guard((store, params) => {
         ...(r.workerSessionId != null ? { workerSessionId: null } : {}),
       };
     }
-    // 2026-11-04 修 P1-5：与 applyReview 保持一致，reported 的后继同样失效
+    // 2026-11-04 修 P1-5 + v2.1 M3 (H2.3)：与 applyReview 保持一致，全 5 态后继一并失效
     if (
       dependents.has(r.stageId) &&
-      (r.status === "accepted" || r.status === "reported")
+      ["accepted", "provisional", "reported", "awaiting-integration", "running"].includes(r.status)
     ) {
       invalidated.push(r.stageId);
       return {
@@ -998,11 +1001,28 @@ export const reworkStage = guard((store, params) => {
     return r;
   });
 
+  const affectedIds = new Set([stageId, ...invalidated]);
+  const cancelledAt = Date.now();
+  const delegations = Array.isArray(task.delegations)
+    ? task.delegations.map((b) =>
+        b && b.status === "running" && Array.isArray(b.stageIds) && b.stageIds.some((id) => affectedIds.has(id))
+          ? { ...b, status: "cancelled", endedAt: cancelledAt, cancelReason: `rework-stage:${stageId}` }
+          : b)
+    : task.delegations;
+  const reviewJobs = Array.isArray(task.reviewJobs)
+    ? task.reviewJobs.map((j) =>
+        j && ["queued", "running"].includes(j.status) && affectedIds.has(j.stageId)
+          ? { ...j, status: "cancelled", endedAt: cancelledAt, error: `rework-stage:${stageId}` }
+          : j)
+    : task.reviewJobs;
+
   const next = {
     ...task,
     nodeRuns,
+    ...(delegations !== undefined ? { delegations } : {}),
+    ...(reviewJobs !== undefined ? { reviewJobs } : {}),
     revision: (task.revision ?? 0) + 1,
-    updatedAt: Date.now(),
+    updatedAt: cancelledAt,
   };
   store.set(next);
 
@@ -1542,33 +1562,45 @@ export const delegateNodes = guard((store, params) => {
   const maximum = params.maxParallel ?? configured;
   assertOrThrow(Number.isInteger(maximum) && maximum >= 1 && maximum <= configured, ERR.PARALLEL_LIMIT, "请求并发不能超过配置的 maxParallelNodes", { configured, requested: maximum });
   const active = (task.nodeRuns ?? []).filter(r => r.status === "running");
-  const ready = readyNodes(task.stages ?? [], task.nodeRuns ?? []);
+  const strictReady = readyNodes(task.stages ?? [], task.nodeRuns ?? []);
+  const strictReadySet = new Set(strictReady);
+  // v2.1 P0 (H6.1)：显式 speculative 派发时校验一击熔断与跨波次推测扇出上限 (<=2)
+  const specGuard = params.speculative === true ? evaluateSpeculationGuard(task) : null;
+  const ready = params.speculative === true && specGuard?.allowed
+    ? readyNodes(task.stages ?? [], task.nodeRuns ?? [], { allowProvisional: true })
+    : strictReady;
   let batch;
   try {
     batch = validateBatch({ stageIds: params.stageIds, readyNodeIds: ready, stages: task.stages ?? [], maxParallel: maximum });
     assertOrThrow(active.length + batch.stageIds.length <= maximum, ERR.PARALLEL_LIMIT, "本任务在途节点已占用并发名额", { running: active.length, requested: batch.stageIds.length, maximum });
+    const speculativeIds = batch.stageIds.filter((id) => !strictReadySet.has(id));
+    if (speculativeIds.length > 0) {
+      assertOrThrow(Boolean(specGuard?.allowed) && speculativeIds.length <= (specGuard?.remainingSlots ?? 0), ERR.PARALLEL_LIMIT, "推测执行名额已满或已触发一击熔断", { speculativeIds, remainingSlots: specGuard?.remainingSlots ?? 0 });
+    }
     assertDisjointWritePaths([...task.stages.filter(s => active.some(r => r.stageId === s.id)), ...batch.stages]);
   } catch(err) { const mapped=mapParallelError(err); if(mapped)return mapped; throw err; }
   const batchId = "batch_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2,8);
   const startedAt = Date.now();
   const hit = new Set(batch.stageIds);
+  const specHit = new Set(batch.stageIds.filter((id) => !strictReadySet.has(id)));
   const existing = new Set(task.nodeRuns.map(r=>r.stageId));
   const nodeRuns = [
-    ...task.nodeRuns.map(r=>hit.has(r.stageId)?{...r,status:NODE_RUN_STATUS.RUNNING,batchId,startedAt,workerSessionId:null,failedReason:null}:r),
-    ...batch.stageIds.filter(id=>!existing.has(id)).map(stageId=>({stageId,attempt:1,status:NODE_RUN_STATUS.RUNNING,reports:[],batchId,startedAt,startedAttempt:1})),
+    ...task.nodeRuns.map(r=>hit.has(r.stageId)?{...r,status:NODE_RUN_STATUS.RUNNING,batchId,startedAt,workerSessionId:null,failedReason:null,...(specHit.has(r.stageId)?{speculative:true}:{speculative:false})}:r),
+    ...batch.stageIds.filter(id=>!existing.has(id)).map(stageId=>({stageId,attempt:1,status:NODE_RUN_STATUS.RUNNING,reports:[],batchId,startedAt,startedAttempt:1,...(specHit.has(stageId)?{speculative:true}:{})})),
   ];
   const dispatchPlan = batch.stages.map(stage => {
     const attempt = nodeRuns.find(run => run.stageId === stage.id).attempt;
-    return {stageId:stage.id, attempt, attemptRef:stageAttemptRef(task,stage.id,attempt), writePaths:stage.writePaths ?? []};
+    return {stageId:stage.id, attempt, attemptRef:stageAttemptRef(task,stage.id,attempt), writePaths:stage.writePaths ?? [], ...(specHit.has(stage.id)?{speculative:true}:{})};
   });
-  const binding={batchId,planVersion:task.planVersion,stageIds:batch.stageIds,maxParallel:maximum,at:startedAt,status:"running",dispatchPlan,...(params.team === true ? { team: true } : {})};
+  const binding={batchId,planVersion:task.planVersion,stageIds:batch.stageIds,maxParallel:maximum,at:startedAt,status:"running",dispatchPlan,...(params.team === true ? { team: true } : {}),...(specHit.size > 0 ? { speculative: true } : {})};
   store.set({...task,nodeRuns,delegations:[...(task.delegations??[]),binding],revision:task.revision+1,updatedAt:startedAt});
   return ok({taskId:task.id,...binding});
 });
 
 function applyWorkerResult(run, result, at) {
+  const { speculative: _dropSpec, ...rest } = run;
   return {
-    ...run, status: result.ok ? NODE_RUN_STATUS.AWAITING_INTEGRATION : NODE_RUN_STATUS.REWORK,
+    ...rest, status: result.ok ? NODE_RUN_STATUS.AWAITING_INTEGRATION : NODE_RUN_STATUS.REWORK,
     attempt: result.ok ? run.attempt : run.attempt + 1,
     workerReport: typeof result.report === "string" ? result.report : "",
     failedReason: result.ok || result.reason === "team-direction-changed" ? null : result.reason ?? "worker failed",
