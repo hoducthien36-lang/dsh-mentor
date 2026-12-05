@@ -45,8 +45,8 @@ export function observeContinuation(ctx, registry, disposers) {
     if (store?.settings?.enableStuckDetector !== false && typeof agent.session?.snapshotEvents === "function") {
       const resumeMarker = task.continuation?.status === "requested" ? task.continuation.at : null;
       let entry = stuckTrackers.get(store);
-      if (!entry || entry.taskId !== task.id || (resumeMarker && entry.resumeMarker !== resumeMarker)) {
-        entry = { taskId: task.id, resumeMarker, tracker: createStuckTracker() };
+      if (!entry || entry.taskId !== task.id || entry.planVersion !== task.planVersion || (resumeMarker && entry.resumeMarker !== resumeMarker)) {
+        entry = { taskId: task.id, planVersion: task.planVersion, resumeMarker, tracker: createStuckTracker() };
         stuckTrackers.set(store, entry);
       }
       const events = agent.session.snapshotEvents() ?? [];

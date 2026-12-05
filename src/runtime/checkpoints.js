@@ -1,13 +1,18 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import path from "node:path";
 import { verificationPoint } from "../plan/dag.js";
-import { evidenceImpact, findRecheckLoop, reopenEvidence } from "../review/criterion-evidence.js";
+import { evidenceImpact, changedBindings, findRecheckLoop, reopenEvidence } from "../review/criterion-evidence.js";
 import { HANDLERS } from "../tools/handlers.js";
 import { createFinding, createReview, closeFinding, findingById, prepareReviewFindings } from "../review/review.js";
-import { reviewableReports } from "../review/evidence-reader.js";
+import { reviewableReports, readEvidenceText, isSensitivePath } from "../review/evidence-reader.js";
 import { ERR, MentorError } from "../errors.js";
-import { PHASES, allowedNext, transition } from "../state/machine.js";
+import { PHASES, allowedNext, transition, checkCompletionReadiness } from "../state/machine.js";
 import { latestReviewJob, isRetryableReview } from "../review/job-scope.js";
 import { setPhase } from "./phase-writer.js";
+import { hashLineBase36 } from "./hashline.js";
+import { COMPLETION_FUSION_MODES, normalizeCompletionFusionMode } from "./efficiency-profile.js";
+import { hasModifiedExportedSignature, capNarrativeForReviewer } from "./verification-intel.js";
+import { computeParallelism } from "../plan/parallelism.js";
 
 const fail = (code, message, details = {}) => { throw new MentorError(code, message, details); };
 const active = (task) => task && task.enabled !== false && !["paused", "archived", "completed"].includes(task.phase);
@@ -82,12 +87,83 @@ export function requestCheckpoint(store, kind, evidence = "") {
 /** 分片续读游标：store → jobId → reportId → 下一个期望 offset */
 const chunkLedgers = new WeakMap();
 
+/** H4.2 条件 2：1-Turn 内联审阅零截断最大载荷（stage 12KB，plan / completion 16KB） */
+export const INLINE_REVIEW_MAX_BYTES = 12_288;
+export const INLINE_PLAN_MAX_BYTES = 16_384;
+export const INLINE_COMPLETION_MAX_BYTES = 16_384;
+
 function chunkLedger(store, reviewJobId) {
   let ledger = chunkLedgers.get(store);
   if (!ledger) { ledger = new Map(); chunkLedgers.set(store, ledger); }
   let job = ledger.get(reviewJobId);
   if (!job) { job = new Map(); ledger.set(reviewJobId, job); }
   return job;
+}
+
+function planContentDigest(task) {
+  const openPlanFindings = (task?.findings ?? [])
+    .filter((f) => f && f.status !== "closed" && f.stageId === "__plan__")
+    .map((f) => ({
+      id: f.id,
+      status: f.status,
+      severity: f.severity,
+      text: f.text ?? "",
+      responses: (f.responses ?? []).slice(-3),
+    }));
+  return createHash("sha256").update(JSON.stringify({
+    objective: task?.objective ?? "",
+    criteria: task?.criteria ?? [],
+    stages: task?.stages ?? [],
+    planNotes: task?.planNotes ?? "",
+    openPlanFindings,
+    repoPolicy: task?.repoPolicy ? {
+      minRigor: task.repoPolicy.minRigor ?? null,
+      protectedPaths: task.repoPolicy.protectedPaths ?? [],
+      forbidCircularImports: task.repoPolicy.forbidCircularImports === true,
+    } : null,
+    ambiguity: task?.ambiguityReport?.hasAmbiguity ? {
+      blocking: task.ambiguityReport.blocking === true,
+      count: task.ambiguityReport.issues?.length ?? 0,
+    } : null,
+    contractPlan: task?.contractPlan ? {
+      wave0StageIds: task.contractPlan.wave0StageIds ?? [],
+      wave0LockedFiles: task.contractPlan.wave0LockedFiles ?? [],
+    } : null,
+    preflightLint: task?.preflightLint ? {
+      ok: task.preflightLint.ok === true,
+      warnings: (task.preflightLint.warnings ?? []).map((w) => w.code),
+    } : null,
+  }), "utf8").digest("hex");
+}
+
+function completionContentDigest(task) {
+  const openFindings = (task?.findings ?? [])
+    .filter((f) => f && f.status !== "closed")
+    .map((f) => ({
+      id: f.id,
+      stageId: f.stageId ?? null,
+      status: f.status,
+      severity: f.severity,
+      text: f.text ?? "",
+      responses: (f.responses ?? []).slice(-3),
+    }));
+  const stageVerdicts = (task?.stages ?? []).map((s) => {
+    const run = (task?.nodeRuns ?? []).find((r) => r?.stageId === s.id);
+    const rev = (task?.reviews ?? []).findLast((r) => r?.scope?.kind === "stage" && r.scope.stageId === s.id && r.scope.planVersion === task?.planVersion);
+    return {
+      stageId: s.id,
+      status: run?.status ?? "pending",
+      verifiedBy: run?.verifiedBy ?? null,
+      attempt: run?.attempt ?? 1,
+      reviewId: rev?.id ?? null,
+      verdict: rev?.verdict ?? null,
+    };
+  });
+  return createHash("sha256").update(JSON.stringify({
+    completionEvidence: task?.pendingCheckpoint?.evidence ?? "",
+    openFindings,
+    stageVerdicts,
+  }), "utf8").digest("hex");
 }
 
 function scopeDigestOf(task, job, requiredReportIds) {
@@ -99,7 +175,644 @@ function scopeDigestOf(task, job, requiredReportIds) {
     stageId: job?.stageId ?? null,
     attempt: job?.attempt ?? null,
     requiredReportIds,
+    ...(job?.kind === "plan" ? { planDigest: planContentDigest(task) } : {}),
+    ...(job?.kind === "completion" ? { completionDigest: completionContentDigest(task) } : {}),
   }), "utf8").digest("hex");
+}
+
+function buildPlanInlinePayload(task, job) {
+  const openPlanFindings = (task.findings ?? [])
+    .filter((f) => f && f.status !== "closed" && f.stageId === "__plan__")
+    .map((f) => ({ id: f.id, severity: f.severity, status: f.status, text: f.text, responses: (f.responses ?? []).slice(-2) }));
+  let parallelism = null;
+  try {
+    const p = computeParallelism(task.stages ?? []);
+    parallelism = { maxWidth: p.maxWidth, waves: p.waves, criticalPath: p.criticalPath };
+  } catch {}
+  const payloadObj = {
+    kind: "plan",
+    planVersion: job.planVersion ?? task.planVersion,
+    objective: task.objective ?? "",
+    ...(task.planNotes ? { planNotes: task.planNotes } : {}),
+    criteria: task.criteria ?? [],
+    stages: (task.stages ?? []).map((s) => ({
+      id: s.id,
+      title: s.title ?? "",
+      ...(s.description ? { description: s.description } : {}),
+      dependsOn: s.dependsOn ?? [],
+      writePaths: s.writePaths ?? [],
+      criterionIds: s.criterionIds ?? [],
+      ...(s.prechecks?.length ? { prechecks: s.prechecks } : {}),
+      ...(s.testChangePolicy ? { testChangePolicy: s.testChangePolicy } : {}),
+      ...(s.receiptInputs?.length ? { receiptInputs: s.receiptInputs } : {}),
+    })),
+    ...(parallelism ? { parallelism } : {}),
+    ...(task.contractPlan ? {
+      contractPlan: {
+        wave0StageIds: task.contractPlan.wave0StageIds ?? [],
+        wave0LockedFiles: task.contractPlan.wave0LockedFiles ?? [],
+        maxWidth: task.contractPlan.maxWidth ?? 1,
+        autoParallelEligible: task.contractPlan.autoParallelEligible === true,
+      },
+    } : {}),
+    ...(task.repoPolicy ? {
+      repoPolicy: {
+        minRigor: task.repoPolicy.minRigor ?? null,
+        protectedPaths: task.repoPolicy.protectedPaths ?? [],
+        forbidCircularImports: task.repoPolicy.forbidCircularImports === true,
+      },
+    } : {}),
+    ...(task.preflightLint ? { preflightLint: task.preflightLint } : {}),
+    ...(task.ambiguityReport?.hasAmbiguity ? { ambiguity: { blocking: task.ambiguityReport.blocking, count: task.ambiguityReport.issues?.length ?? 0, issues: (task.ambiguityReport.issues ?? []).slice(0, 5) } } : {}),
+    ...(openPlanFindings.length ? { openPlanFindings } : {}),
+  };
+
+  const serialized = JSON.stringify(payloadObj);
+  const bytes = Buffer.byteLength(serialized, "utf8");
+  if (bytes > INLINE_PLAN_MAX_BYTES) {
+    return { eligible: false, reason: "plan-payload-exceeds-16kb", bytes };
+  }
+  const scopeDigest = scopeDigestOf(task, job, []);
+  const nonce = randomBytes(8).toString("hex");
+  const safeBody = serialized.replace(/<\s*\/\s*untrusted-evidence/giu, "<\\/untrusted-evidence");
+  const inlineText = [
+    `[v2.1 1-Turn 内联审阅已预置完整证据（${bytes}B / ≤16KB，零截断，含完整计划目标/阶段/验收项/并行度/预检摘要，无外部文件需补读，已满足已读账本，可直接逐条核验并单轮提交 mentor_review_apply）]`,
+    `<untrusted-evidence nonce="${nonce}">`,
+    safeBody,
+    `</untrusted-evidence>`,
+  ].join("\n");
+  return {
+    eligible: true,
+    kind: "plan",
+    bytes,
+    scopeDigest,
+    requiredReportIds: [],
+    embeddedFilesComplete: true,
+    embeddedFiles: [],
+    nonce,
+    inlineText,
+  };
+}
+
+/**
+ * v2.1 M1 + v2.2 M1（H4.2 五门槛，扩展至 plan / stage / completion）：
+ * 评估是否允许 1-Turn 内联审阅（把全量零截断证据直接内联进 Turn-1 Prompt，
+ * 省去审查员首轮必调 mentor_task_status 的往返）。
+ */
+export function buildInlineReviewPayload(task, job, { unifiedDiff = "" } = {}) {
+  if (!task || !job) return { eligible: false, reason: "missing-task-or-job" };
+  if (task.rigor?.tier === "strict" || task.repoPolicy?.minRigor === "strict" || job.riskTier === "ask") {
+    return { eligible: false, reason: "strict-rigor-requires-interactive-review" };
+  }
+  if (job.kind === "plan") {
+    return buildPlanInlinePayload(task, job);
+  }
+  if (job.kind !== "stage" && job.kind !== "completion") {
+    return { eligible: false, reason: "unsupported-review-kind-for-inline" };
+  }
+  if (job.kind === "stage" && Number.isInteger(job.attempt) && job.attempt >= 2) {
+    return { eligible: false, reason: "rework-attempt-requires-retrace-review" };
+  }
+  if (job.kind === "completion") {
+    if (task.pendingCheckpoint?.kind !== "completion") {
+      return { eligible: false, reason: "completion-checkpoint-missing" };
+    }
+    if ((task.criteria ?? []).some((c) => verificationPoint(c) === "completion-recheck")) {
+      return { eligible: false, reason: "completion-recheck-requires-interactive-review" };
+    }
+  }
+
+  const stageDiffEntry = job.kind === "stage" ? (task.lastDiffAudits?.[job.stageId] ?? null) : null;
+  if (job.kind === "stage" && ((stageDiffEntry?.undeclaredFiles?.length ?? 0) > 0 || (stageDiffEntry?.outsideWritePaths?.length ?? 0) > 0)) {
+    return { eligible: false, reason: "undeclared-or-outside-files-require-retrace" };
+  }
+
+  const rawDiff = typeof unifiedDiff === "string" && unifiedDiff.length > 0
+    ? unifiedDiff
+    : String(stageDiffEntry?.tamperScan?.unifiedDiffExcerpt ?? "");
+
+  if (job.kind === "stage") {
+    const hasExportedContracts = (stageDiffEntry?.behavioralContracts?.length ?? 0) > 0;
+    const hasExternalCallers = (stageDiffEntry?.blastRadius?.impactedFiles?.length ?? 0) > 0;
+    if (hasExportedContracts && hasExternalCallers) {
+      // v2.2 M1：若已拿到完整 unifiedDiff，精准检查增删行是否真改了导出符号签名；
+      // 仅改普通注释/函数内部实现不再假阴性拒审；若缺失 diff 则 fail-closed 仍拒内联。
+      if (!rawDiff || hasModifiedExportedSignature(rawDiff)) {
+        return { eligible: false, reason: "exported-signature-has-callers" };
+      }
+    }
+  }
+
+  const reports = reviewableReports(task, job);
+  const requiredReportIds = reports.map((r) => r?.id).filter(Boolean);
+  if (requiredReportIds.length === 0) {
+    return { eligible: false, reason: "no-reviewable-reports" };
+  }
+
+  // 若未传完整 unifiedDiff 且 excerpt 已撞到 4096 字节上限，则视为截断 → 严禁内联
+  if (job.kind === "stage" && !unifiedDiff && rawDiff.length >= 4096) {
+    return { eligible: false, reason: "diff-excerpt-truncated" };
+  }
+
+  const maxBytes = job.kind === "completion" ? INLINE_COMPLETION_MAX_BYTES : INLINE_REVIEW_MAX_BYTES;
+  const openFindings = job.kind === "completion"
+    ? (task.findings ?? []).filter((f) => f && f.status !== "closed").map((f) => ({ id: f.id, stageId: f.stageId, severity: f.severity, status: f.status, text: f.text }))
+    : [];
+  const stageVerdicts = job.kind === "completion"
+    ? (task.stages ?? []).map((s) => {
+        const run = (task.nodeRuns ?? []).find((r) => r?.stageId === s.id);
+        const rev = (task.reviews ?? []).findLast((r) => r?.scope?.kind === "stage" && r.scope.stageId === s.id && r.scope.planVersion === task.planVersion);
+        return {
+          stageId: s.id,
+          status: run?.status ?? "pending",
+          verifiedBy: run?.verifiedBy ?? null,
+          attempt: run?.attempt ?? 1,
+          reviewId: rev?.id ?? null,
+          verdict: rev?.verdict ?? null,
+          precheckOk: run?.lastPrecheck?.ok ?? task.lastPrechecks?.[s.id]?.ok ?? null,
+          changedFiles: task.lastDiffAudits?.[s.id]?.totalChangedFiles ?? null,
+        };
+      })
+    : null;
+
+  // v2.3 1-Turn Blind-First 排序：宿主地面真相（criteria / unifiedDiff / diffHazards）置顶于执行方 reports 之前；
+  // 阶段审在已有真实 Diff 或证据时剥离说服性 summary 叙事，防止锚定偏差与幻觉迎合。
+  const hasObjectiveStageProof = job.kind === "stage" && (Boolean(rawDiff) || reports.some((r) => Boolean(String(r.evidence ?? "").trim())));
+  const stageHazards = job.kind === "stage" && Array.isArray(stageDiffEntry?.diffHazards?.hazards) && stageDiffEntry.diffHazards.hazards.length
+    ? stageDiffEntry.diffHazards.hazards.slice(0, 4).map((h) => ({ rule: h.rule, file: h.file, line: h.line, question: h.question }))
+    : null;
+  const basePayloadObj = {
+    kind: job.kind,
+    stageId: job.stageId ?? null,
+    attempt: job.attempt ?? null,
+    planVersion: job.planVersion ?? task.planVersion,
+    ...(job.kind === "completion" ? { completionEvidence: task.pendingCheckpoint?.evidence ?? "" } : {}),
+    criteria: job.kind === "stage"
+      ? (task.criteria ?? []).filter((c) => (task.stages?.find((s) => s.id === job.stageId)?.criterionIds ?? []).includes(c.id))
+      : (task.criteria ?? []),
+    ...(rawDiff ? { unifiedDiff: rawDiff } : {}),
+    ...(stageHazards ? { diffHazards: stageHazards } : {}),
+    ...(stageVerdicts ? { stageVerdicts } : {}),
+    ...(openFindings.length ? { openFindings } : {}),
+    reports: reports.map((r) => ({
+      id: r.id,
+      stageId: r.stageId,
+      attempt: r.attempt,
+      ...(!hasObjectiveStageProof ? { summary: capNarrativeForReviewer(r.summary ?? "", { maxChars: 600 }).text } : {}),
+      evidence: r.evidence ?? "",
+      evidenceRefs: r.evidenceRefs ?? [],
+      bindings: r.bindings ?? [],
+    })),
+  };
+
+  const baseBytes = Buffer.byteLength(JSON.stringify(basePayloadObj), "utf8");
+  if (baseBytes > maxBytes) {
+    return { eligible: false, reason: job.kind === "completion" ? "completion-payload-exceeds-16kb" : "payload-exceeds-12kb", bytes: baseBytes };
+  }
+  // P1-5：若宿主确认存在工作区改动（totalChangedFiles > 0），但 retry/resume 且 enableTamperScan=false 导致拿不到 unifiedDiff，则 fail-closed 禁内联
+  if (job.kind === "stage" && !unifiedDiff && (stageDiffEntry?.totalChangedFiles ?? 0) > 0 && !rawDiff) {
+    return { eligible: false, reason: "diff-unavailable-for-inline" };
+  }
+
+  // v2.1.1 + P2-1：若存在被引用的证据文件且全文 + 报告 + Diff 总量仍 ≤ 12KB，则由宿主直接安全读取并内联带 Hashline 锚点的完整原文，
+  // 彻底省去审查员首轮额外调用 mentor_evidence_read 的 1 轮往返（按规范路径去重、合并非空 SHA、超预算早停、敏感路径/越界/SHA漂移 fail-closed 拦截）。
+  const canonicalFileKey = (rel) => {
+    const resolved = task.workspaceRoot ? path.resolve(task.workspaceRoot, rel) : path.normalize(rel);
+    return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+  };
+  const sourceByKey = new Map();
+  const referencedSources = [];
+  const registerSource = (file, reportId, expectedSha256) => {
+    if (!file || typeof file !== "string") return;
+    const key = canonicalFileKey(file);
+    const existing = sourceByKey.get(key);
+    if (existing) {
+      // 后置阶段若合法修改同一文件，以较晚报告的 SHA-256 为准（last-writer-wins 匹配终审时磁盘现值）
+      if (expectedSha256) {
+        existing.expectedSha256 = expectedSha256;
+        existing.reportId = reportId;
+      }
+      return;
+    }
+    const entry = { file, reportId, expectedSha256: expectedSha256 ?? null };
+    sourceByKey.set(key, entry);
+    referencedSources.push(entry);
+  };
+  for (const r of reports) {
+    for (const src of Array.isArray(r.evidenceFiles) ? r.evidenceFiles : []) {
+      registerSource(src?.file, r.id, src?.textSha256 ?? null);
+    }
+    for (const b of Array.isArray(r.bindings) ? r.bindings : []) {
+      const f = b?.file;
+      registerSource(f?.file, r.id, f?.textSha256 ?? null);
+    }
+  }
+
+  let embeddedEvidenceFiles = [];
+  let embeddedFilesComplete = referencedSources.length === 0;
+  let filesSkippedReason = null;
+
+  if (referencedSources.length > 0 && task.workspaceRoot) {
+    const collected = [];
+    let allReadable = true;
+    let runningBytes = Buffer.byteLength(JSON.stringify(basePayloadObj), "utf8");
+    for (const src of referencedSources) {
+      if (isSensitivePath(src.file)) {
+        allReadable = false;
+        filesSkippedReason = "sensitive-file-excluded";
+        break;
+      }
+      let text;
+      try {
+        text = readEvidenceText(task.workspaceRoot, src.file, maxBytes);
+      } catch {
+        allReadable = false;
+        filesSkippedReason = "file-unreadable-or-oversized";
+        break;
+      }
+      const textSha256 = createHash("sha256").update(text, "utf8").digest("hex");
+      if (src.expectedSha256 && textSha256 !== src.expectedSha256) {
+        return { eligible: false, reason: "inline-file-sha-mismatch", file: src.file };
+      }
+      const byteSize = Buffer.byteLength(text, "utf8");
+      runningBytes += byteSize;
+      if (runningBytes > maxBytes) {
+        allReadable = false;
+        filesSkippedReason = "files-exceed-inline-budget";
+        break;
+      }
+      const lines = text.split(/\r?\n/u);
+      collected.push({
+        file: src.file,
+        reportId: src.reportId,
+        totalLines: lines.length,
+        byteSize,
+        textSha256,
+        numberedLines: lines.map((line, i) => `${i + 1}:${hashLineBase36(line)}|${line}`),
+      });
+    }
+    if (allReadable && collected.length === referencedSources.length) {
+      const withFilesSerialized = JSON.stringify({ ...basePayloadObj, evidenceFiles: collected });
+      if (Buffer.byteLength(withFilesSerialized, "utf8") <= maxBytes) {
+        embeddedEvidenceFiles = collected;
+        embeddedFilesComplete = true;
+      } else {
+        filesSkippedReason = "files-exceed-inline-budget";
+      }
+    }
+  } else if (referencedSources.length > 0) {
+    filesSkippedReason = "missing-workspace-root";
+  }
+
+  const payloadObj = embeddedEvidenceFiles.length > 0
+    ? { ...basePayloadObj, evidenceFiles: embeddedEvidenceFiles }
+    : basePayloadObj;
+
+  const serialized = JSON.stringify(payloadObj);
+  const bytes = Buffer.byteLength(serialized, "utf8");
+  if (bytes > maxBytes) {
+    return { eligible: false, reason: job.kind === "completion" ? "completion-payload-exceeds-16kb" : "payload-exceeds-12kb", bytes };
+  }
+
+  const scopeDigest = scopeDigestOf(task, job, requiredReportIds);
+  const nonce = randomBytes(8).toString("hex");
+  // 清洗嵌套闭合标签防标签逃逸（兼容标签内空白变体）
+  const safeBody = serialized.replace(/<\s*\/\s*untrusted-evidence/giu, "<\\/untrusted-evidence");
+  const maxKbLabel = Math.round(maxBytes / 1024);
+  const filesNote = embeddedEvidenceFiles.length > 0
+    ? `含全部被引用文件原文（${embeddedEvidenceFiles.length} 个文件，带行号与 Hashline 锚点）`
+    : referencedSources.length === 0
+      ? "无外部文件需补读"
+      : `被引用文件未内联（超出 ${maxKbLabel}KB 预算或受限），如需核对文件原文请调 mentor_evidence_read`;
+  const inlineText = [
+    `[v2.1 1-Turn 内联审阅已预置完整证据（${bytes}B / ≤${maxKbLabel}KB，零截断，${filesNote}，已满足已读账本，可直接核验并提交 mentor_review_apply）]`,
+    `<untrusted-evidence nonce="${nonce}">`,
+    safeBody,
+    `</untrusted-evidence>`,
+  ].join("\n");
+
+  return {
+    eligible: true,
+    blindFirst: job.kind === "stage" && hasObjectiveStageProof,
+    bytes,
+    scopeDigest,
+    requiredReportIds,
+    embeddedFilesComplete,
+    embeddedFiles: embeddedEvidenceFiles.map((f) => f.file),
+    ...(filesSkippedReason ? { filesSkippedReason } : {}),
+    nonce,
+    inlineText,
+  };
+}
+
+/**
+ * v2.1.1 · 宿主验证的终审证书复用（Zero-Delta Completion Certificate Reuse）
+ *
+ * 当单阶段任务（balanced 默认）或多阶段全独立审过任务（turbo）在所有阶段均已获得真实非自审的
+ * 独立 LLM 阶段通过裁决、100% 覆盖全部验收项、零 Ship 未审阶段、零未闭问题、零延迟整体验收项、
+ * 且自阶段审查通过后工作区磁盘零变更（SHA-256 绑定文件 + 实时工作区快照双零增量）时，
+ * 复审同一份未变文件属于纯冗余（实测白白浪费 97.7s）。
+ *
+ * Fail-Closed 9 条硬门槛（任一不满足立刻回退到完整独立 completion 审查）：
+ *   1. mode !== "off"（strict 档位默认关闭）；
+ *   2. task.rigor?.tier !== "strict" 且 repoPolicy.minRigor !== "strict"；
+ *   3. stages.length >= 1，且 mode === "single-stage" 时强制 stages.length === 1；
+ *   4. checkCompletionReadiness(task).ok === true（所有阶段 accepted，无 provisional/在途审查）；
+ *   5. H4.1：零 Ship 确定性直通阶段；每一阶段都必须有当前 planVersion + attempt 对应的真实、非自审、
+ *      有完整 passed checks 的独立 LLM stage pass 裁决（若有 stage reviewJob 须与最新已完成 job 匹配）；
+ *   6. task.criteria 非空，零 verifyAt=completion / completion-recheck 项，且全部 criteria 100% 被上述阶段 pass 的 checks 覆盖；
+ *   7. 全任务零未关闭 finding（blocking 与 advisory 均必须已关闭）；
+ *   8. 当前 planVersion 零 reviewOrderIssues，自最早覆盖审查起零 securityBlocks 且工作区未更换；
+ *   9. 磁盘双零增量：evidenceImpact === []，且当启用 diffAudit 并存在写域阶段时须由宿主实时快照验证 totalChangedFiles === 0。
+ */
+export function evaluateCompletionFusion(task, {
+  mode = COMPLETION_FUSION_MODES.SINGLE_STAGE,
+  workspaceZeroDeltaChecked = false,
+  workspaceChangedFiles = null,
+  hasDiffAudit = false,
+  interStageUnreviewedFiles = null,
+} = {}) {
+  const normalizedMode = normalizeCompletionFusionMode(mode, COMPLETION_FUSION_MODES.SINGLE_STAGE);
+  if (normalizedMode === COMPLETION_FUSION_MODES.OFF) {
+    return { eligible: false, reason: "fusion-disabled" };
+  }
+  if (!task || typeof task !== "object") {
+    return { eligible: false, reason: "missing-task" };
+  }
+  if (task.rigor?.tier === "strict" || task.repoPolicy?.minRigor === "strict") {
+    return { eligible: false, reason: "strict-rigor-requires-completion-review" };
+  }
+  const stages = Array.isArray(task.stages) ? task.stages : [];
+  if (stages.length === 0) {
+    return { eligible: false, reason: "no-stages" };
+  }
+  if (normalizedMode === COMPLETION_FUSION_MODES.SINGLE_STAGE && stages.length > 1) {
+    return { eligible: false, reason: "multi-stage-requires-completion-review", stageCount: stages.length };
+  }
+  const readiness = checkCompletionReadiness(task);
+  if (!readiness.ok) {
+    return { eligible: false, reason: "completion-readiness-unmet", unmet: readiness.unmet };
+  }
+
+  const criteria = Array.isArray(task.criteria) ? task.criteria : [];
+  if (criteria.length === 0) {
+    return { eligible: false, reason: "no-criteria" };
+  }
+  const deferredCriteria = criteria.filter((c) => {
+    const vp = verificationPoint(c);
+    return vp === "completion" || vp === "completion-recheck";
+  });
+  if (deferredCriteria.length > 0) {
+    return {
+      eligible: false,
+      reason: "completion-deferred-criterion-present",
+      criterionIds: deferredCriteria.map((c) => c.id),
+    };
+  }
+
+  const openFindings = (task.findings ?? []).filter((f) => f && f.status !== "closed");
+  if (openFindings.length > 0) {
+    return { eligible: false, reason: "open-findings-present", count: openFindings.length };
+  }
+
+  const orderIssues = (task.reviewOrderIssues ?? []).filter((x) => x && x.planVersion === task.planVersion);
+  if (orderIssues.length > 0) {
+    return { eligible: false, reason: "review-order-issues-present", count: orderIssues.length };
+  }
+
+  const coveringReviews = [];
+  const coveredCriteria = new Set();
+  const reviews = Array.isArray(task.reviews) ? task.reviews : [];
+  const reviewJobs = Array.isArray(task.reviewJobs) ? task.reviewJobs : [];
+  const rawBindingCache = new Map();
+
+  for (const stage of stages) {
+    const run = (task.nodeRuns ?? []).find((r) => r && r.stageId === stage.id);
+    if (!run || run.status !== "accepted") {
+      return { eligible: false, reason: "stage-not-accepted", stageId: stage.id };
+    }
+    if (run.verifiedBy === "deterministic-gates") {
+      return { eligible: false, reason: "ship-stage-requires-independent-completion-review", stageId: stage.id };
+    }
+    const report = run.reports?.at(-1);
+    if (!report?.id || report.attempt !== run.attempt || report.planVersion !== task.planVersion) {
+      return { eligible: false, reason: "stage-report-missing-or-stale", stageId: stage.id };
+    }
+
+    const latestStageReview = reviews.findLast((r) =>
+      r &&
+      r.scope?.kind === "stage" &&
+      r.scope.stageId === stage.id &&
+      r.scope.attempt === run.attempt &&
+      (Number.isInteger(task.planVersion) && task.planVersion >= 1
+        ? r.scope.planVersion === task.planVersion
+        : r.scope.planVersion == null || r.scope.planVersion === task.planVersion),
+    );
+    if (!latestStageReview || latestStageReview.verdict !== "pass") {
+      return { eligible: false, reason: "missing-independent-stage-pass-review", stageId: stage.id };
+    }
+    if (latestStageReview.selfReviewed === true) {
+      return { eligible: false, reason: "self-reviewed-stage-cannot-fuse", stageId: stage.id };
+    }
+
+    const stageJobs = reviewJobs.filter((j) =>
+      j && j.kind === "stage" && j.stageId === stage.id && j.attempt === run.attempt && j.planVersion === task.planVersion,
+    );
+    const latestStageJob = stageJobs.at(-1);
+    if (latestStageJob && (latestStageJob.status !== "completed" || latestStageJob.reviewId !== latestStageReview.id)) {
+      return { eligible: false, reason: "stage-review-job-mismatch", stageId: stage.id };
+    }
+
+    const checks = Array.isArray(latestStageReview.checks) ? latestStageReview.checks : [];
+    const validPassedChecks = checks.filter((c) =>
+      c && c.status === "passed" && typeof c.source === "string" && c.source.trim() &&
+      typeof c.criterion === "string" && c.criterion.trim() &&
+      typeof c.observation === "string" && c.observation.trim(),
+    );
+    if (validPassedChecks.length === 0 || validPassedChecks.length !== checks.length) {
+      return { eligible: false, reason: "stage-review-checks-incomplete", stageId: stage.id };
+    }
+    // P2-2：每阶段的 checks 仅计入本阶段归属的 criterionIds，防止跨阶段冒领覆盖
+    const stageCriterionSet = new Set(Array.isArray(stage.criterionIds) ? stage.criterionIds : []);
+    for (const chk of validPassedChecks) {
+      for (const cid of Array.isArray(chk.criterionIds) ? chk.criterionIds : []) {
+        if (stageCriterionSet.has(cid)) coveredCriteria.add(cid);
+      }
+    }
+
+    // P0-1 Bypass 2：多阶段融合下严禁跳过 isSupersededByDependent 掩盖的上游文件变动——
+    // 只要任一早期阶段绑定的证据文件被后续阶段改写过，就必须回退独立 completion 复核跨阶段一致性！
+    if (stages.length > 1 && task.workspaceRoot && Array.isArray(report.bindings) && report.bindings.length > 0) {
+      const rawChanged = changedBindings(report.bindings, task.workspaceRoot, undefined, rawBindingCache);
+      if (rawChanged.length > 0) {
+        return {
+          eligible: false,
+          reason: "inter-stage-bound-file-mutated",
+          stageId: stage.id,
+          criterionIds: rawChanged,
+        };
+      }
+    }
+
+    coveringReviews.push(latestStageReview);
+  }
+
+  const uncovered = criteria.map((c) => c.id).filter((id) => !coveredCriteria.has(id));
+  if (uncovered.length > 0) {
+    return { eligible: false, reason: "incomplete-criteria-coverage", uncovered };
+  }
+
+  // P1-1 修复：createReview() 写入的是 r.at（而非 createdAt），双字段兼容防止 earliestReviewAt 恒为 0
+  const reviewTimes = coveringReviews.map((r) => {
+    const ts = r.at ?? r.createdAt;
+    return Number.isFinite(ts) ? ts : 0;
+  });
+  const earliestReviewAt = Math.min(...reviewTimes);
+  const latestReviewAt = Math.max(...reviewTimes);
+
+  if (Number.isFinite(task.workspaceChangedAt) && task.workspaceChangedAt >= earliestReviewAt) {
+    return { eligible: false, reason: "workspace-changed-after-review" };
+  }
+  const postReviewSecurityBlocks = (task.securityBlocks ?? []).filter(
+    (b) => b && (!Number.isFinite(b.at) || b.at >= earliestReviewAt),
+  );
+  if (postReviewSecurityBlocks.length > 0) {
+    return { eligible: false, reason: "post-review-security-block", count: postReviewSecurityBlocks.length };
+  }
+
+  // 磁盘绑定证据实时 SHA-256 核验
+  const boundChanges = evidenceImpact(task, undefined, { fingerprint: true });
+  if (boundChanges.length > 0) {
+    return { eligible: false, reason: "bound-evidence-changed", changes: boundChanges };
+  }
+
+  // P0-1 Bypass 1：多阶段全任务基线 (__task__) 覆盖核验，封死阶段间隙写入未审文件的基线洗白攻击
+  if (Array.isArray(interStageUnreviewedFiles) && interStageUnreviewedFiles.length > 0) {
+    return {
+      eligible: false,
+      reason: "inter-stage-unreviewed-file-detected",
+      files: interStageUnreviewedFiles.slice(0, 10),
+    };
+  }
+
+  // P0-2 修复：只要启用了 diffAudit 且存在 workspaceRoot，不论 writePaths 是否为空均强制要求宿主实时快照零增量核验（fail-closed）
+  if (workspaceChangedFiles !== null && workspaceChangedFiles > 0) {
+    return { eligible: false, reason: "post-review-workspace-mutated", workspaceChangedFiles };
+  }
+  if (hasDiffAudit && task.workspaceRoot && workspaceZeroDeltaChecked !== true) {
+    return { eligible: false, reason: "missing-post-review-snapshot" };
+  }
+
+  const reusedReviewIds = coveringReviews.map((r) => r.id);
+  const coveredCriterionIds = criteria.map((c) => c.id);
+  const certificateSha256 = createHash("sha256")
+    .update(JSON.stringify({
+      taskId: task.id,
+      planVersion: task.planVersion,
+      stageIds: stages.map((s) => s.id),
+      reusedReviewIds,
+      coveredCriterionIds,
+      workspaceZeroDeltaChecked: workspaceZeroDeltaChecked === true,
+    }), "utf8")
+    .digest("hex");
+
+  return {
+    eligible: true,
+    mode: normalizedMode,
+    scope: stages.length === 1 ? "single-stage" : "multi-stage-all-reviewed",
+    reusedReviewIds,
+    coveredCriterionIds,
+    earliestReviewAt,
+    latestReviewAt,
+    workspaceZeroDeltaChecked: workspaceZeroDeltaChecked === true,
+    certificateSha256,
+  };
+}
+
+/**
+ * 在满足 evaluateCompletionFusion 全部 9 条硬门槛后，通过状态机合法边 reviewing → completed 完成结单。
+ * 不向 task.reviews 伪造合成记录，只写明 completionMode 与可审计证书 completionCertificate。
+ */
+export function applyFastFinalizeCompletion(store, evaluation, { evidence = "" } = {}) {
+  if (!evaluation?.eligible) {
+    fail(ERR.ILLEGAL_TRANSITION, "未满足终审证书复用条件，必须走独立整体验收", { reason: evaluation?.reason ?? "ineligible" });
+  }
+  const task = store.get();
+  if (!task || task.phase !== PHASES.REVIEWING || task.pendingCheckpoint?.kind !== "completion") {
+    fail(ERR.ILLEGAL_TRANSITION, "仅能在 completion reviewing 检查点下应用终审证书复用");
+  }
+  const completedAt = Date.now();
+  const completionEvidence = typeof evidence === "string" && evidence.trim()
+    ? evidence.trim()
+    : (task.pendingCheckpoint.evidence ?? "");
+  const certificate = {
+    mode: "verified-certificate-reuse",
+    scope: evaluation.scope,
+    planVersion: task.planVersion,
+    reusedReviewIds: evaluation.reusedReviewIds,
+    coveredCriterionIds: evaluation.coveredCriterionIds,
+    workspaceZeroDeltaChecked: evaluation.workspaceZeroDeltaChecked === true,
+    sha256: evaluation.certificateSha256,
+    verifiedAt: completedAt,
+  };
+  const patch = {
+    pendingCheckpoint: null,
+    completedAt,
+    completionEvidence,
+    completionMode: "verified-certificate-reuse",
+    completionCertificate: certificate,
+    updatedAt: completedAt,
+    ...(task.team?.issue ? { team: { ...task.team, issue: null } } : {}),
+  };
+  setPhase(store, PHASES.COMPLETED, patch);
+  return {
+    ok: true,
+    value: {
+      taskId: task.id,
+      phase: PHASES.COMPLETED,
+      queued: false,
+      fused: true,
+      completionMode: "verified-certificate-reuse",
+      completionCertificate: certificate,
+      reusedReviewIds: evaluation.reusedReviewIds,
+      coveredCriterionIds: evaluation.coveredCriterionIds,
+    },
+  };
+}
+
+/** 在 spawnReviewer 时把通过 H4.2 五门槛的内联证据写入 job.readCoverage。 */
+export function preseedInlineReadCoverage(store, jobId, inlineMeta) {
+  if (!inlineMeta?.eligible || !jobId) return false;
+  const task = store.get();
+  if (!task) return false;
+  let updated = false;
+  const reviewJobs = (task.reviewJobs ?? []).map((j) => {
+    if (j.id !== jobId) return j;
+    updated = true;
+    return {
+      ...j,
+      readCoverage: {
+        version: 1,
+        mode: "inline-embedded",
+        taskId: task.id,
+        reviewJobId: j.id,
+        planVersion: j.planVersion,
+        kind: j.kind,
+        stageId: j.stageId,
+        attempt: j.attempt,
+        scopeDigest: inlineMeta.scopeDigest,
+        requiredReportIds: inlineMeta.requiredReportIds,
+        coveredReportIds: [...inlineMeta.requiredReportIds],
+        snapshotComplete: true,
+        complete: true,
+        inlineBytes: inlineMeta.bytes,
+      },
+      readAt: Date.now(),
+      readPlanVersion: task.planVersion,
+    };
+  });
+  if (updated) store.set({ ...task, reviewJobs });
+  return updated;
 }
 
 /** 快照里这条报告是否完整（未摘要、未按字符截断、长度对得上）。 */
@@ -212,6 +925,22 @@ function assertReviewRead(task, job) {
     ],
   });
   if (coverage && coverage.planVersion === task.planVersion) {
+    // 无论内联预置还是交互式核读，只要账本携带 scopeDigest，裁决提交前必须实时复核新鲜度，防期间新报告/响应漂移
+    if (coverage.scopeDigest) {
+      const liveDigest = scopeDigestOf(task, job, required);
+      if (coverage.scopeDigest !== liveDigest) {
+        fail(
+          ERR.REVIEW_UNREAD,
+          coverage.mode === "inline-embedded"
+            ? "内联预置证据自派发后已发生变化，请先调用 mentor_task_status 重新核读最新证据"
+            : "被审证据或整改响应自上次核读后已发生变化，请先调用 mentor_task_status 重新核读最新状态",
+          {
+            needRead: needRead(required),
+            reason: coverage.mode === "inline-embedded" ? "inline-scope-digest-drifted" : "scope-digest-drifted",
+          },
+        );
+      }
+    }
     if (coverage.complete === true) return;
     const missing = required.filter(id => !(coverage.coveredReportIds ?? []).includes(id));
     fail(ERR.REVIEW_UNREAD, "本轮审查所需证据尚未读完：请先读取任务快照，再用 reportId 逐条读完被 24KB 预算裁掉的报告", {
@@ -318,7 +1047,8 @@ export function applyBoundReview(store, args, sessionId) {
   let result;
   if (job.kind === "stage") {
     const run = task.nodeRuns.find(r => r.stageId === job.stageId);
-    if (!run || run.status !== "reported" || run.attempt !== job.attempt || run.reports?.at(-1)?.planVersion !== task.planVersion) fail(ERR.REVIEW_STALE, "本阶段没有当前版本的待审报告");
+    const acceptProvisional = job.riskTier === "show" && run?.status === "provisional";
+    if (!run || (run.status !== "reported" && !acceptProvisional) || run.attempt !== job.attempt || run.reports?.at(-1)?.planVersion !== task.planVersion) fail(ERR.REVIEW_STALE, "本阶段没有当前版本的待审报告");
     result = HANDLERS.mentor_review_apply(store, { ...args, planVersion: job.planVersion, evidenceText: undefined });
     if (!result?.ok) return result;
     // 阶段分支的 review 由 handler 写入，这里补自审痕迹：
@@ -331,7 +1061,12 @@ export function applyBoundReview(store, args, sessionId) {
       store.set({ ...after, reviews });
     }
   } else {
-    if (!task.pendingCheckpoint || task.pendingCheckpoint.kind !== job.kind || task.pendingCheckpoint.planVersion !== task.planVersion) fail(ERR.REVIEW_STALE, "检查点已经失效");
+    const isOptimisticPlan = job.kind === "plan" && job.optimistic === true &&
+      task.optimisticPlanReview?.planVersion === job.planVersion &&
+      ["active", "reviewing"].includes(task.phase);
+    if (!isOptimisticPlan && (!task.pendingCheckpoint || task.pendingCheckpoint.kind !== job.kind || task.pendingCheckpoint.planVersion !== task.planVersion)) {
+      fail(ERR.REVIEW_STALE, "检查点已经失效");
+    }
     const allowedStageIds = job.kind === "plan" ? ["__plan__"] : ["__plan__", "__completion__", ...task.stages.map(s => s.id)];
     const prepared = prepareReviewFindings(task, { ...args, stageId: job.stageId, allowedStageIds,
       findings: (args.findings ?? []).map(f => typeof f === "string" ? f : createFinding({ ...f, stageId: job.stageId })) });
@@ -367,18 +1102,29 @@ export function applyBoundReview(store, args, sessionId) {
     }
     const findings = [...task.findings.map(f => marked.has(f.id) ? closeFinding(f, review.id, { allowOpen: true }) : f), ...review.findings];
     if (args.verdict === "pass" && findings.some(f => f.severity === "blocking" && f.status !== "closed" && (job.kind === "completion" || f.stageId === "__plan__"))) fail(ERR.BLOCKING_FINDING_OPEN, "还有未复核关闭的阻断项；请逐项核验后列入 markedResolved");
-    // 2026-11-09（T1/T2 契约）：裁决落点全部走 setPhase，且只用转移表里的合法边：
-    //   · plan pass  ：planning → awaiting-approval（要批）/ planning → active（自动批）
-    //   · plan revise：planning → planning（自环）
+    // 2026-11-09（T1/T2 契约）+ v2.3 异步乐观计划审：裁决落点全部走合法边：
+    //   · plan pass  ：planning → awaiting-approval（要批）/ planning → active（自动批）；乐观计划审保持当前 active/reviewing
+    //   · plan revise：planning → planning（自环）；乐观计划审保持当前 phase 并写 optimisticPlanReview.status="revised"
     //   · completion pass：reviewing → completed；revise：reviewing → active
-    // 以前这里直接 store.set({ ...task, phase }) 造了 reviewing → planning 这条不存在的边。
-    // 若当前 phase 走不通（例如人为构造 reviewing + 计划检查点），assertTransition 会抛
-    // E_ILLEGAL_TRANSITION 且不改状态 —— 这正是契约要求的行为。
-    const phase = args.verdict === "pass"
-      ? (job.kind === "completion" ? PHASES.COMPLETED : task.requireApproval ? PHASES.AWAITING_APPROVAL : PHASES.ACTIVE)
-      : (job.kind === "plan" ? PHASES.PLANNING : PHASES.ACTIVE);
-    const patch = { findings, reviews: [...task.reviews, review], pendingCheckpoint: null, updatedAt: Date.now() };
-    if (job.kind === "plan" && args.verdict === "pass" && !task.requireApproval) {
+    const phase = isOptimisticPlan
+      ? task.phase
+      : (args.verdict === "pass"
+          ? (job.kind === "completion" ? PHASES.COMPLETED : task.requireApproval ? PHASES.AWAITING_APPROVAL : PHASES.ACTIVE)
+          : (job.kind === "plan" ? PHASES.PLANNING : PHASES.ACTIVE));
+    const patch = {
+      findings,
+      reviews: [...task.reviews, review],
+      ...(isOptimisticPlan ? {
+        optimisticPlanReview: {
+          ...(task.optimisticPlanReview ?? {}),
+          status: args.verdict === "pass" ? "passed" : "revised",
+          reviewId: review.id,
+          completedAt: Date.now(),
+        },
+      } : { pendingCheckpoint: null }),
+      updatedAt: Date.now(),
+    };
+    if (!isOptimisticPlan && job.kind === "plan" && args.verdict === "pass" && !task.requireApproval) {
       patch.approvedPlanVersion = task.planVersion;
       patch.approvedAt = Date.now();
     }
@@ -387,8 +1133,10 @@ export function applyBoundReview(store, args, sessionId) {
       patch.completionEvidence = task.pendingCheckpoint.evidence;
       if (task.team?.issue) patch.team = { ...task.team, issue: null };
     }
-    const next = setPhase(store, phase, patch);
-    result = { ok: true, value: { taskId: task.id, reviewId: review.id, closedFindingIds: [...marked], verdict: review.verdict, phase, kind: job.kind, stageId: job.stageId, attempt: job.attempt } };
+    const next = isOptimisticPlan
+      ? (store.set({ ...task, ...patch }), store.get())
+      : setPhase(store, phase, patch);
+    result = { ok: true, value: { taskId: task.id, reviewId: review.id, closedFindingIds: [...marked], verdict: review.verdict, phase, kind: job.kind, stageId: job.stageId, attempt: job.attempt, ...(isOptimisticPlan ? { optimisticPlanReview: true } : {}) } };
   }
   const current = store.get();
   const continuation = current.continuation?.kind === "review-failed" && current.continuation.reviewJobId === job.id ? null : current.continuation;
@@ -398,9 +1146,18 @@ export function applyBoundReview(store, args, sessionId) {
         ? { ...f, reviewOrder: { planVersion: job.planVersion, stageId: job.stageId, criterionId: deferred } }
         : f)
     : current.findings;
+  const settledAt = Date.now();
   const settled = { ...current, findings: taggedFindings,
     ...(continuation === undefined ? {} : { continuation }),
-    ...(orderIssue && {reviewOrderIssues:[...(current.reviewOrderIssues ?? []),orderIssue]}), reviewJobs: (current.reviewJobs ?? []).map(j => j.id === job.id ? { ...j, status: "completed", reviewId: result.value.reviewId, verdict: args.verdict, updatedAt: Date.now() } : j) };
+    ...(orderIssue && {reviewOrderIssues:[...(current.reviewOrderIssues ?? []),orderIssue]}), reviewJobs: (current.reviewJobs ?? []).map(j => j.id === job.id ? {
+      ...j,
+      status: "completed",
+      reviewId: result.value.reviewId,
+      verdict: args.verdict,
+      completedAt: settledAt,
+      durationMs: Number.isFinite(j.startedAt) ? Math.max(0, settledAt - j.startedAt) : null,
+      updatedAt: settledAt,
+    } : j) };
   store.set(settled);
 
   // v0.3：阶段返工熔断（Run Budget）

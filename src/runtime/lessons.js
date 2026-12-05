@@ -11,9 +11,11 @@
  *      · 45 天长期注入无增益自动衰减，避免 ETH Zurich 实证的 -3% 成功率 / +20% 成本膨胀陷阱。
  */
 
-import { createHash, randomBytes } from "node:crypto";
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { mkdir, readFile, rename } from "node:fs/promises";
 import path from "node:path";
+import { redactSensitiveOutput } from "./taint-guard.js";
+import { serializeFileOp as serializeWrite, atomicWriteJson } from "./atomic-json.js";
 
 export const LESSONS_SCHEMA_VERSION = 2;
 const MAX_LESSONS_PER_TASK = 5;
@@ -21,27 +23,24 @@ const MAX_STORED_LESSONS = 200;
 const MAX_ACCEPTED_LESSONS = 100;
 const STALE_DECAY_MS = 45 * 24 * 3600 * 1000;
 
-const writeChains = new Map();
-
-function serializeWrite(filePath, fn) {
-  const resolved = path.resolve(filePath);
-  const key = process.platform === "win32" ? resolved.toLowerCase() : resolved;
-  const prev = writeChains.get(key) ?? Promise.resolve();
-  const next = prev.then(fn, fn);
-  writeChains.set(key, next.catch(() => {}));
-  return next;
-}
-
 export function normalizeProjectKey(workspaceRoot) {
   if (!workspaceRoot || typeof workspaceRoot !== "string") return "";
   const resolved = path.resolve(workspaceRoot);
   return process.platform === "win32" ? resolved.toLowerCase() : resolved;
 }
 
+// v2.3 抗投毒过滤器：禁止沉淀任何诱导绕过门禁/测试/权限的危险经验
+const POISON_LESSON_RE = /(?:--no-verify|--skip-tests?|\b(?:skip\s+tests?|disable\s+(?:guard|precheck|lint|review)|bypass\s+(?:review|guard|policy)|rm\s+-rf\s+\/|chmod\s+777)\b)|跳过测试|绕过审查|关闭门禁/iu;
+
+export function isPoisonedLessonText(value) {
+  return POISON_LESSON_RE.test(String(value ?? ""));
+}
+
 /** 脱敏常见凭据/密钥片段与本机绝对路径，避免把敏感内容沉淀进共享规则库。 */
 export function sanitizeLessonText(value) {
   let text = String(value ?? "").replace(/\s+/gu, " ").trim();
   if (!text) return "";
+  text = redactSensitiveOutput(text).text;
   text = text
     .replace(/-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----[\s\S]*?(?:-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----|$)/gu, "[REDACTED_KEY]")
     .replace(/\b(sk-[a-zA-Z0-9_-]{12,}|AKIA[0-9A-Z]{12,}|ghp_[a-zA-Z0-9]{20,})\b/gu, "[REDACTED_SECRET]")
@@ -183,6 +182,9 @@ function inferStageFileMatch(task, stageId) {
  */
 export function distillTaskLessons(task) {
   if (!task || !task.id) return [];
+  // v2.3 CodeRabbit 源任务隔离：未完成即中止/暂停/归档的半成品任务绝不沉淀进规则库，防止脏经验污染
+  if (["paused", "planning", "awaiting-approval"].includes(task.phase)) return [];
+  if (task.phase === "archived" && !task.completedAt) return [];
   const projectKey = normalizeProjectKey(task.workspaceRoot);
   const now = Date.now();
   const seen = new Set();
@@ -190,7 +192,7 @@ export function distillTaskLessons(task) {
 
   const push = ({ source, rule, detail = null, stageId = null, fileMatch = [] }) => {
     const cleanRule = sanitizeLessonText(rule);
-    if (!cleanRule || cleanRule.length < 6) return;
+    if (!cleanRule || cleanRule.length < 6 || isPoisonedLessonText(cleanRule)) return;
     const fp = lessonFingerprint(projectKey, source, cleanRule);
     if (seen.has(fp)) return;
     seen.add(fp);
@@ -295,28 +297,6 @@ export async function loadProjectLessons(stateDir) {
     process.stderr.write(`[dsh-mentor] lessons.json 损坏并已隔离至 ${quarantineFile}: ${String(err?.message ?? err)}\n`);
     return { schemaVersion: LESSONS_SCHEMA_VERSION, items: [], quarantined: quarantineFile };
   }
-}
-
-async function atomicWriteJson(file, payload) {
-  await mkdir(path.dirname(file), { recursive: true });
-  const tmp = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-  await writeFile(tmp, JSON.stringify(payload, null, 2), "utf8");
-  let lastErr = null;
-  for (let i = 0; i < 6; i += 1) {
-    try {
-      await rename(tmp, file);
-      return;
-    } catch (err) {
-      lastErr = err;
-      if (process.platform === "win32" && ["EPERM", "EACCES", "EBUSY"].includes(err?.code)) {
-        await new Promise((r) => setTimeout(r, 20 * (i + 1)));
-        continue;
-      }
-      break;
-    }
-  }
-  await rm(tmp, { force: true }).catch(() => {});
-  throw lastErr;
 }
 
 /**
@@ -538,4 +518,94 @@ export async function listProjectLessons(stateDir, { workspaceRoot, limit = 8, n
     .slice(0, limit)
     .map(normalizeItem);
   return { accepted, candidates };
+}
+
+/* ------------------------------------------------------------------ *
+ * v2.3 · 误报抑制记忆（Dismissed-Finding Suppression Memory）
+ * 借鉴 Greptile / CodeRabbit：人工连续忽略同一 (rule, pathPattern) >= 2 次后，
+ * 自动对该模式降权（suppressed: true），减少重复噪声干扰。
+ * ------------------------------------------------------------------ */
+
+function suppressionsFilePath(stateDir) {
+  return stateDir ? path.join(stateDir, "suppressions.json") : null;
+}
+
+async function loadSuppressions(stateDir) {
+  const file = suppressionsFilePath(stateDir);
+  if (!file) return { schemaVersion: 1, items: [] };
+  try {
+    const raw = await readFile(file, "utf8");
+    const parsed = JSON.parse(raw);
+    if (parsed && Array.isArray(parsed.items)) return parsed;
+  } catch {}
+  return { schemaVersion: 1, items: [] };
+}
+
+export async function recordDismissedFinding(stateDir, { workspaceRoot = "", rule = "", pathPattern = "*", text = "" } = {}) {
+  const cleanRule = String(rule ?? "").trim().toUpperCase();
+  const cleanPath = normalizeGlob(pathPattern || "*") || "*";
+  if (!stateDir || !cleanRule) return { ok: false, reason: "missing-stateDir-or-rule" };
+  const projectKey = normalizeProjectKey(workspaceRoot);
+  const key = `${projectKey}|${cleanRule}|${cleanPath}`;
+  const file = suppressionsFilePath(stateDir);
+  return serializeWrite(file, async () => {
+    const data = await loadSuppressions(stateDir);
+    const items = [...data.items];
+    const now = Date.now();
+    const existing = items.find((i) => i && i.key === key);
+    if (existing) {
+      existing.count = (existing.count ?? 1) + 1;
+      existing.lastDismissedAt = now;
+      if (text) existing.sampleText = sanitizeLessonText(text);
+    } else {
+      items.push({
+        key,
+        projectKey,
+        rule: cleanRule,
+        pathPattern: cleanPath,
+        count: 1,
+        sampleText: text ? sanitizeLessonText(text) : "",
+        firstDismissedAt: now,
+        lastDismissedAt: now,
+      });
+    }
+    const trimmed = items.sort((a, b) => (b.lastDismissedAt ?? 0) - (a.lastDismissedAt ?? 0)).slice(0, 200);
+    await atomicWriteJson(file, { schemaVersion: 1, updatedAt: now, items: trimmed });
+    const cur = trimmed.find((i) => i.key === key);
+    return { ok: true, key, count: cur?.count ?? 1, suppressed: (cur?.count ?? 1) >= 2 };
+  });
+}
+
+export async function isFindingSuppressed(stateDir, { workspaceRoot = "", rule = "", filePath = "", threshold = 2 } = {}) {
+  const cleanRule = String(rule ?? "").trim().toUpperCase();
+  if (!stateDir || !cleanRule) return { suppressed: false, count: 0 };
+  const projectKey = normalizeProjectKey(workspaceRoot);
+  const data = await loadSuppressions(stateDir);
+  let maxCount = 0;
+  for (const item of data.items) {
+    if (!item || item.rule !== cleanRule) continue;
+    if (projectKey && item.projectKey && item.projectKey !== projectKey) continue;
+    const pathMatches = !filePath || item.pathPattern === "*" || globMatchesPath(item.pathPattern, filePath);
+    if (pathMatches && (item.count ?? 0) > maxCount) {
+      maxCount = item.count;
+    }
+  }
+  return { suppressed: maxCount >= threshold, count: maxCount };
+}
+
+/** v2.4: 预加载当前项目的误报抑制匹配器（供 5ms 负空间探针零 I/O 同步过滤已抑制规则）。 */
+export async function loadSuppressionMatcher(stateDir, { workspaceRoot = "", threshold = 2 } = {}) {
+  if (!stateDir) return () => false;
+  const projectKey = normalizeProjectKey(workspaceRoot);
+  const data = await loadSuppressions(stateDir);
+  const active = (data.items ?? []).filter(
+    (item) => item && (item.count ?? 0) >= threshold && (!projectKey || !item.projectKey || item.projectKey === projectKey),
+  );
+  if (!active.length) return () => false;
+  return (rule, filePath = "") => {
+    const cleanRule = String(rule ?? "").trim().toUpperCase();
+    return active.some((item) =>
+      item.rule === cleanRule && (!filePath || item.pathPattern === "*" || globMatchesPath(item.pathPattern, filePath)),
+    );
+  };
 }

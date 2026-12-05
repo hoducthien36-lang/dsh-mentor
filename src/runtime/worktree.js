@@ -12,9 +12,12 @@
  */
 
 import { execFile } from "node:child_process";
-import { appendFile, mkdir, readFile, unlink, writeFile } from "node:fs/promises";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { appendFile, lstat, mkdir, readFile, realpath, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { detectVcsCapabilities, structuralThreeWayMerge } from "./structural-merge.js";
+import { collectFilterDisableFlags } from "./workspace-diff.js";
 
 const GIT_TIMEOUT_MS = 30_000;
 const GIT_MAX_BUFFER = 4 * 1024 * 1024;
@@ -22,14 +25,34 @@ const WORKTREE_DIR_NAME = ".mentor-worktrees";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const safeSlug = (v) => String(v ?? "x").replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40) || "x";
+const normalizeRepoKey = (p) => {
+  const abs = path.resolve(String(p ?? ""));
+  return process.platform === "win32" ? abs.toLowerCase() : abs;
+};
 
-export function runGit(cwd, args, { timeoutMs = GIT_TIMEOUT_MS } = {}) {
+/** H1.2：仓库级异步 FIFO 互斥锁，彻底消除 Team 并发派发时的 .git/index.lock 与 git apply 写竞争。 */
+const repoMergeMutex = new Map();
+
+export function withRepoWorktreeLock(repoRoot, fn) {
+  const key = normalizeRepoKey(repoRoot);
+  const prior = repoMergeMutex.get(key) ?? Promise.resolve();
+  const next = prior.then(() => fn(), () => fn());
+  const tail = next.then(() => {}, () => {});
+  repoMergeMutex.set(key, tail);
+  tail.finally(() => {
+    if (repoMergeMutex.get(key) === tail) repoMergeMutex.delete(key);
+  });
+  return next;
+}
+
+export function runGit(cwd, args, { timeoutMs = GIT_TIMEOUT_MS, env = null } = {}) {
   return new Promise((resolve) => {
     execFile("git", args, {
       cwd,
       timeout: timeoutMs,
       maxBuffer: GIT_MAX_BUFFER,
       windowsHide: true,
+      ...(env ? { env: { ...process.env, ...env } } : {}),
     }, (error, stdout, stderr) => {
       resolve({
         ok: !error,
@@ -39,6 +62,134 @@ export function runGit(cwd, args, { timeoutMs = GIT_TIMEOUT_MS } = {}) {
       });
     });
   });
+}
+
+async function unlinkSilent(filePath) {
+  for (let i = 0; i < 4; i += 1) {
+    try { await unlink(filePath); return; } catch (err) {
+      if (err?.code === "ENOENT") return;
+      await sleep(25 * (i + 1));
+    }
+  }
+}
+
+/** P0-1：带完整 filter/hook/fsmonitor 禁用的安全 git 执行器，杜绝不可信仓库 RCE。 */
+async function runSafeGit(repoRoot, cwd, args, opts = {}) {
+  const noFilterFlags = await collectFilterDisableFlags(repoRoot);
+  return runGit(cwd, [...noFilterFlags, ...args], opts);
+}
+
+/** P0-1：校验结构化合并读写路径严格位于 repoRoot 内且沿途无符号链接/Windows Junction。 */
+async function assertSafeRepoFile(repoRoot, relPath) {
+  const norm = String(relPath ?? "").replace(/\\/gu, "/").replace(/^\.\//u, "");
+  if (!norm || path.posix.isAbsolute(norm) || /^[a-zA-Z]:/u.test(norm) || norm.split("/").includes("..")) return null;
+  let rootReal = path.resolve(repoRoot);
+  try { rootReal = await realpath(repoRoot); } catch {}
+  const abs = path.resolve(rootReal, norm);
+  const relCheck = path.relative(rootReal, abs);
+  if (!relCheck || relCheck === ".." || relCheck.startsWith(`..${path.sep}`) || path.isAbsolute(relCheck)) return null;
+  let cur = rootReal;
+  for (const seg of norm.split("/").filter(Boolean)) {
+    cur = path.join(cur, seg);
+    try {
+      const st = await lstat(cur);
+      if (st.isSymbolicLink()) return null;
+    } catch (err) {
+      if (err?.code === "ENOENT") break;
+      return null;
+    }
+  }
+  return abs;
+}
+
+/**
+ * H1.1：脱离式影子树快照（Detached Shadow-Base Commit）。
+ *
+ * 在独立临时 GIT_INDEX_FILE 中对当前工作区（包含 Wave 1..k-1 已合入但未提交的文件）
+ * 生成 `git write-tree` + `git commit-tree`，**零修改用户 HEAD、分支和 .git/index**！
+ * 彻底根除 Wave 2 worktree 必抛 `worktree-dirty-workspace` 及看不到 Wave 1 文件的致命 Bug。
+ */
+export async function captureWaveBaseCommit({ repoRoot, baseHead = null }) {
+  return withRepoWorktreeLock(repoRoot, async () => {
+    const headRes = await runGit(repoRoot, ["rev-parse", "--verify", "HEAD"]);
+    if (!headRes.ok || !headRes.stdout.trim()) {
+      return { ok: false, reason: "git-head-missing", detail: headRes.stderr.trim() };
+    }
+    const currentHead = headRes.stdout.trim();
+    if (baseHead && currentHead !== baseHead) {
+      return { ok: false, reason: "head-drifted", detail: `HEAD 已从 ${baseHead.slice(0, 8)} 漂移至 ${currentHead.slice(0, 8)}` };
+    }
+
+    const tmpIdx = path.join(tmpdir(), `mentor-wave-idx-${process.pid}-${randomBytes(6).toString("hex")}`);
+    const env = {
+      GIT_INDEX_FILE: tmpIdx,
+      GIT_OPTIONAL_LOCKS: "0",
+      GIT_TERMINAL_PROMPT: "0",
+    };
+    try {
+      await ensureGitExclude(repoRoot);
+      const readTree = await runSafeGit(repoRoot, repoRoot, ["read-tree", currentHead], { env });
+      if (!readTree.ok) {
+        return { ok: false, reason: "wave-read-tree-failed", detail: readTree.stderr.trim() };
+      }
+      // 添加当前工作区全部非忽略改动（.mentor-worktrees/ 已由 .git/info/exclude 排除；已禁用全部外部过滤器与钩子）
+      const addAll = await runSafeGit(repoRoot, repoRoot, ["-c", "core.longpaths=true", "add", "-A"], { env });
+      if (!addAll.ok) {
+        return { ok: false, reason: "wave-add-failed", detail: addAll.stderr.trim() };
+      }
+      const treeRes = await runSafeGit(repoRoot, repoRoot, ["write-tree"], { env });
+      if (!treeRes.ok || !treeRes.stdout.trim()) {
+        return { ok: false, reason: "wave-write-tree-failed", detail: treeRes.stderr.trim() };
+      }
+      const waveTreeSha = treeRes.stdout.trim();
+      const headTreeRes = await runSafeGit(repoRoot, repoRoot, ["rev-parse", `${currentHead}^{tree}`]);
+      if (headTreeRes.ok && headTreeRes.stdout.trim() === waveTreeSha) {
+        return {
+          ok: true,
+          initialHead: currentHead,
+          waveBaseCommit: currentHead,
+          waveTreeSha,
+          hasDirtyOverlay: false,
+        };
+      }
+      const commitRes = await runSafeGit(repoRoot, repoRoot, [
+        "-c", "user.name=dsh-mentor",
+        "-c", "user.email=mentor@local",
+        "commit-tree", waveTreeSha, "-p", currentHead, "-m", "mentor-wave-base",
+      ], { env });
+      if (!commitRes.ok || !commitRes.stdout.trim()) {
+        return { ok: false, reason: "wave-commit-tree-failed", detail: commitRes.stderr.trim() };
+      }
+      return {
+        ok: true,
+        initialHead: currentHead,
+        waveBaseCommit: commitRes.stdout.trim(),
+        waveTreeSha,
+        hasDirtyOverlay: true,
+      };
+    } finally {
+      await unlinkSilent(tmpIdx);
+      await unlinkSilent(`${tmpIdx}.lock`);
+    }
+  });
+}
+
+/** 计算当前主工作区树哈希（不碰 .git/index），用于合并前验证期间无外部未协调修改。 */
+async function computeWorkingTreeSha(repoRoot, currentHead) {
+  const tmpIdx = path.join(tmpdir(), `mentor-wt-chk-${process.pid}-${randomBytes(6).toString("hex")}`);
+  const env = { GIT_INDEX_FILE: tmpIdx, GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0" };
+  try {
+    await ensureGitExclude(repoRoot);
+    const rt = await runSafeGit(repoRoot, repoRoot, ["read-tree", currentHead], { env });
+    if (!rt.ok) return null;
+    const add = await runSafeGit(repoRoot, repoRoot, ["-c", "core.longpaths=true", "add", "-A"], { env });
+    if (!add.ok) return null;
+    const wt = await runSafeGit(repoRoot, repoRoot, ["write-tree"], { env });
+    return wt.ok ? wt.stdout.trim() : null;
+  } finally {
+    await unlinkSilent(tmpIdx);
+    await unlinkSilent(`${tmpIdx}.lock`);
+  }
 }
 
 /** 探测工作区是否为有效 Git 仓库并固定基线 HEAD。 */
@@ -51,19 +202,24 @@ export async function probeGitWorktree(workspaceRoot) {
     return { available: false, reason: "not-a-git-repo", detail: top.stderr.trim() };
   }
   const repoRoot = path.resolve(top.stdout.trim());
-  const head = await runGit(repoRoot, ["rev-parse", "--verify", "HEAD"]);
+  const head = await runSafeGit(repoRoot, repoRoot, ["rev-parse", "--verify", "HEAD"]);
   if (!head.ok || !head.stdout.trim()) {
     return { available: false, reason: "git-head-missing", detail: head.stderr.trim() };
   }
-  const status = await runGit(repoRoot, ["status", "--porcelain"]);
+  const status = await runSafeGit(repoRoot, repoRoot, ["-c", "core.quotepath=false", "status", "--porcelain"]);
   const dirtyFiles = status.ok
     ? status.stdout.split(/\r?\n/u).filter((l) => l.trim().length > 0).map((l) => l.slice(3).trim())
     : [];
+  const vcs = detectVcsCapabilities(repoRoot);
   return {
     available: true,
     repoRoot,
     baseHead: head.stdout.trim(),
     dirtyFiles,
+    vcs: vcs.vcs,
+    hasJujutsu: vcs.hasJujutsu,
+    isSparseCheckout: vcs.isSparseCheckout,
+    hasMergiraf: vcs.hasMergiraf,
   };
 }
 
@@ -84,51 +240,61 @@ async function ensureGitExclude(repoRoot) {
   } catch { /* non-fatal */ }
 }
 
-/** 为单个并行 worker 创建物理隔离的 Git worktree 与临时分支。 */
-export async function createWorkerWorktree({ repoRoot, batchId, stageId, attempt = 1, baseHead }) {
-  await ensureGitExclude(repoRoot);
-  const worktreesBase = path.join(repoRoot, WORKTREE_DIR_NAME);
-  await mkdir(worktreesBase, { recursive: true });
-  const slug = `${safeSlug(batchId)}-${safeSlug(stageId)}-a${attempt}-${Date.now().toString(36).slice(-4)}`;
-  const worktreePath = path.join(worktreesBase, slug);
-  const branch = `mentor-wt/${slug}`;
+/** 为单个并行 worker 创建物理隔离的 Git worktree 与临时分支（H1.4 + P0-1/P0-3：互斥锁 + 禁 filter/hook + UUID 零碰撞 + 长路径安全）。 */
+export async function createWorkerWorktree({ repoRoot, batchId, stageId, attempt = 1, baseHead, waveBaseCommit = null }) {
+  return withRepoWorktreeLock(repoRoot, async () => {
+    await ensureGitExclude(repoRoot);
+    const useTempRoot = process.platform === "win32" && path.resolve(repoRoot).length > 100;
+    const worktreesBase = useTempRoot
+      ? path.join(tmpdir(), "dsh-mentor-wt", createHash("sha1").update(normalizeRepoKey(repoRoot)).digest("hex").slice(0, 8))
+      : path.join(repoRoot, WORKTREE_DIR_NAME);
+    await mkdir(worktreesBase, { recursive: true });
+    const slug = `${safeSlug(batchId)}-${safeSlug(stageId)}-a${attempt}-${randomUUID().slice(0, 8)}`;
+    const worktreePath = path.join(worktreesBase, slug);
+    const branch = `mentor-wt/${slug}`;
+    const startPoint = waveBaseCommit || baseHead;
 
-  const added = await runGit(repoRoot, ["worktree", "add", "-b", branch, worktreePath, baseHead]);
-  if (!added.ok) {
+    const added = await runSafeGit(repoRoot, repoRoot, [
+      "-c", "core.longpaths=true",
+      "worktree", "add", "-b", branch, worktreePath, startPoint,
+    ]);
+    if (!added.ok) {
+      return {
+        ok: false,
+        reason: "worktree-create-failed",
+        detail: added.stderr.trim() || added.stdout.trim(),
+      };
+    }
     return {
-      ok: false,
-      reason: "worktree-create-failed",
-      detail: added.stderr.trim() || added.stdout.trim(),
+      ok: true,
+      repoRoot,
+      baseHead,
+      waveBaseCommit: startPoint,
+      worktreePath,
+      branch,
     };
-  }
-  return {
-    ok: true,
-    repoRoot,
-    baseHead,
-    worktreePath,
-    branch,
-  };
+  });
 }
 
-/** 采集隔离 worktree 中的全部改动并提交到临时分支（不触碰主分支）。 */
+/** 采集隔离 worktree 中的全部改动并提交到临时分支（不触碰主分支；P0-1 禁用全部外部过滤器/钩子/ext-diff 并用 -z 安全解析非 ASCII 路径）。 */
 export async function captureWorktreeDiff({ worktreePath, stageId, attempt = 1 }) {
-  const add = await runGit(worktreePath, ["add", "-A"]);
+  const add = await runSafeGit(worktreePath, worktreePath, ["-c", "core.longpaths=true", "add", "-A"]);
   if (!add.ok) {
     return { ok: false, reason: "worktree-stage-failed", detail: add.stderr.trim() };
   }
-  const names = await runGit(worktreePath, ["diff", "--cached", "--name-only"]);
+  const names = await runSafeGit(worktreePath, worktreePath, ["-c", "core.quotepath=false", "diff", "--no-ext-diff", "--no-textconv", "--cached", "--name-only", "-z"]);
   const changedFiles = names.ok
-    ? names.stdout.split(/\r?\n/u).map((s) => s.trim()).filter(Boolean)
+    ? names.stdout.split("\0").map((s) => s.trim()).filter(Boolean)
     : [];
   if (!changedFiles.length) {
     return { ok: true, hasChanges: false, changedFiles: [], diffStat: "", patch: "", commitSha: null };
   }
-  const statRes = await runGit(worktreePath, ["diff", "--cached", "--stat"]);
-  const patchRes = await runGit(worktreePath, ["diff", "--cached", "--binary"]);
+  const statRes = await runSafeGit(worktreePath, worktreePath, ["-c", "core.quotepath=false", "diff", "--no-ext-diff", "--no-textconv", "--cached", "--stat"]);
+  const patchRes = await runSafeGit(worktreePath, worktreePath, ["-c", "core.quotepath=false", "diff", "--no-ext-diff", "--no-textconv", "--cached", "--binary"]);
   if (!patchRes.ok) {
     return { ok: false, reason: "worktree-diff-failed", detail: patchRes.stderr.trim() };
   }
-  const commit = await runGit(worktreePath, [
+  const commit = await runSafeGit(worktreePath, worktreePath, [
     "-c", "user.name=dsh-mentor",
     "-c", "user.email=mentor@local",
     "commit", "--no-verify", "--no-gpg-sign", "-m", `mentor-wt: ${stageId} attempt ${attempt}`,
@@ -173,85 +339,109 @@ export async function hasWorktreeChanges(worktreePath, baseHead) {
 }
 
 /**
- * 顺序合并闸门：
- *   1. 重新校验主仓库 HEAD === baseHead（防基线漂移）；
- *   2. 逐个用 `git apply --check --3way` 预检并应用补丁到主工作区；
- *   3. 任一冲突立即中止后续合并，已冲突分支保留供人工/主会话处理。
+ * H1.3：可逆补丁气闸回滚（供 M3 推测流水线 Show 判 revise 时原子撤销单阶段补丁）。
  */
-export async function mergeWorktreeSequential({ repoRoot, baseHead, items = [], canMerge = null }) {
-  const results = [];
-  if (typeof canMerge === "function" && !canMerge()) {
-    for (const item of items) {
-      results.push({
-        stageId: item.stageId,
-        branch: item.branch,
-        status: "aborted-task-inactive",
-        keepBranch: Boolean(item.hasChanges),
-        detail: "任务已暂停、归档或计划变更，已停止合入并保留隔离分支",
-      });
-    }
-    return { ok: false, reason: "task-inactive", results };
-  }
-  const headNow = await runGit(repoRoot, ["rev-parse", "--verify", "HEAD"]);
-  if (!headNow.ok || headNow.stdout.trim() !== baseHead) {
-    for (const item of items) {
-      results.push({
-        stageId: item.stageId,
-        branch: item.branch,
-        status: "head-drifted",
-        keepBranch: Boolean(item.hasChanges),
-        detail: `主仓库 HEAD 已从 ${baseHead.slice(0, 8)} 漂移至 ${(headNow.stdout || "").trim().slice(0, 8) || "unknown"}，已停止自动合入并保留分支 ${item.branch}`,
-      });
-    }
-    return { ok: false, reason: "head-drifted", results };
-  }
-
-  let halted = false;
-  let haltReason = null;
-  for (const item of items) {
-    if (!item.hasChanges || !item.patch) {
-      results.push({ stageId: item.stageId, branch: item.branch, status: "no-changes", keepBranch: false });
-      continue;
-    }
-    if (halted) {
-      results.push({
-        stageId: item.stageId,
-        branch: item.branch,
-        status: haltReason === "task-inactive" ? "aborted-task-inactive" : "skipped-after-conflict",
-        keepBranch: true,
-        detail: haltReason === "task-inactive"
-          ? `任务已停止，分支 ${item.branch} 已保留`
-          : `因前置阶段合并冲突而暂停合入，分支 ${item.branch} 已保留`,
-      });
-      continue;
-    }
-    if (typeof canMerge === "function" && !canMerge()) {
-      halted = true;
-      haltReason = "task-inactive";
-      results.push({
-        stageId: item.stageId,
-        branch: item.branch,
-        status: "aborted-task-inactive",
-        keepBranch: true,
-        detail: `应用补丁前检测到任务已停止，已终止合入并保留分支 ${item.branch}`,
-      });
-      continue;
-    }
-    const patchFile = path.join(tmpdir(), `mentor-wt-${safeSlug(item.stageId)}-${Date.now().toString(36)}.patch`);
+export async function revertAirlockPatch({ repoRoot, patch, stageId = "unknown" }) {
+  if (!repoRoot || !patch) return { ok: false, reason: "missing-patch" };
+  return withRepoWorktreeLock(repoRoot, async () => {
+    const patchFile = path.join(tmpdir(), `mentor-rev-${safeSlug(stageId)}-${randomUUID().slice(0, 8)}.patch`);
     try {
-      await writeFile(patchFile, item.patch, "utf8");
-      // 必须用纯 --check（不带 --3way）：--3way 遇冲突会直接向工作区写冲突标记；
-      // 纯 --check 完全只读，冲突时零污染主工作区并保留隔离分支。
-      const dryRun = await runGit(repoRoot, ["apply", "--check", patchFile]);
-      if (!dryRun.ok) {
-        halted = true;
-        haltReason = "merge-conflict";
+      await writeFile(patchFile, patch, "utf8");
+      const check = await runSafeGit(repoRoot, repoRoot, ["-c", "core.longpaths=true", "apply", "--reverse", "--check", patchFile]);
+      if (!check.ok) {
+        return { ok: false, reason: "reverse-patch-conflict", detail: check.stderr.trim() || "补丁已与后续改动纠缠，无法单步逆转" };
+      }
+      const applied = await runSafeGit(repoRoot, repoRoot, ["-c", "core.longpaths=true", "apply", "--reverse", patchFile]);
+      if (!applied.ok) {
+        return { ok: false, reason: "reverse-patch-failed", detail: applied.stderr.trim() };
+      }
+      return { ok: true, stageId };
+    } finally {
+      await unlinkSilent(patchFile);
+    }
+  });
+}
+
+/**
+ * 顺序合并闸门（v2.1 M2：H1.1 影子树验证 + H1.2 仓库 FIFO 互斥锁 + H1.3 可逆补丁气闸 + 结构化合并兜底）：
+ *   1. 在仓库级异步 FIFO 互斥锁内校验 HEAD === baseHead，若提供 expectedTreeSha 则额外校验期间无外部未协调修改；
+ *   2. 逐个用 `git apply --check` 预检并应用补丁到主工作区（零污染）；冲突时可尝试 JSON/Import 无冲突结构化三路合并；
+ *   3. 合入后记录可逆气闸元数据（airlock），任一真冲突立即中止后续合并并保留隔离分支。
+ */
+export async function mergeWorktreeSequential({
+  repoRoot,
+  baseHead,
+  expectedTreeSha = null,
+  allowedTreeShas = null,
+  items = [],
+  canMerge = null,
+  enableStructuralMerge = true,
+}) {
+  return withRepoWorktreeLock(repoRoot, async () => {
+    const results = [];
+    if (typeof canMerge === "function" && !canMerge()) {
+      for (const item of items) {
         results.push({
           stageId: item.stageId,
           branch: item.branch,
-          status: "conflict",
+          status: "aborted-task-inactive",
+          keepBranch: Boolean(item.hasChanges),
+          detail: "任务已暂停、归档或计划变更，已停止合入并保留隔离分支",
+        });
+      }
+      return { ok: false, reason: "task-inactive", results };
+    }
+    const headNow = await runSafeGit(repoRoot, repoRoot, ["rev-parse", "--verify", "HEAD"]);
+    if (!headNow.ok || headNow.stdout.trim() !== baseHead) {
+      for (const item of items) {
+        results.push({
+          stageId: item.stageId,
+          branch: item.branch,
+          status: "head-drifted",
+          keepBranch: Boolean(item.hasChanges),
+          detail: `主仓库 HEAD 已从 ${baseHead.slice(0, 8)} 漂移至 ${(headNow.stdout || "").trim().slice(0, 8) || "unknown"}，已停止自动合入并保留分支 ${item.branch}`,
+        });
+      }
+      return { ok: false, reason: "head-drifted", results };
+    }
+    const extraAllowed = typeof allowedTreeShas === "function"
+      ? allowedTreeShas()
+      : (Array.isArray(allowedTreeShas) ? allowedTreeShas : []);
+    const acceptedShas = new Set([expectedTreeSha, ...extraAllowed].filter(Boolean));
+    if (acceptedShas.size > 0) {
+      const liveTreeSha = await computeWorkingTreeSha(repoRoot, baseHead);
+      if (!liveTreeSha || !acceptedShas.has(liveTreeSha)) {
+        for (const item of items) {
+          results.push({
+            stageId: item.stageId,
+            branch: item.branch,
+            status: "workspace-drifted",
+            keepBranch: Boolean(item.hasChanges),
+            detail: !liveTreeSha
+              ? `无法校验主工作区树哈希（fail-closed），已停止自动合入并保留分支 ${item.branch}`
+              : `主工作区在波次执行期间发生外部未协调改动（树哈希 ${(expectedTreeSha || "").slice(0, 8)} → ${liveTreeSha.slice(0, 8)}），已停止自动合入并保留分支 ${item.branch}`,
+          });
+        }
+        return { ok: false, reason: "workspace-drifted", results };
+      }
+    }
+
+    let halted = false;
+    let haltReason = null;
+    for (const item of items) {
+      if (!item.hasChanges || !item.patch) {
+        results.push({ stageId: item.stageId, branch: item.branch, status: "no-changes", keepBranch: false });
+        continue;
+      }
+      if (halted) {
+        results.push({
+          stageId: item.stageId,
+          branch: item.branch,
+          status: haltReason === "task-inactive" ? "aborted-task-inactive" : "skipped-after-conflict",
           keepBranch: true,
-          detail: dryRun.stderr.trim() || "补丁预检冲突，已停止合入并保留隔离分支",
+          detail: haltReason === "task-inactive"
+            ? `任务已停止，分支 ${item.branch} 已保留`
+            : `因前置阶段合并冲突而暂停合入，分支 ${item.branch} 已保留`,
         });
         continue;
       }
@@ -267,63 +457,173 @@ export async function mergeWorktreeSequential({ repoRoot, baseHead, items = [], 
         });
         continue;
       }
-      const applied = await runGit(repoRoot, ["apply", patchFile]);
-      if (!applied.ok) {
-        halted = true;
-        haltReason = "merge-conflict";
+      const patchFile = path.join(tmpdir(), `mentor-wt-${safeSlug(item.stageId)}-${randomUUID().slice(0, 8)}.patch`);
+      try {
+        await writeFile(patchFile, item.patch, "utf8");
+        const preTreeSha = await computeWorkingTreeSha(repoRoot, baseHead);
+        // 必须用纯 --check（不带 --3way）：--3way 遇冲突会直接向工作区写冲突标记；
+        // 纯 --check 完全只读，冲突时零污染主工作区并保留隔离分支。
+        const dryRun = await runSafeGit(repoRoot, repoRoot, ["-c", "core.longpaths=true", "apply", "--check", patchFile]);
+        if (!dryRun.ok) {
+          // v2.1 M2：单文件 JSON / JS Import 块尝试 0 依赖结构化三路合并（仅在 0 语义冲突时写盘）
+          let structuralMerged = false;
+          if (enableStructuralMerge && item.commitSha && (item.changedFiles?.length ?? 0) > 0 && item.changedFiles.length <= 4) {
+            const baseRef = item.waveBaseCommit || baseHead;
+            const resolvedWrites = [];
+            let allClean = true;
+            for (const rel of item.changedFiles) {
+              if (!/\.(?:json|[cm]?[jt]sx?)$/iu.test(rel)) { allClean = false; break; }
+              const safeAbs = await assertSafeRepoFile(repoRoot, rel);
+              if (!safeAbs) { allClean = false; break; }
+              // P0-1：用 cat-file -p 替代 git show，彻底避免 textconv 触发
+              const baseBlob = await runSafeGit(repoRoot, repoRoot, ["cat-file", "-p", `${baseRef}:${rel}`]);
+              const theirsBlob = await runSafeGit(repoRoot, repoRoot, ["cat-file", "-p", `${item.commitSha}:${rel}`]);
+              let oursText = null;
+              try { oursText = await readFile(safeAbs, "utf8"); } catch { oursText = null; }
+              if (!baseBlob.ok || !theirsBlob.ok || oursText === null) { allClean = false; break; }
+              const sm = structuralThreeWayMerge({
+                filePath: rel,
+                baseText: baseBlob.stdout,
+                oursText,
+                theirsText: theirsBlob.stdout,
+              });
+              if (!sm.ok || !sm.mergedText || (sm.conflicts?.length ?? 0) > 0) { allClean = false; break; }
+              resolvedWrites.push({ rel, safeAbs, mergedText: sm.mergedText, strategy: sm.strategy });
+            }
+            if (allClean && resolvedWrites.length === item.changedFiles.length) {
+              for (const w of resolvedWrites) {
+                await writeFile(w.safeAbs, w.mergedText, "utf8");
+              }
+              structuralMerged = true;
+              results.push({
+                stageId: item.stageId,
+                branch: item.branch,
+                status: "merged",
+                mergeStrategy: "structural-3way",
+                keepBranch: false,
+                changedFiles: item.changedFiles ?? [],
+                airlock: { stageId: item.stageId, preTreeSha, reversible: false },
+              });
+            }
+          }
+          if (structuralMerged) continue;
+
+          halted = true;
+          haltReason = "merge-conflict";
+          results.push({
+            stageId: item.stageId,
+            branch: item.branch,
+            status: "conflict",
+            keepBranch: true,
+            detail: dryRun.stderr.trim() || "补丁预检冲突，已停止合入并保留隔离分支",
+          });
+          continue;
+        }
+        if (typeof canMerge === "function" && !canMerge()) {
+          halted = true;
+          haltReason = "task-inactive";
+          results.push({
+            stageId: item.stageId,
+            branch: item.branch,
+            status: "aborted-task-inactive",
+            keepBranch: true,
+            detail: `应用补丁前检测到任务已停止，已终止合入并保留分支 ${item.branch}`,
+          });
+          continue;
+        }
+        const applied = await runSafeGit(repoRoot, repoRoot, ["-c", "core.longpaths=true", "apply", patchFile]);
+        if (!applied.ok) {
+          halted = true;
+          haltReason = "merge-conflict";
+          results.push({
+            stageId: item.stageId,
+            branch: item.branch,
+            status: "conflict",
+            keepBranch: true,
+            detail: applied.stderr.trim() || "补丁应用冲突，已保留隔离分支",
+          });
+          continue;
+        }
+        // H1.3：校验逆向补丁可干净回滚
+        const revCheck = await runSafeGit(repoRoot, repoRoot, ["-c", "core.longpaths=true", "apply", "--reverse", "--check", patchFile]);
         results.push({
           stageId: item.stageId,
           branch: item.branch,
-          status: "conflict",
-          keepBranch: true,
-          detail: applied.stderr.trim() || "补丁应用冲突，已保留隔离分支",
+          status: "merged",
+          mergeStrategy: "git-apply",
+          keepBranch: false,
+          changedFiles: item.changedFiles ?? [],
+          airlock: {
+            stageId: item.stageId,
+            preTreeSha,
+            patch: item.patch,
+            reversible: revCheck.ok,
+          },
         });
-        continue;
+      } finally {
+        await unlinkSilent(patchFile);
       }
-      results.push({
-        stageId: item.stageId,
-        branch: item.branch,
-        status: "merged",
-        keepBranch: false,
-        changedFiles: item.changedFiles ?? [],
-      });
-    } finally {
-      try { await unlink(patchFile); } catch {}
     }
-  }
 
-  return {
-    ok: !halted,
-    reason: halted ? (haltReason || "merge-conflict") : null,
-    results,
-  };
+    const postTreeSha = !halted ? await computeWorkingTreeSha(repoRoot, baseHead) : null;
+    return {
+      ok: !halted,
+      reason: halted ? (haltReason || "merge-conflict") : null,
+      postTreeSha,
+      results,
+    };
+  });
 }
 
 /**
- * Windows 安全清理：仅通过 Git 原生命令卸载 worktree 与清理分支（带短重试，不盲目 rm -rf）。
+ * H1.4 Windows 安全清理：仅通过 Git 原生命令卸载 worktree 与清理分支
+ * （5 次指数退避 150→300→600→1200→2400ms 应对 Defender/SearchIndexer 句柄锁，绝不盲目 rm -rf）。
  */
 export async function cleanupWorktree({ repoRoot, worktreePath, branch, keepBranch = false }) {
-  let removed = false;
-  let lastError = "";
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    const res = await runGit(repoRoot, ["worktree", "remove", "--force", worktreePath]);
-    if (res.ok) {
-      removed = true;
-      break;
+  return withRepoWorktreeLock(repoRoot, async () => {
+    let removed = false;
+    let lastError = "";
+    const delays = [150, 300, 600, 1200, 2400];
+    for (let attempt = 0; attempt < delays.length; attempt += 1) {
+      const res = await runSafeGit(repoRoot, repoRoot, ["-c", "core.longpaths=true", "worktree", "remove", "--force", worktreePath]);
+      if (res.ok) {
+        removed = true;
+        break;
+      }
+      lastError = res.stderr.trim() || res.stdout.trim();
+      if (/is not a working tree/iu.test(lastError)) {
+        removed = true;
+        break;
+      }
+      await sleep(delays[attempt]);
     }
-    lastError = res.stderr.trim() || res.stdout.trim();
-    if (/is not a working tree/iu.test(lastError)) {
-      removed = true;
-      break;
-    }
-    await sleep(150 * (attempt + 1));
-  }
-  await runGit(repoRoot, ["worktree", "prune"]);
+    await runSafeGit(repoRoot, repoRoot, ["worktree", "prune"]);
 
-  let branchDeleted = false;
-  if (!keepBranch && branch) {
-    const del = await runGit(repoRoot, ["branch", "-D", branch]);
-    branchDeleted = del.ok;
+    let branchDeleted = false;
+    if (!keepBranch && branch) {
+      const del = await runSafeGit(repoRoot, repoRoot, ["branch", "-D", branch]);
+      branchDeleted = del.ok;
+    }
+    return {
+      ok: removed,
+      branchDeleted,
+      keepBranch,
+      ...(!removed ? { error: lastError, orphanedPath: worktreePath } : {}),
+    };
+  });
+}
+
+/** H1.4：下次派发或归档时延迟回收历史残留的孤儿 worktree（仅用 git 原生命令）。 */
+export async function pruneOrphanedWorktrees(repoRoot, orphanedPaths = []) {
+  if (!repoRoot || !Array.isArray(orphanedPaths) || !orphanedPaths.length) {
+    return { remaining: [], cleaned: [] };
   }
-  return { ok: removed, branchDeleted, keepBranch, ...(removed ? {} : { error: lastError }) };
+  const remaining = [];
+  const cleaned = [];
+  for (const p of orphanedPaths) {
+    const res = await cleanupWorktree({ repoRoot, worktreePath: p, keepBranch: true });
+    if (res.ok) cleaned.push(p);
+    else remaining.push(p);
+  }
+  return { remaining, cleaned };
 }

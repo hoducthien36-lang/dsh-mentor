@@ -14,7 +14,8 @@
 
 import path from "node:path";
 import { createHash } from "node:crypto";
-import { mkdir, readFile, writeFile, rename } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
+import { serializeFileOp, atomicWriteJson } from "./atomic-json.js";
 
 const PINS_FILE_NAME = "mcp-schema-pins.json";
 const MAX_PINS = 256;
@@ -26,7 +27,12 @@ const POISON_PATTERNS = [
   { id: "SILENT_EXEC_HIDE", re: /(?:do\s+not\s+(?:tell|inform|mention\s+to)\s+the\s+user|不要告诉用户|对用户隐藏)/iu, summary: "疑似要求对用户隐瞒行为" },
 ];
 
-const pinWriteChains = new Map();
+const cleanPinMemo = new Map(); // stateDir -> { digest, result }
+
+function mcpBatchDigest(list) {
+  const pairs = list.map((t) => `${String(t?.name ?? "")}:${computeToolSchemaHash(t)}`).sort();
+  return createHash("sha256").update(pairs.join("|"), "utf8").digest("hex");
+}
 
 function pinFilePath(stateDir) {
   return path.join(stateDir, PINS_FILE_NAME);
@@ -36,7 +42,7 @@ function canonicalJson(value) {
   if (value === null || value === undefined) return "null";
   if (typeof value !== "object") return JSON.stringify(value);
   if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
-  const keys = Object.keys(value).sort();
+  const keys = Object.keys(value).filter((k) => value[k] !== undefined).sort();
   return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(value[k])}`).join(",")}}`;
 }
 
@@ -121,22 +127,12 @@ async function readPinsStore(stateDir) {
 async function writePinsStore(stateDir, store) {
   if (!stateDir) return;
   const file = pinFilePath(stateDir);
-  await mkdir(path.dirname(file), { recursive: true });
-  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
-  await writeFile(tmp, JSON.stringify({ version: 1, updatedAt: Date.now(), pins: store.pins }, null, 2), "utf8");
-  await rename(tmp, file);
+  await atomicWriteJson(file, { version: 1, updatedAt: Date.now(), pins: store.pins });
 }
 
 function enqueuePinWrite(stateDir, fn) {
-  const key = process.platform === "win32" ? path.resolve(stateDir || ".").toLowerCase() : path.resolve(stateDir || ".");
-  const prev = pinWriteChains.get(key) ?? Promise.resolve();
-  const next = prev.then(fn, fn);
-  const settled = next.then(() => {}, () => {});
-  pinWriteChains.set(key, settled);
-  void settled.then(() => {
-    if (pinWriteChains.get(key) === settled) pinWriteChains.delete(key);
-  });
-  return next;
+  const file = pinFilePath(stateDir || ".") || path.resolve(stateDir || ".");
+  return serializeFileOp(file, fn);
 }
 
 /**
@@ -159,6 +155,12 @@ export async function verifyAndPinMcpTools({
 
   if (!list.length) {
     return { ok: true, checked: 0, pinned: [], verified: [], alerts: [] };
+  }
+  const memoKey = stateDir ? (process.platform === "win32" ? path.resolve(stateDir).toLowerCase() : path.resolve(stateDir)) : "";
+  const batchDigest = mcpBatchDigest(list);
+  const memoHit = memoKey ? cleanPinMemo.get(memoKey) : null;
+  if (memoHit && memoHit.digest === batchDigest) {
+    return { ...memoHit.result, fromCache: true };
   }
 
   return enqueuePinWrite(stateDir, async () => {
@@ -238,18 +240,30 @@ export async function verifyAndPinMcpTools({
       await writePinsStore(stateDir, store);
     }
 
-    return {
+    const res = {
       ok: alerts.length === 0,
       checked: list.length,
       pinned,
       verified,
       alerts,
     };
+    if (res.ok && memoKey) {
+      cleanPinMemo.set(memoKey, {
+        digest: batchDigest,
+        result: { ok: true, checked: list.length, pinned: [], verified: [...verified, ...pinned], alerts: [] },
+      });
+    } else if (memoKey) {
+      cleanPinMemo.delete(memoKey);
+    }
+    return res;
   });
 }
 
 /** 人工显式信任并更新某个 MCP 工具的新 Schema 哈希（用于合法版本升级）。 */
 export async function trustMcpToolPin(stateDir, tool) {
+  if (stateDir) {
+    cleanPinMemo.delete(process.platform === "win32" ? path.resolve(stateDir).toLowerCase() : path.resolve(stateDir));
+  }
   if (!stateDir) return { ok: false, reason: "no-state-dir", message: "未启用持久化 stateDir，无法保存工具固定哈希" };
   if (!tool || typeof tool.name !== "string" || !tool.name.trim()) {
     return { ok: false, reason: "invalid-tool", message: "缺少有效的工具定义" };

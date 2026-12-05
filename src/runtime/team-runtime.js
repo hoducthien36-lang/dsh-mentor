@@ -1,6 +1,6 @@
 import { ERR, MentorError } from "../errors.js";
 import { computeNextStep } from "../state/guard.js";
-import { teamBatch, updateTeam } from "./team.js";
+import { teamBatchDetailed, updateTeam } from "./team.js";
 import { DEFAULT_MAX_PARALLEL } from "../tools/parallel.js";
 
 const activeTasks = new WeakMap();
@@ -35,11 +35,18 @@ export function scheduleTeam(ctx, store, main, helpers) {
   const limit = store.settings?.maxParallelNodes ?? DEFAULT_MAX_PARALLEL;
   const inFlight = activeTasks.get(store) ?? new Map();
   activeTasks.set(store, inFlight);
-  const selected = teamBatch(store.get(), limit, inFlight.values());
+  const { stageIds: selected, speculativeStageIds } = teamBatchDetailed(store.get(), limit, inFlight.values());
+  const speculativeSet = new Set(speculativeStageIds);
   const started = [];
 
   for (const stageId of selected) {
-    const result = helpers.delegate(store, { taskId: task.id, stageIds: [stageId], team: true });
+    const isSpeculative = speculativeSet.has(stageId);
+    const result = helpers.delegate(store, {
+      taskId: task.id,
+      stageIds: [stageId],
+      team: true,
+      ...(isSpeculative ? { speculative: true } : {}),
+    });
     if (!result.ok) {
       updateTeam(store, { issue: result.message });
       continue;
@@ -69,9 +76,32 @@ export function scheduleTeam(ctx, store, main, helpers) {
     return started;
   }
   updateTeam(store, { completionRequestedVersion: latest.planVersion });
-  void helpers.spawn(ctx, store, exec, check).catch(error => {
-    if (current()) updateTeam(store, { issue: String(error?.message ?? error) });
-  });
+  if (typeof helpers.tryFastFinalize === "function" && helpers.canTryFastFinalize?.(store) === true) {
+    void (async () => {
+      try {
+        const fast = await helpers.tryFastFinalize(ctx, store, exec, check);
+        if (fast?.fused) {
+          if (store.settings?.autoWakeMain !== false) {
+            await helpers.continue(ctx, store, "所有阶段已独立审查通过并完成宿主零增量终审证书复用，任务已完成。", { allowCompleted: true });
+          }
+          return;
+        }
+      } catch {}
+      // P1-2 TOCTOU 防护：await 期间任务若已暂停/修订/完成，绝不派发僵尸 completion reviewer
+      const curAfterFast = store.get();
+      if (!curAfterFast || curAfterFast.id !== task.id || curAfterFast.planVersion !== check.planVersion ||
+          curAfterFast.phase !== "reviewing" || curAfterFast.pendingCheckpoint?.kind !== "completion") {
+        return;
+      }
+      await helpers.spawn(ctx, store, exec, check);
+    })().catch(error => {
+      if (current()) updateTeam(store, { issue: String(error?.message ?? error) });
+    });
+  } else {
+    void helpers.spawn(ctx, store, exec, check).catch(error => {
+      if (current()) updateTeam(store, { issue: String(error?.message ?? error) });
+    });
+  }
   return started;
 
   async function settle(binding) {

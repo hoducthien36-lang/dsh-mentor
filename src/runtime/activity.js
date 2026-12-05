@@ -7,7 +7,23 @@ import { teamOverview } from "./team.js";
 import { readyNodes, stageAttemptRef } from "../plan/dag.js";
 
 const streams = new Map();
+const MAX_TRACKED_STREAMS = 64;
 const textOf = content => (Array.isArray(content) ? content : []).filter(c => c.type === "text").map(c => c.text ?? "").join("\n");
+const SPIRAL_ELAPSED_MS = 45_000;
+const SPIRAL_SILENT_MS = 30_000;
+
+function pruneStreamsIfNeeded() {
+  while (streams.size > MAX_TRACKED_STREAMS) {
+    let victim = null;
+    for (const [k, v] of streams.entries()) {
+      if (!v?.streaming) { victim = k; break; }
+    }
+    if (victim === null) victim = streams.keys().next().value;
+    if (victim === undefined) break;
+    streams.delete(victim);
+  }
+}
+
 function knownSession(registry, id) {
   return registry.all().some(s => { const t=s.get(); return t && (t.mainSessionId===id || t.reviewJobs?.some(j=>j.sessionId===id) || t.nodeRuns?.some(r=>r.workerSessionId===id)); });
 }
@@ -16,15 +32,187 @@ export function observeActivity(ctx, registry, disposers) {
   const dispose=ctx.on("agent/assistant-stream", ({agent,frame}) => {
     const id=agent?.session?.id;
     if (!id || !knownSession(registry,id)) return;
-    if (frame.type === "start") streams.set(id,{attemptId:frame.attemptId,text:"",updatedAt:Date.now(),streaming:true});
+    const now = Date.now();
+    if (frame.type === "start") {
+      streams.set(id, {
+        attemptId: frame.attemptId,
+        text: "",
+        startedAt: now,
+        firstTokenAt: null,
+        lastChunkAt: null,
+        endAt: null,
+        streamedBytes: 0,
+        thinkingBytes: 0,
+        chunkCount: 0,
+        updatedAt: now,
+        streaming: true,
+      });
+      pruneStreamsIfNeeded();
+    }
     const value=streams.get(id);
     if (!value || value.attemptId!==frame.attemptId) return;
-    if (frame.type === "chunk" && frame.chunk?.type === "text-delta") { value.text=(value.text+frame.chunk.text).slice(-16000); value.updatedAt=Date.now(); }
-    if (frame.type === "end") { value.streaming=false; value.updatedAt=Date.now(); }
+    if (frame.type === "chunk" && frame.chunk) {
+      const ctype = frame.chunk.type;
+      const chunkText = typeof frame.chunk.text === "string" ? frame.chunk.text : "";
+      if (chunkText) {
+        if (value.firstTokenAt === null) value.firstTokenAt = now;
+        value.lastChunkAt = now;
+        value.chunkCount += 1;
+        const bytes = Buffer.byteLength(chunkText, "utf8");
+        value.streamedBytes += bytes;
+        if (ctype === "reasoning-delta" || ctype === "thinking-delta") {
+          value.thinkingBytes += bytes;
+        }
+      }
+      if (ctype === "text-delta") {
+        value.text = (value.text + chunkText).slice(-16000);
+      }
+      value.updatedAt = now;
+    }
+    if (frame.type === "end") {
+      value.streaming = false;
+      value.endAt = now;
+      value.updatedAt = now;
+    }
   });
   if (typeof dispose === "function") disposers.push(dispose);
   disposers.push(()=>streams.clear());
 }
+
+/** v2.3: 读取指定会话的实时流式遥测（TTFT / DecodeMs / 字节数 / 思考死循环检测）。 */
+export function getSessionStreamTelemetry(sessionId, { now = Date.now(), startedAtFallback = null, hasToolActivity = false } = {}) {
+  const s = sessionId ? streams.get(sessionId) : null;
+  const startedAt = s?.startedAt ?? (Number.isFinite(startedAtFallback) ? startedAtFallback : null);
+  const firstTokenAt = s?.firstTokenAt ?? null;
+  const lastChunkAt = s?.lastChunkAt ?? null;
+  const endAt = s?.endAt ?? null;
+  const streaming = s?.streaming === true;
+  const streamedBytes = s?.streamedBytes ?? 0;
+  const thinkingBytes = s?.thinkingBytes ?? 0;
+  const ttftMs = startedAt != null && firstTokenAt != null ? Math.max(0, firstTokenAt - startedAt) : null;
+  const decodeEnd = endAt ?? lastChunkAt;
+  const decodeMs = firstTokenAt != null && decodeEnd != null ? Math.max(0, decodeEnd - firstTokenAt) : null;
+  const elapsedMs = startedAt != null ? Math.max(0, (endAt ?? now) - startedAt) : null;
+  const silentMs = streaming && (lastChunkAt ?? startedAt) != null ? Math.max(0, now - (lastChunkAt ?? startedAt)) : 0;
+  const thinkingSpiral = Boolean(
+    elapsedMs != null && elapsedMs >= SPIRAL_ELAPSED_MS && !hasToolActivity && (
+      (streaming && silentMs >= SPIRAL_SILENT_MS) ||
+      (streaming && thinkingBytes > 0 && streamedBytes - thinkingBytes < 64) ||
+      (!streaming && endAt == null && streamedBytes === 0)
+    ),
+  );
+  return {
+    startedAt,
+    firstTokenAt,
+    lastChunkAt,
+    endAt,
+    ttftMs,
+    decodeMs,
+    streamedBytes,
+    thinkingBytes,
+    chunkCount: s?.chunkCount ?? 0,
+    streaming,
+    elapsedMs,
+    silentMs,
+    thinkingSpiral,
+  };
+}
+
+function readNum(obj, keys) {
+  if (!obj || typeof obj !== "object") return 0;
+  for (const k of keys) {
+    const v = Number(obj[k]);
+    if (Number.isFinite(v) && v > 0) return Math.trunc(v);
+  }
+  return 0;
+}
+
+/** v2.3: 从会话事件流 + 可选 Cordis tokenMeter 提取真实 Token 与缓存命中计数。 */
+export function extractTokenUsageFromEvents(events = [], hostUsage = null) {
+  let promptTokens = 0;
+  let completionTokens = 0;
+  let cachedTokens = 0;
+  let reasoningTokens = 0;
+
+  if (hostUsage && typeof hostUsage === "object") {
+    promptTokens = readNum(hostUsage, ["promptTokens", "prompt_tokens", "inputTokens", "input_tokens"]);
+    completionTokens = readNum(hostUsage, ["completionTokens", "completion_tokens", "outputTokens", "output_tokens"]);
+    cachedTokens = readNum(hostUsage, ["cachedTokens", "cached_tokens", "cacheReadInputTokens", "cache_read_input_tokens", "promptCacheHitTokens", "prompt_cache_hit_tokens"]);
+    reasoningTokens = readNum(hostUsage, ["reasoningTokens", "reasoning_tokens", "thinkingTokens", "thinking_tokens"]);
+    if (promptTokens > 0 || completionTokens > 0) {
+      return { promptTokens, completionTokens, cachedTokens, reasoningTokens, source: "token-meter" };
+    }
+  }
+
+  for (const ev of Array.isArray(events) ? events : []) {
+    const u = ev?.data?.usage ?? ev?.data?.message?.usage ?? ev?.data?.metrics?.usage ?? ev?.usage ?? null;
+    if (!u || typeof u !== "object") continue;
+    promptTokens += readNum(u, ["promptTokens", "prompt_tokens", "inputTokens", "input_tokens"]);
+    completionTokens += readNum(u, ["completionTokens", "completion_tokens", "outputTokens", "output_tokens"]);
+    const evCached = readNum(u, ["cachedTokens", "cached_tokens", "cacheReadInputTokens", "cache_read_input_tokens", "promptCacheHitTokens", "prompt_cache_hit_tokens", "cache_read_tokens"]) ||
+      (u.prompt_tokens_details && typeof u.prompt_tokens_details === "object" ? readNum(u.prompt_tokens_details, ["cached_tokens"]) : 0);
+    cachedTokens += evCached;
+    const evReasoning = readNum(u, ["reasoningTokens", "reasoning_tokens", "thinkingTokens", "thinking_tokens"]) ||
+      (u.completion_tokens_details && typeof u.completion_tokens_details === "object" ? readNum(u.completion_tokens_details, ["reasoning_tokens"]) : 0);
+    reasoningTokens += evReasoning;
+  }
+  return {
+    promptTokens,
+    completionTokens,
+    cachedTokens,
+    reasoningTokens,
+    source: (promptTokens > 0 || completionTokens > 0) ? "session-events" : "unavailable",
+  };
+}
+
+/** v2.3: 聚合整任务真实 Token / Cache / TTFT 遥测（供 ATIF-v1.8 与 OTel 导出）。 */
+export function aggregateTaskTokenMetrics(task, registry = null) {
+  let promptTokens = 0;
+  let completionTokens = 0;
+  let cachedTokens = 0;
+  let reasoningTokens = 0;
+  let totalTtftMs = 0;
+  let ttftCount = 0;
+  let measuredJobs = 0;
+
+  if (task?.mainSessionId && typeof registry?.readTokenUsage === "function") {
+    const mainUsage = extractTokenUsageFromEvents([], registry.readTokenUsage(task.mainSessionId));
+    promptTokens += mainUsage.promptTokens;
+    completionTokens += mainUsage.completionTokens;
+    cachedTokens += mainUsage.cachedTokens;
+    reasoningTokens += mainUsage.reasoningTokens;
+  }
+
+  for (const j of Array.isArray(task?.reviewJobs) ? task.reviewJobs : []) {
+    const t = j?.telemetry;
+    if (!t || typeof t !== "object") continue;
+    const p = Number(t.promptTokens ?? 0);
+    const c = Number(t.completionTokens ?? 0);
+    const ca = Number(t.cachedTokens ?? 0);
+    const r = Number(t.reasoningTokens ?? 0);
+    if (p > 0 || c > 0) {
+      promptTokens += p;
+      completionTokens += c;
+      cachedTokens += ca;
+      reasoningTokens += r;
+      measuredJobs += 1;
+    }
+    if (Number.isFinite(t.ttftMs) && t.ttftMs >= 0) {
+      totalTtftMs += t.ttftMs;
+      ttftCount += 1;
+    }
+  }
+
+  return {
+    prompt_tokens: promptTokens,
+    completion_tokens: completionTokens,
+    cached_tokens: cachedTokens,
+    reasoning_tokens: reasoningTokens,
+    avg_ttft_ms: ttftCount > 0 ? Math.round(totalTtftMs / ttftCount) : null,
+    measured_jobs: measuredJobs,
+  };
+}
+
 function participant(ctx, item) {
   let agent;
   try { agent=ctx.agents.get(item.sessionId); } catch {}
@@ -36,7 +224,34 @@ function participant(ctx, item) {
   const activities=events.filter(e=>e.type === "tool/call").slice(-8).map(e=>({type:"tool",text:e.data?.name??"工具调用",at:e.time}));
   const terminal=["completed","failed","cancelled","accepted","awaiting-integration"].includes(item.status);
   const status=terminal ? item.status : agent ? agent.status === "running" ? "running" : "idle" : ["queued","running"].includes(item.status) ? "unavailable" : item.status ?? "unavailable";
-  return { ...item,status,activity:activity?.type === "tool/call" ? activity.data?.name : status === "running" ? "生成回复" : null,outputText:(live?.streaming ? live.text : textOf(latest?.data?.message?.content ?? latest?.data?.content) || item.outputText || live?.text || "").slice(-16000),updatedAt:live?.updatedAt??activity?.time??item.updatedAt??null,streaming:live?.streaming===true && !!agent,activities };
+  const streamTel = getSessionStreamTelemetry(item.sessionId, {
+    startedAtFallback: item.startedAt ?? null,
+    hasToolActivity: activities.length > 0,
+  });
+  const livePhase = terminal
+    ? status
+    : activity?.type === "tool/call"
+      ? `tool:${activity.data?.name ?? "call"}`
+      : live?.streaming
+        ? (streamTel.thinkingBytes > 0 && streamTel.streamedBytes === streamTel.thinkingBytes ? "reasoning" : "streaming")
+        : status === "running"
+          ? (streamTel.firstTokenAt == null ? "waiting-ttft" : "running")
+          : status;
+  return {
+    ...item,
+    status,
+    activity: activity?.type === "tool/call" ? activity.data?.name : status === "running" ? "生成回复" : null,
+    livePhase,
+    elapsedMs: terminal && Number.isFinite(item.durationMs) ? item.durationMs : streamTel.elapsedMs,
+    ttftMs: item.telemetry?.ttftMs ?? streamTel.ttftMs,
+    decodeMs: item.telemetry?.decodeMs ?? streamTel.decodeMs,
+    streamedBytes: item.telemetry?.streamedBytes ?? streamTel.streamedBytes,
+    thinkingSpiral: !terminal && status === "running" ? streamTel.thinkingSpiral : false,
+    outputText: (live?.streaming ? live.text : textOf(latest?.data?.message?.content ?? latest?.data?.content) || item.outputText || live?.text || "").slice(-16000),
+    updatedAt: live?.updatedAt ?? activity?.time ?? item.updatedAt ?? null,
+    streaming: live?.streaming === true && !!agent,
+    activities,
+  };
 }
 
 /* ------------------------------------------------------------------ *
@@ -613,7 +828,7 @@ export function runtimePayload(ctx, store, registry, options = {}) {
     seenWorkerSessions.add(w.sessionId);
     participants.push(participant(ctx,{id:w.sessionId,sessionId:w.sessionId,role:"worker",stageId:w.stageId,attempt:w.attempt,status:w.status,startedAt:w.startedAt,updatedAt:w.updatedAt,outputText:w.report,error:w.error,...(w.worktree ? { worktree: w.worktree } : {})}));
   }
-  for (const j of (task.reviewJobs??[]).filter(j=>!stageId||j.stageId===stageId).slice(-12)) participants.push(participant(ctx,{id:j.id,sessionId:j.sessionId,role:"reviewer",kind:j.kind,stageId:j.stageId,attempt:j.attempt,status:j.status,startedAt:j.startedAt,updatedAt:j.updatedAt,outputText:j.outputText,error:j.error}));
+  for (const j of (task.reviewJobs??[]).filter(j=>!stageId||j.stageId===stageId).slice(-12)) participants.push(participant(ctx,{id:j.id,sessionId:j.sessionId,role:"reviewer",kind:j.kind,stageId:j.stageId,attempt:j.attempt,status:j.status,startedAt:j.startedAt,updatedAt:j.updatedAt,durationMs:j.durationMs,modelRoute:j.modelRoute??null,inlineEligible:j.inlineEligible??null,telemetry:j.telemetry??null,coverageLedger:j.coverageLedger??null,outputText:j.outputText,error:j.error}));
   if (compact) participants = participants.map(compactParticipant);
   const reviewer=participants.filter(x=>x.role==="reviewer").findLast(x=>["queued","running"].includes(x.status)) ?? participants.filter(x=>x.role==="reviewer").at(-1);
   const limit=store.settings?.maxParallelNodes??DEFAULT_MAX_PARALLEL;

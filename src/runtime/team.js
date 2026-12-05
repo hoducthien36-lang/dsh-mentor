@@ -3,6 +3,7 @@ import { ERR, MentorError } from "../errors.js";
 import { readyNodes, reviewOrderConflict, reviewOrderMessage } from "../plan/dag.js";
 import { isRetryableReview } from "../review/job-scope.js";
 import { executionWaves, recommendParallelBatch } from "../plan/parallelism.js";
+import { evaluateSpeculationGuard } from "./trust-battery.js";
 
 const brief = (value, limit = 1200) => typeof value === "string" ? value.trim().slice(0, limit) : "";
 const currentRuns = task => new Map((task.nodeRuns ?? []).map(run => [run.stageId, run]));
@@ -23,16 +24,41 @@ export function recommendWork({ independentOutputs = 0, unknownCause = false, ve
   return { mode: "direct", next: "由当前会话完成改动并核对用户要求。" };
 }
 
-export function teamBatch(task, limit, settling = []) {
-  if (!task?.team?.enabled || !phaseAllowsWork(task) || reviewOrderConflict(task)) return [];
+export function teamBatchDetailed(task, limit, settling = []) {
+  if (!task?.team?.enabled || !phaseAllowsWork(task) || reviewOrderConflict(task)) {
+    return { stageIds: [], speculativeStageIds: [] };
+  }
   const runs = currentRuns(task);
   const blocked = new Set((task.findings ?? []).filter(f => f.status === "open" && f.severity === "blocking").map(f => f.stageId));
-  const ready = readyNodes(task.stages, task.nodeRuns).filter(id => !task.team.directions?.[id]?.hold &&
-    !blocked.has(id) && (!runs.get(id)?.failedReason || runs.get(id).failedReason === "任务已由用户停止"));
+  const isEligible = (id) => !task.team.directions?.[id]?.hold &&
+    !blocked.has(id) && (!runs.get(id)?.failedReason || runs.get(id).failedReason === "任务已由用户停止");
+  const strictReady = readyNodes(task.stages, task.nodeRuns).filter(isEligible);
+  const strictSet = new Set(strictReady);
+  // v2.1 M3/P0 (H6.1)：若存在 provisional 节点且通过一击熔断/跨波次扇出守卫，允许追加最多 remainingSlots (<=2) 个深度=1 推测节点
+  let specReady = [];
+  const hasProvisional = [...runs.values()].some((r) => r && r.status === "provisional");
+  if (hasProvisional) {
+    const specGuard = evaluateSpeculationGuard(task);
+    if (specGuard.allowed && specGuard.remainingSlots > 0) {
+      specReady = readyNodes(task.stages, task.nodeRuns, { allowProvisional: true })
+        .filter((id) => !strictSet.has(id) && isEligible(id))
+        .slice(0, specGuard.remainingSlots);
+    }
+  }
+  const ready = [...strictReady, ...specReady];
   // Reserve a writable area until review has consumed the worker's evidence.
   const running = [...new Set([...settling, ...[...runs.values()]
-    .filter(run => ["running", "reported", "awaiting-integration"].includes(run.status)).map(run => run.stageId)])];
-  return recommendParallelBatch(task.stages, ready, running, limit).stageIds;
+    .filter(run => ["running", "provisional", "reported", "awaiting-integration"].includes(run.status)).map(run => run.stageId)])];
+  const stageIds = recommendParallelBatch(task.stages, ready, running, limit).stageIds;
+  const specSet = new Set(specReady);
+  return {
+    stageIds,
+    speculativeStageIds: stageIds.filter((id) => specSet.has(id)),
+  };
+}
+
+export function teamBatch(task, limit, settling = []) {
+  return teamBatchDetailed(task, limit, settling).stageIds;
 }
 
 export function updateTeam(store, patch) {
@@ -51,7 +77,7 @@ export function changeDirection(store, { stageId, direction, hold = false }) {
   if (!text) throw new MentorError(ERR.EVIDENCE_REQUIRED, "请说明调整方向");
   const entry = { text, hold: hold === true, at: Date.now() };
   const run = currentRuns(task).get(stageId);
-  if (run?.status === "reported") throw new MentorError(ERR.REVIEW_PENDING, "该阶段正在审查，请先取得裁决");
+  if (run?.status === "reported" || run?.status === "provisional") throw new MentorError(ERR.REVIEW_PENDING, "该阶段正在审查，请先取得裁决");
   if (run?.status === "accepted") throw new MentorError(ERR.ILLEGAL_TRANSITION, "阶段已通过，修改已验收结果请先明确返工");
   const team = updateTeam(store, { issue: null, directions: { ...task.team?.directions, [stageId]: entry } });
   if (run?.status === "rework" && run.failedReason && !entry.hold) {
@@ -166,7 +192,7 @@ export function applyEvidenceDirection(store,note) {
   const rule=hypothesis?.onRefuted;
   if (!rule || note.toStageId && note.toStageId!==rule.stageId) return null;
   const run=currentRuns(task).get(rule.stageId);
-  if (["awaiting-integration","reported","accepted"].includes(run?.status)) return null;
+  if (["awaiting-integration","reported","provisional","accepted"].includes(run?.status)) return null;
   const prior=task.team.directions?.[rule.stageId];
   if (prior?.evidenceNoteId===note.id || task.team.routes?.some(r=>r.noteId===note.id)) return null;
   const retract = prior?.hypothesisId===hypothesis.id && hypothesis.status!=="refutes";

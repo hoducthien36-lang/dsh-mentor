@@ -39,10 +39,12 @@ export async function createSessionStores(factory, config) {
     const prev = byTaskId.get(t.id);
     if (!prev) { byTaskId.set(t.id, s); continue; }
     if (isNewer(t, prev.get())) {
-      prev.clear?.();
+      await (prev.removePersisted ? prev.removePersisted() : prev.clear?.());
+      if (selected === prev) selected = s;
       byTaskId.set(t.id, s);
     } else {
-      s.clear?.();
+      await (s.removePersisted ? s.removePersisted() : s.clear?.());
+      if (selected === s) selected = prev;
     }
   }
   const all = () => [...new Set(stores.values())];
@@ -53,15 +55,43 @@ export async function createSessionStores(factory, config) {
     });
   const forSession = async (sessionId) => {
     if (closing) throw new Error("插件正在卸载，不能创建或选择会话");
-    if (!sessionId) throw new Error("当前操作缺少宿主会话身份");
+    if (typeof sessionId !== "string" || !sessionId.trim()) throw new Error("当前操作缺少宿主会话身份");
     const found = findSession(sessionId);
     if (found) { selected = found; return found; }
-    const key = createHash("sha256").update(String(sessionId)).digest("hex").slice(0, 32);
+    const key = createHash("sha256").update(sessionId).digest("hex").slice(0, 32);
     if (!stores.has(key)) {
-      if (!creating.has(key)) creating.set(key, factory(base ? path.join(base, key) : "").then(applySettings).then(s => { stores.set(key, s); return s; }).finally(() => creating.delete(key)));
+      if (!creating.has(key)) {
+        creating.set(
+          key,
+          factory(base ? path.join(base, key) : "")
+            .then((s) => {
+              applySettings(s);
+              stores.set(key, s);
+              return s;
+            })
+            .finally(() => creating.delete(key)),
+        );
+      }
       await creating.get(key);
     }
+    if (closing) throw new Error("插件正在卸载，不能创建或选择会话");
     selected = stores.get(key);
+    return selected;
+  };
+  const selectReadOnly = (payload) => {
+    const safe = payload && typeof payload === "object" && !Array.isArray(payload) ? payload : {};
+    const targetTaskId = safe.taskId || safe.params?.taskId;
+    if (targetTaskId) {
+      const s = taskStore(targetTaskId);
+      if (!s) throw new Error("任务不存在或尚未加载，请刷新任务列表");
+      return s;
+    }
+    if (typeof safe.sessionId === "string" && safe.sessionId.trim()) {
+      const found = findSession(safe.sessionId);
+      if (found) return found;
+      const key = createHash("sha256").update(safe.sessionId).digest("hex").slice(0, 32);
+      return stores.get(key) ?? selected;
+    }
     return selected;
   };
   // 2026-11-13 修：tasks 列表不过滤终态，导致面板把早已归档的任务（含其停在 rework 的阶段进度）
@@ -69,7 +99,7 @@ export async function createSessionStores(factory, config) {
   // 归档任务仍可按 id 选中与读取。
   const summarize = () => all().map(s => s.get()).filter(t => t && t.phase !== "archived").sort((a,b) => b.updatedAt-a.updatedAt).map(t => ({ taskId:t.id, mainSessionId:t.mainSessionId??null, objective:t.objective, phase:t.phase, revision:t.revision }));
   async function projectHistory(current) {
-    if (!current.workspaceRoot) return [];
+    if (typeof current?.workspaceRoot !== "string" || !current.workspaceRoot.trim()) return [];
     const rootKey = value => {
       const resolved = path.resolve(value);
       return process.platform === "win32" ? resolved.toLowerCase() : resolved;
@@ -95,7 +125,7 @@ export async function createSessionStores(factory, config) {
     const history = [];
     const seen = new Set([current.id]);
     for (const task of candidates.filter(Boolean).sort((a, b) => b.updatedAt - a.updatedAt)) {
-      if (seen.has(task.id) || !task.workspaceRoot || rootKey(task.workspaceRoot) !== root) continue;
+      if (seen.has(task.id) || typeof task.workspaceRoot !== "string" || !task.workspaceRoot.trim() || rootKey(task.workspaceRoot) !== root) continue;
       seen.add(task.id);
       history.push(task);
     }
@@ -175,6 +205,8 @@ export async function createSessionStores(factory, config) {
       closing = true;
       for (const store of all()) store.shuttingDown = true;
       await Promise.allSettled([...creating.values()]);
+      // 再次兜底标记，彻底封堵 creating 微任务窗口逃逸
+      for (const store of all()) store.shuttingDown = true;
     },
     lessons,
     projectLessons,
@@ -183,15 +215,17 @@ export async function createSessionStores(factory, config) {
     },
     settings: Object.freeze({ ...config, requireCheckpointReviews: true }),
     get: () => selected.get(), set: (next, meta) => selected.set(next, meta), clear: () => selected.clear(),
-    all, summaries: summarize, forSession, findSession,
+    all, summaries: summarize, forSession, findSession, selectReadOnly,
     async forAgent(agent) { return forSession(agent?.session?.id); },
     async select(payload = {}) {
-      if (payload.taskId || payload.params?.taskId) {
-        const s = taskStore(payload.taskId ?? payload.params.taskId);
+      const safe = payload && typeof payload === "object" && !Array.isArray(payload) ? payload : {};
+      const targetTaskId = safe.taskId || safe.params?.taskId;
+      if (targetTaskId) {
+        const s = taskStore(targetTaskId);
         if (!s) throw new Error("任务不存在或尚未加载，请刷新任务列表");
         return s;
       }
-      if (payload.sessionId) return forSession(payload.sessionId);
+      if (typeof safe.sessionId === "string" && safe.sessionId.trim()) return forSession(safe.sessionId);
       return selected;
     },
     async archiveBeforeReplace(store) {
@@ -201,11 +235,11 @@ export async function createSessionStores(factory, config) {
     flush: () => Promise.all(all().map(s => s.flush?.())),
     async drain() {
       let stable = false;
-      while (!stable) {
+      for (let round = 0; !stable && round < 16; round += 1) {
         await Promise.allSettled([...creating.values()]);
         const current = all();
         const seen = current.map(s => s.flush?.());
-        await Promise.all(current.map(s => s.drain?.() ?? s.flush?.()));
+        await Promise.allSettled(current.map(s => s.drain?.() ?? s.flush?.()));
         const latest = all();
         stable = creating.size === 0 && latest.length === current.length &&
           latest.every((s, i) => s === current[i] && s.flush?.() === seen[i]);

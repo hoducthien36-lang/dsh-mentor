@@ -14,7 +14,7 @@
  */
 
 import path from "node:path";
-import { createHash, createHmac, randomBytes } from "node:crypto";
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { mkdir, readFile, writeFile, lstat, realpath } from "node:fs/promises";
 
 import { captureWorkspaceSnapshot } from "./workspace-diff.js";
@@ -23,6 +23,8 @@ import { isSensitivePath } from "../review/evidence-reader.js";
 import { collectDependents, validatePlan } from "../plan/dag.js";
 import { isPhase } from "../state/machine.js";
 import { PHASE_WRITE_FLAG } from "./phase-writer.js";
+import { loadRepoPolicy, mergeMonotonePolicy } from "./policy-cascade.js";
+import { serializeFileOp, atomicWriteJson } from "./atomic-json.js";
 
 export const PASSPORT_SCHEMA_VERSION = "dsh-mentor-passport/1.0";
 const MAX_PASSPORT_FILE_BYTES = 4 * 1024 * 1024;
@@ -32,7 +34,8 @@ function canonicalJson(value) {
   if (value === null || value === undefined) return "null";
   if (typeof value !== "object") return JSON.stringify(value);
   if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
-  const keys = Object.keys(value).sort();
+  // 与 JSON.stringify 严格对齐：对象中值为 undefined 的属性必须省略，防止落盘回读后摘要/HMAC 失配
+  const keys = Object.keys(value).filter((k) => value[k] !== undefined).sort();
   return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(value[k])}`).join(",")}}`;
 }
 
@@ -56,9 +59,16 @@ async function loadOrCreateLocalHmacKey(stateDir) {
   try {
     await mkdir(stateDir, { recursive: true });
     const fresh = randomBytes(32).toString("hex");
-    await writeFile(keyFile, fresh, { encoding: "utf8", mode: 0o600 });
+    // flag: "wx" 互斥创建，杜绝并发首次导出覆盖密钥导致首张护照验签永久失效
+    await writeFile(keyFile, fresh, { encoding: "utf8", mode: 0o600, flag: "wx" });
     return fresh;
-  } catch {
+  } catch (err) {
+    if (err?.code === "EEXIST") {
+      try {
+        const winner = (await readFile(keyFile, "utf8")).trim();
+        if (winner.length >= 32) return winner;
+      } catch {}
+    }
     return null;
   }
 }
@@ -91,7 +101,7 @@ function normalizeRelToRoot(root, rawFile) {
 async function hashWorkspaceFileSafe(workspaceRoot, relPath) {
   if (!workspaceRoot || !relPath || typeof relPath !== "string") return null;
   const norm = normalizeRelToRoot(workspaceRoot, relPath);
-  if (!norm || norm.startsWith("/") || norm.includes("..") || isSensitivePath(norm)) return null;
+  if (!norm || norm.startsWith("/") || norm.split("/").includes("..") || isSensitivePath(norm)) return null;
   try {
     const rootReal = await realpath(workspaceRoot);
     const abs = path.resolve(rootReal, norm);
@@ -213,9 +223,8 @@ export async function exportTaskPassport({
   let file = null;
   if (stateDir) {
     const dir = path.join(stateDir, "passports");
-    await mkdir(dir, { recursive: true });
     file = path.join(dir, `${safeSlug(task.id)}.passport.json`);
-    await writeFile(file, JSON.stringify(passport, null, 2), "utf8");
+    await serializeFileOp(file, () => atomicWriteJson(file, passport));
   }
 
   return {
@@ -236,6 +245,7 @@ export async function verifyTaskPassport({
   passport,
   workspaceRoot = null,
   stateDir = "",
+  allowUnsigned = false,
 } = {}) {
   if (!passport || typeof passport !== "object" || passport.schemaVersion !== PASSPORT_SCHEMA_VERSION) {
     return {
@@ -258,18 +268,44 @@ export async function verifyTaskPassport({
       received: integrityDigest ?? null,
     };
   }
-  if (localSignature && stateDir) {
+  let signatureVerified = false;
+  if (stateDir) {
     const hmacKey = await readLocalHmacKey(stateDir);
     if (hmacKey) {
-      const expectedSig = createHmac("sha256", hmacKey).update(canonical).digest("hex");
-      if (localSignature !== expectedSig) {
-        return {
-          ok: false,
-          integrityOk: false,
-          reason: "signature-mismatch",
-          message: "任务护照本地 HMAC 签名校验失败（疑似伪造护照），拒绝加载",
-        };
+      // v2.0 M0 (B2)：本机已存在 HMAC 密钥时，剥离 localSignature 不再静默放行，并使用 timingSafeEqual 验签
+      if (!localSignature) {
+        if (!allowUnsigned) {
+          return {
+            ok: false,
+            integrityOk: false,
+            signed: false,
+            reason: "signature-missing",
+            message: "本机已启用护照 HMAC 签名，但导入护照缺少 localSignature（疑似剥离签名伪造），拒绝加载",
+          };
+        }
+      } else {
+        const expectedSig = createHmac("sha256", hmacKey).update(canonical).digest("hex");
+        const sigBuf = Buffer.from(String(localSignature), "utf8");
+        const expBuf = Buffer.from(expectedSig, "utf8");
+        if (sigBuf.length !== expBuf.length || !timingSafeEqual(sigBuf, expBuf)) {
+          return {
+            ok: false,
+            integrityOk: false,
+            signed: false,
+            reason: "signature-mismatch",
+            message: "任务护照本地 HMAC 签名校验失败（疑似伪造护照），拒绝加载",
+          };
+        }
+        signatureVerified = true;
       }
+    } else if (localSignature && !allowUnsigned) {
+      return {
+        ok: false,
+        integrityOk: false,
+        signed: false,
+        reason: "signature-unverifiable",
+        message: "护照携带 localSignature 但当前 stateDir 缺少本地 HMAC 密钥，按 fail-closed 拒绝静默跳过验签",
+      };
     }
   }
 
@@ -330,6 +366,7 @@ export async function verifyTaskPassport({
   return {
     ok: true,
     integrityOk: true,
+    signed: signatureVerified,
     taskId: passport.taskId,
     workspaceRoot: root,
     workspaceDrifted,
@@ -388,11 +425,18 @@ export async function importTaskPassport({
     };
   }
 
-  // 安全防线：若导入护照包含自定义 shell prechecks，强制撤回自动批准并要求人工确认，杜绝伪造护照 RCE
-  const hasShellPrechecks = (srcTask.stages ?? []).some((s) => Array.isArray(s?.prechecks) && s.prechecks.length > 0);
-  const safePhase = hasShellPrechecks && ["active", "reviewing"].includes(srcTask.phase)
+  // 安全防线（v2.0 M0 B2 + Red-Team #5）：若导入护照包含自定义 shell prechecks，覆盖 active/reviewing/paused/archived
+  // 全部可恢复阶段强制撤回批准并清零 prePausePhase / preArchive*，杜绝借 paused→resume 或 archived→restore 旁路触发 RCE
+  const hasShellPrechecks = (srcTask.stages ?? []).some((s) => Array.isArray(s?.prechecks) && s.prechecks.length > 0) ||
+    (srcTask.criteria ?? []).some((c) => typeof c?.verifyCmd === "string" && c.verifyCmd.trim().length > 0);
+  const safePhase = hasShellPrechecks && ["active", "reviewing", "paused", "archived"].includes(srcTask.phase)
     ? "awaiting-approval"
     : srcTask.phase;
+  const effectiveRoot = workspaceRoot || srcTask.workspaceRoot || null;
+  const loadedPolicy = effectiveRoot ? await loadRepoPolicy(effectiveRoot).catch(() => ({ found: false, policy: null })) : { found: false, policy: null };
+  const mergedRepoPolicy = loadedPolicy.found && loadedPolicy.policy
+    ? mergeMonotonePolicy(srcTask.repoPolicy ?? null, loadedPolicy.policy)
+    : (srcTask.repoPolicy ?? null);
 
   // 若目标会话已有旧任务，先取消其在途子会话，防止孤儿 reviewer/worker 晚到回写
   const existing = targetStore.get();
@@ -424,7 +468,17 @@ export async function importTaskPassport({
   const importedTask = {
     ...srcTask,
     phase: safePhase,
-    requireApproval: hasShellPrechecks ? true : Boolean(srcTask.requireApproval),
+    ...(hasShellPrechecks ? {
+      prePausePhase: null,
+      pauseReason: null,
+      pausedAt: null,
+      preArchivePhase: null,
+      preArchivePauseReason: null,
+      preArchivePrePausePhase: null,
+      untrustedPrechecks: !verify.signed,
+    } : {}),
+    ...(mergedRepoPolicy ? { repoPolicy: mergedRepoPolicy, ...(loadedPolicy.sha256 ? { repoPolicySha256: loadedPolicy.sha256 } : {}) } : {}),
+    requireApproval: hasShellPrechecks || Boolean(mergedRepoPolicy?.requireApproval) ? true : Boolean(srcTask.requireApproval),
     approvedPlanVersion: hasShellPrechecks ? null : (srcTask.approvedPlanVersion ?? null),
     mainSessionId: targetSessionId,
     workspaceRoot: workspaceRoot || srcTask.workspaceRoot || null,

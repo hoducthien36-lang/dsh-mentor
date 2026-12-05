@@ -13,7 +13,7 @@
  */
 
 import path from "node:path";
-import { mkdir, readFile, readdir, writeFile, lstat } from "node:fs/promises";
+import { readFile, readdir, lstat, realpath } from "node:fs/promises";
 import { createHash } from "node:crypto";
 
 import { evaluatePlanRigor } from "./rigor.js";
@@ -21,15 +21,18 @@ import { scanDiffForTampering } from "./tamper-scan.js";
 import { analyzePlanAmbiguity } from "../plan/ambiguity-gate.js";
 import { detectStuckLoop } from "./stuck-detector.js";
 import { isSensitivePath } from "../review/evidence-reader.js";
+import { serializeFileOp, atomicWriteJson } from "./atomic-json.js";
 
 export const ATIF_SCHEMA_VERSION = "ATIF-v1.8";
 
 const SECRET_PATTERNS = [
   /\bsk-[A-Za-z0-9_-]{12,}\b/gu,
   /\bgh[pousr]_[A-Za-z0-9]{16,}\b/gu,
-  /\b(?:Bearer|Token)\s+[A-Za-z0-9._-]{16,}\b/giu,
-  /(?:api[_-]?key|secret|password|passwd|auth[_-]?token)\s*[:=]\s*["']?[^\s"',;]{6,}["']?/giu,
-  /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/gu,
+  /\bgithub_pat_[A-Za-z0-9_]{20,}\b/gu,
+  /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/gu,
+  /\b(?:Bearer|Token)\s+[A-Za-z0-9._~+/=-]{16,}/giu,
+  /(?:api[_-]?key|secret|password|passwd|auth[_-]?token)["']?\s*[:=]\s*["']?[^\s"',;}]{6,}["']?/giu,
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/gu,
 ];
 
 /** 递归脱敏文本与对象中的常见凭据，避免轨迹落盘泄密（超深截断而不是原样透传）。 */
@@ -49,7 +52,7 @@ export function redactSecrets(value, depth = 0) {
   if (typeof value === "object") {
     const out = {};
     for (const [k, v] of Object.entries(value)) {
-      if (/(?:api_?key|secret|password|passwd|token|authorization|cookie)/iu.test(k) && typeof v === "string" && v.length > 0) {
+      if (/(?:api[-_]?key|secret|password|passwd|token|authorization|cookie|private_?key)/iu.test(k) && typeof v === "string" && v.length > 0) {
         out[k] = "[REDACTED]";
       } else {
         out[k] = redactSecrets(v, depth + 1);
@@ -131,7 +134,7 @@ export function buildAtifTrace(task, options = {}) {
         observation: {
           results: [{
             source_call_id: rep.id ?? `report-${run.stageId}-${rep.attempt ?? 1}`,
-            content: redactSecrets(JSON.stringify({
+            content: JSON.stringify(redactSecrets({
               precheck: prechecks[run.stageId] ? { ok: prechecks[run.stageId].ok, failed: prechecks[run.stageId].failed, total: prechecks[run.stageId].total } : null,
               diffAudit: diffAudits[run.stageId] ? {
                 totalChangedFiles: diffAudits[run.stageId].totalChangedFiles,
@@ -157,10 +160,10 @@ export function buildAtifTrace(task, options = {}) {
       observation: {
         results: [{
           source_call_id: rev.id ?? `rev-${stepId}`,
-          content: redactSecrets(JSON.stringify({
+          content: JSON.stringify(redactSecrets({
             scope: rev.scope ?? null,
             verdict: rev.verdict,
-            waived: Boolean(rev.waived),
+            waived: Boolean(rev.selfReviewed || rev.waived || rev.waiver),
             checksCount: (rev.checks ?? []).length,
             findingsCount: (rev.findings ?? []).length,
           })),
@@ -180,7 +183,7 @@ export function buildAtifTrace(task, options = {}) {
     });
   }
 
-  // 子代理轨迹摘要（reviewer + worker）
+  // 子代理轨迹摘要（reviewer + worker，v2.3 含真实耗时 / TTFT / Token 遥测）
   const subagentTrajectories = [
     ...reviewJobs.map((job) => ({
       role: "reviewer",
@@ -191,6 +194,16 @@ export function buildAtifTrace(task, options = {}) {
       status: job.status ?? "unknown",
       verdict: job.verdict ?? null,
       model_route: job.modelRoute ?? null,
+      duration_ms: Number.isFinite(job.durationMs) ? job.durationMs : null,
+      inline_eligible: job.inlineEligible === true,
+      telemetry: job.telemetry ? {
+        ttft_ms: job.telemetry.ttftMs ?? null,
+        decode_ms: job.telemetry.decodeMs ?? null,
+        prompt_tokens: Number(job.telemetry.promptTokens ?? 0),
+        completion_tokens: Number(job.telemetry.completionTokens ?? 0),
+        cached_tokens: Number(job.telemetry.cachedTokens ?? 0),
+        reasoning_tokens: Number(job.telemetry.reasoningTokens ?? 0),
+      } : null,
       error: redactSecrets(job.error ?? null),
     })),
     ...workers.map((w) => ({
@@ -216,6 +229,7 @@ export function buildAtifTrace(task, options = {}) {
       objective: redactSecrets(String(task.objective ?? "")),
       requestedRigor: task.rigor?.requested ?? null,
       defaultRigor: options.defaultRigor ?? null,
+      minRigor: task.repoPolicy?.minRigor ?? null,
       userExplicitRigor: task.rigor?.userExplicit === true,
       expectedTier: task.rigor?.upgraded ? (task.rigor?.previousTier ?? "standard") : (task.rigor?.tier ?? "standard"),
       finalTier: task.rigor?.tier ?? "standard",
@@ -227,7 +241,11 @@ export function buildAtifTrace(task, options = {}) {
         testChangePolicy: s.testChangePolicy ?? "none",
         prechecks: Array.isArray(s.prechecks) ? redactSecrets(s.prechecks) : [],
       })),
-      criteria: (task.criteria ?? []).map((c) => ({ id: c.id, text: redactSecrets(String(c.text ?? "")) })),
+      criteria: (task.criteria ?? []).map((c) => ({
+        id: c.id,
+        text: redactSecrets(String(c.text ?? "")),
+        ...(typeof c.verifyCmd === "string" && c.verifyCmd.trim() ? { verifyCmd: redactSecrets(c.verifyCmd.trim()) } : {}),
+      })),
       clarifications: Array.isArray(task.clarifications) ? redactSecrets(task.clarifications) : [],
       ambiguityExpected: task.ambiguityReport ? {
         hasAmbiguity: Boolean(task.ambiguityReport.hasAmbiguity),
@@ -251,6 +269,16 @@ export function buildAtifTrace(task, options = {}) {
       : [],
   };
 
+  // v2.3: 若调用方未显式传入非零 metrics，自动从 reviewJobs[].telemetry 聚合真实 Token / TTFT
+  const jobPromptSum = reviewJobs.reduce((n, j) => n + Number(j?.telemetry?.promptTokens ?? 0), 0);
+  const jobCompletionSum = reviewJobs.reduce((n, j) => n + Number(j?.telemetry?.completionTokens ?? 0), 0);
+  const jobCachedSum = reviewJobs.reduce((n, j) => n + Number(j?.telemetry?.cachedTokens ?? 0), 0);
+  const jobReasoningSum = reviewJobs.reduce((n, j) => n + Number(j?.telemetry?.reasoningTokens ?? 0), 0);
+  const ttftValues = reviewJobs.map((j) => j?.telemetry?.ttftMs).filter((v) => Number.isFinite(v) && v >= 0);
+  const avgTtftMs = Number.isFinite(options.metrics?.avg_ttft_ms)
+    ? options.metrics.avg_ttft_ms
+    : (ttftValues.length > 0 ? Math.round(ttftValues.reduce((a, b) => a + b, 0) / ttftValues.length) : null);
+
   return {
     schema_version: ATIF_SCHEMA_VERSION,
     session_id: task.mainSessionId ?? task.id,
@@ -259,15 +287,17 @@ export function buildAtifTrace(task, options = {}) {
     exported_at: now,
     agent: {
       name: "dsh-mentor",
-      version: options.pluginVersion ?? "1.0.0",
+      version: options.pluginVersion ?? "2.3.0",
       model_name: options.model ?? null,
     },
     steps,
     subagent_trajectories: subagentTrajectories,
     final_metrics: {
-      prompt_tokens: Number(options.metrics?.prompt_tokens ?? 0),
-      completion_tokens: Number(options.metrics?.completion_tokens ?? 0),
-      cached_tokens: Number(options.metrics?.cached_tokens ?? 0),
+      prompt_tokens: Number(options.metrics?.prompt_tokens || jobPromptSum || 0),
+      completion_tokens: Number(options.metrics?.completion_tokens || jobCompletionSum || 0),
+      cached_tokens: Number(options.metrics?.cached_tokens || jobCachedSum || 0),
+      reasoning_tokens: Number(options.metrics?.reasoning_tokens || jobReasoningSum || 0),
+      avg_ttft_ms: avgTtftMs,
       total_steps: steps.length,
       total_stages: stages.length,
       accepted_stages: runs.filter((r) => r?.status === "accepted").length,
@@ -275,22 +305,22 @@ export function buildAtifTrace(task, options = {}) {
       precheck_blocks: precheckBlocks,
       tamper_blocks: tamperBlocks,
       stuck_events: stuckEvents.length,
+      waived_reviews: reviews.filter((r) => r && (r.selfReviewed === true || r.waived === true || Boolean(r.waiver))).length,
       duration_ms: durationMs,
     },
     replay_fixtures: replayFixtures,
   };
 }
 
-/** 将脱敏后的 ATIF-v1.8 轨迹落盘到 `stateDir/traces/<slug>.atif.json`。 */
+/** 将脱敏后的 ATIF-v1.8 轨迹原子落盘到 `stateDir/traces/<slug>.atif.json`（按文件串行防竞态）。 */
 export async function exportAtifTrace(stateDir, task, options = {}) {
   const trace = buildAtifTrace(task, options);
   if (!stateDir) {
     return { ok: true, persisted: false, file: null, trace };
   }
   const dir = path.join(stateDir, "traces");
-  await mkdir(dir, { recursive: true });
   const file = path.join(dir, `${safeSlug(task.id)}.atif.json`);
-  await writeFile(file, JSON.stringify(trace, null, 2), "utf8");
+  await serializeFileOp(file, () => atomicWriteJson(file, trace));
   return { ok: true, persisted: true, file, trace };
 }
 
@@ -324,6 +354,7 @@ export function replayAtifTrace(trace) {
     const rigorEval = evaluatePlanRigor({
       requested: fx.plan.requestedRigor ?? null,
       ...(fx.plan.defaultRigor ? { defaultRigor: fx.plan.defaultRigor } : {}),
+      ...(fx.plan.minRigor ? { minRigor: fx.plan.minRigor } : {}),
       userExplicit: fx.plan.userExplicitRigor === true,
       stages: fx.plan.stages ?? [],
       criteria: fx.plan.criteria ?? [],
@@ -429,31 +460,65 @@ export function replayAtifTrace(trace) {
 
 const MAX_TRACE_FILE_BYTES = 4 * 1024 * 1024;
 
-/** 批量回放 `stateDir/traces/` 中全部历史轨迹文件（或指定单个 .json 文件，带安全路径与大小校验）。 */
-export async function replayTraceDirectory(stateDir, targetFile = null) {
-  if (targetFile) {
-    const norm = String(targetFile).replace(/\\/gu, "/");
-    if (!norm.toLowerCase().endsWith(".json") || isSensitivePath(norm)) {
-      return { ok: false, totalTraces: 0, passedTraces: 0, totalRegressions: 1, results: [{ file: targetFile, ok: false, regressions: ["拒绝读取非 .json 或敏感路径文件"] }] };
-    }
+/** 批量回放 `stateDir/traces/` 中全部历史轨迹文件（或指定单个 .json 文件，带真实路径边界、敏感文件与大小校验）。 */
+export async function replayTraceDirectory(stateDir, targetFile = null, { allowedRoots = null } = {}) {
+  const restrictRoots = Boolean(stateDir) || (Array.isArray(allowedRoots) && allowedRoots.length > 0);
+  const roots = [];
+  if (stateDir) {
     try {
-      const st = await lstat(targetFile);
-      if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_TRACE_FILE_BYTES) {
-        return { ok: false, totalTraces: 0, passedTraces: 0, totalRegressions: 1, results: [{ file: targetFile, ok: false, regressions: ["拒绝读取符号链接或超过 4MB 的轨迹文件"] }] };
-      }
-    } catch (err) {
-      return { ok: false, totalTraces: 0, passedTraces: 0, totalRegressions: 1, results: [{ file: targetFile, ok: false, regressions: [String(err?.message ?? err)] }] };
+      roots.push(await realpath(path.join(stateDir, "traces")));
+    } catch {
+      try {
+        roots.push(path.join(await realpath(stateDir), "traces"));
+      } catch {}
     }
   }
+  if (Array.isArray(allowedRoots)) {
+    for (const r of allowedRoots) {
+      if (typeof r === "string" && r.trim()) {
+        try { roots.push(await realpath(r)); } catch {}
+      }
+    }
+  }
+  const isInsideAllowedRoots = (realPath) => {
+    if (!restrictRoots) return true;
+    if (!roots.length) return false;
+    return roots.some((base) => {
+      const rel = path.relative(base, realPath);
+      return rel !== "" && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+    });
+  };
+
   const files = targetFile ? [targetFile] : await listSavedTraces(stateDir);
   if (!files.length) {
     return { ok: true, totalTraces: 0, passedTraces: 0, totalRegressions: 0, results: [] };
   }
   const results = [];
   for (const file of files) {
+    const norm = String(file).replace(/\\/gu, "/");
+    if (!norm.toLowerCase().endsWith(".json") || isSensitivePath(norm)) {
+      results.push({ file, ok: false, regressions: ["拒绝读取非 .json 或敏感路径文件"], improvements: [] });
+      continue;
+    }
     try {
-      const parsed = JSON.parse(await readFile(file, "utf8"));
-      results.push({ file, ...replayAtifTrace(parsed) });
+      const st = await lstat(file);
+      if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_TRACE_FILE_BYTES) {
+        results.push({ file, ok: false, regressions: ["拒绝读取符号链接或超过 4MB 的轨迹文件"], improvements: [] });
+        continue;
+      }
+      const real = await realpath(file);
+      if (isSensitivePath(real) || (targetFile && restrictRoots && !isInsideAllowedRoots(real))) {
+        results.push({ file, ok: false, regressions: ["安全拦截：目标路径越出允许的 traces/工作区目录或命中敏感文件"], improvements: [] });
+        continue;
+      }
+      const parsed = JSON.parse(await readFile(real, "utf8"));
+      const replay = replayAtifTrace(parsed);
+      // 仅对合法 ATIF 轨迹附带 trace，绝不把任意非 ATIF JSON 原样回显
+      results.push({
+        file,
+        ...(parsed?.schema_version === ATIF_SCHEMA_VERSION ? { trace: parsed } : {}),
+        ...replay,
+      });
     } catch (err) {
       results.push({ file, ok: false, reason: String(err?.message ?? err), regressions: ["读取/解析轨迹失败"], improvements: [] });
     }

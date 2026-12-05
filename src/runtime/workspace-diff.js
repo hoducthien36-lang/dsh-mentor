@@ -31,6 +31,7 @@ import {
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { isSensitivePath } from "../review/evidence-reader.js";
+import { atomicWriteJson } from "./atomic-json.js";
 import { pathsOverlap } from "../tools/parallel.js";
 
 const GIT_TIMEOUT_MS = 12_000;
@@ -56,9 +57,76 @@ const IGNORED_DIRS = new Set([
   "coverage",
   ".cache",
   ".turbo",
+  ".pytest_cache",
+  ".mypy_cache",
+  ".ruff_cache",
+  ".parcel-cache",
+  ".vite",
+]);
+
+// v2.1.1：同机第三方 AI 代理/插件运行缓存目录（如 GraphFlow / Hindsight）。
+// 防藏毒铁律：绝不整目录盲跳过，仅过滤其中的非可执行纯数据/缓存扩展名文件；
+// 任何 .js/.ts/.py/.sh/.ps1/.bat/.yaml 等可执行或脚本文件仍会被完整捕获并触发未声明越界告警！
+const EXTERNAL_TOOL_CACHE_ROOTS = new Set([
+  ".graphflow",
+  "graphflow-out",
+  ".hindsight",
+]);
+
+const BENIGN_CACHE_EXTS = new Set([
+  ".json",
+  ".jsonl",
+  ".ndjson",
+  ".txt",
+  ".log",
+  ".db",
+  ".db-wal",
+  ".db-shm",
+  ".sqlite",
+  ".sqlite-wal",
+  ".sqlite-shm",
+  ".wal",
+  ".shm",
+  ".lock",
+  ".tmp",
+  ".idx",
+  ".cache",
+  ".bin",
+  ".map",
+  ".parquet",
+]);
+
+const OS_JUNK_BASENAMES = new Set([
+  ".ds_store",
+  "thumbs.db",
+  "desktop.ini",
 ]);
 
 const WIN_RESERVED_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/iu;
+
+/**
+ * 判断路径是否为安全的第三方代理/插件运行缓存或 OS 元数据文件（非可执行纯数据）。
+ * 绝不放行任何敏感凭据路径或代码/脚本扩展名（防攻击者借缓存目录藏毒）。
+ */
+export function isBenignExternalCachePath(relPath) {
+  const norm = toPosix(relPath);
+  if (!norm || norm === "." || path.posix.isAbsolute(norm) || /^[a-zA-Z]:/u.test(norm)) return false;
+  if (isSensitivePath(norm)) return false;
+  const parts = norm.split("/").filter(Boolean);
+  if (!parts.length || parts.includes("..")) return false;
+  const base = parts[parts.length - 1].toLowerCase();
+  if (OS_JUNK_BASENAMES.has(base)) return true;
+  if (parts.length < 2) return false;
+  const inExternalCache = parts.slice(0, -1).some((seg) => EXTERNAL_TOOL_CACHE_ROOTS.has(seg.toLowerCase()));
+  if (!inExternalCache) return false;
+  const ext = path.posix.extname(base);
+  if (ext && BENIGN_CACHE_EXTS.has(ext)) return true;
+  // 兼容 sqlite 双后缀（如 cache.db-wal / cache.sqlite-shm）
+  for (const suffix of [".db-wal", ".db-shm", ".sqlite-wal", ".sqlite-shm"]) {
+    if (base.endsWith(suffix)) return true;
+  }
+  return false;
+}
 
 /** 纯内存快照存储（当 stateDir 为空时使用，按 taskId 隔离并自动限容） */
 const memorySnapshots = new Map(); // taskId -> { snapshots: Map<snapId, manifest>, blobs: Map<sha256, Buffer> }
@@ -77,7 +145,7 @@ function toPosix(rel) {
 
 function isIgnoredSegment(segment) {
   if (!segment) return false;
-  if (IGNORED_DIRS.has(segment)) return true;
+  if (IGNORED_DIRS.has(process.platform === "win32" ? segment.toLowerCase() : segment)) return true;
   if (process.platform === "win32" && WIN_RESERVED_RE.test(segment)) return true;
   return false;
 }
@@ -86,6 +154,7 @@ function shouldSkipRelPath(relPath) {
   const norm = toPosix(relPath);
   if (!norm || norm === "." || path.posix.isAbsolute(norm) || /^[a-zA-Z]:/u.test(norm)) return true;
   if (isSensitivePath(norm)) return true;
+  if (isBenignExternalCachePath(norm)) return true;
   const parts = norm.split("/");
   if (parts.includes("..")) return true;
   return parts.some(isIgnoredSegment);
@@ -232,8 +301,7 @@ async function saveManifestSnapshot({ stateDir, taskId, snapId, manifest }) {
     return;
   }
   const dir = path.join(stateDir, "snapshots", safeTaskSlug(taskId));
-  await mkdir(dir, { recursive: true });
-  await writeFile(path.join(dir, `${snapId}.json`), JSON.stringify(manifest), "utf8");
+  await atomicWriteJson(path.join(dir, `${snapId}.json`), manifest);
 }
 
 async function loadManifestSnapshot({ stateDir, taskId, snapId }) {
@@ -276,22 +344,54 @@ function parsePorcelainZ(raw) {
   return entries;
 }
 
+const filterDisableFlagsCache = new Map(); // repoRoot -> { mtimeMs, size, flags, at }
+
 /**
  * 读取仓库/环境里所有已配置的 filter.<name>.(clean|smudge|process) 键名，
  * 并同时禁用 core.fsmonitor 与 core.hooksPath，彻底阻断 git status / diff-tree / cat-file 触发任意外部命令 RCE。
+ * v2.1 P0-1 加固：使用纳秒级 lstat(bigint) + 遇 [include]/[includeIf] 或 GIT_CONFIG_PARAMETERS/COUNT 自动跳过缓存。
  */
-async function collectFilterDisableFlags(repoRoot) {
-  const flags = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath="];
-  const res = await runGitExec(repoRoot, ["config", "--name-only", "--get-regexp", "^filter\\..*\\.(clean|smudge|process)$"]);
-  if (!res.ok || !res.stdout.trim()) return flags;
-  const seen = new Set();
-  for (const raw of res.stdout.split(/\r?\n/u)) {
-    const key = raw.trim();
-    if (!key || seen.has(key)) continue;
-    seen.add(key);
-    flags.push("-c", `${key}=`);
+export async function collectFilterDisableFlags(repoRoot) {
+  const key = normalizeRootKey(repoRoot);
+  const envDynamic = Boolean(process.env.GIT_CONFIG_PARAMETERS || process.env.GIT_CONFIG_COUNT);
+  let cfgSig = null;
+  let hasInclude = false;
+  if (!envDynamic) {
+    try {
+      const cfgPath = path.join(repoRoot, ".git", "config");
+      const st = await lstat(cfgPath, { bigint: true });
+      if (st.isFile()) {
+        cfgSig = `${st.size}:${st.mtimeNs}:${st.ctimeNs}:${st.ino}`;
+        const raw = await readFile(cfgPath, "utf8");
+        hasInclude = /^\s*\[include(?:If)?\b/imu.test(raw);
+      }
+    } catch {}
   }
-  return flags;
+  const cached = !envDynamic && !hasInclude && key ? filterDisableFlagsCache.get(key) : null;
+  if (cached && cfgSig && cached.cfgSig === cfgSig && Date.now() - cached.at < 60_000) {
+    return [...cached.flags];
+  }
+
+  const nullHooksPath = process.platform === "win32" ? "NUL" : "/dev/null";
+  const flags = ["-c", "core.fsmonitor=false", "-c", `core.hooksPath=${nullHooksPath}`];
+  const res = await runGitExec(repoRoot, ["config", "--name-only", "--get-regexp", "^filter\\..*\\.(clean|smudge|process)$"]);
+  if (res.ok && res.stdout.trim()) {
+    const seen = new Set();
+    for (const raw of res.stdout.split(/\r?\n/u)) {
+      const k = raw.trim();
+      if (!k || seen.has(k)) continue;
+      seen.add(k);
+      flags.push("-c", `${k}=`);
+    }
+  }
+  if (!envDynamic && !hasInclude && key && cfgSig) {
+    filterDisableFlagsCache.set(key, { cfgSig, flags, at: Date.now() });
+    if (filterDisableFlagsCache.size > 16) {
+      const oldest = filterDisableFlagsCache.keys().next().value;
+      if (oldest) filterDisableFlagsCache.delete(oldest);
+    }
+  }
+  return [...flags];
 }
 
 async function captureGitSnapshot({ workspaceRoot, gitProbe }) {
@@ -327,11 +427,14 @@ async function captureGitSnapshot({ workspaceRoot, gitProbe }) {
 
     const dirty = parsePorcelainZ(statusRes.stdout);
     const indexRecords = [];
+    const batchCandidates = [];
+    const perFileFallback = [];
     let skippedSensitive = 0;
+    let skippedToolCache = 0;
     let truncated = false;
 
     for (const item of dirty) {
-      if (indexRecords.length >= MAX_SCAN_FILES) {
+      if (indexRecords.length + batchCandidates.length + perFileFallback.length >= MAX_SCAN_FILES) {
         truncated = true;
         break;
       }
@@ -339,6 +442,10 @@ async function captureGitSnapshot({ workspaceRoot, gitProbe }) {
       const wsRel = stripRelSubdir(gitRel, safeSubdir);
       if (isSensitivePath(gitRel) || isSensitivePath(wsRel)) {
         skippedSensitive += 1;
+        continue;
+      }
+      if (isBenignExternalCachePath(gitRel) || isBenignExternalCachePath(wsRel)) {
+        skippedToolCache += 1;
         continue;
       }
       if (shouldSkipRelPath(gitRel)) continue;
@@ -357,17 +464,43 @@ async function captureGitSnapshot({ workspaceRoot, gitProbe }) {
       }
       if (st.isSymbolicLink() || !st.isFile()) continue;
 
-      // 关键安全措施：用 --no-filters 直接写原始字节对象，彻底绕过仓库 .gitattributes clean filter RCE
-      const hashRes = await runGitExec(repoRoot, ["hash-object", "-w", "--no-filters", "--", absPath], { env });
-      if (!hashRes.ok || !hashRes.stdout.trim()) continue;
-      const oid = hashRes.stdout.trim();
       const mode = (st.mode & 0o111) && process.platform !== "win32" ? "100755" : "100644";
-      indexRecords.push(`${mode} ${oid}\t${gitRel}`);
+      // v2.1 M1：把 N 个串行 `git hash-object` 子进程合并为 1 次 `--stdin-paths` 批处理（Windows 提速 ~5-10×），
+      // 依然强制 `--no-filters` 彻底阻断 .gitattributes clean filter RCE；含换行/引号路径走单文件兜底。
+      if (!/[\r\n"]/u.test(gitRel)) {
+        batchCandidates.push({ gitRel, absPath, mode });
+      } else {
+        perFileFallback.push({ gitRel, absPath, mode });
+      }
+    }
+
+    if (batchCandidates.length > 0) {
+      const stdinPayload = `${batchCandidates.map((c) => c.gitRel).join("\n")}\n`;
+      const batchRes = await runGitExec(repoRoot, ["hash-object", "-w", "--no-filters", "--stdin-paths"], {
+        env,
+        input: stdinPayload,
+      });
+      const oids = batchRes.ok
+        ? batchRes.stdout.split(/\r?\n/u).map((s) => s.trim()).filter(Boolean)
+        : [];
+      if (batchRes.ok && oids.length === batchCandidates.length) {
+        for (let i = 0; i < batchCandidates.length; i += 1) {
+          indexRecords.push(`${batchCandidates[i].mode} ${oids[i]}\t${batchCandidates[i].gitRel}`);
+        }
+      } else {
+        perFileFallback.push(...batchCandidates);
+      }
+    }
+
+    for (const c of perFileFallback) {
+      const hashRes = await runGitExec(repoRoot, ["hash-object", "-w", "--no-filters", "--", c.absPath], { env });
+      if (!hashRes.ok || !hashRes.stdout.trim()) continue;
+      indexRecords.push(`${c.mode} ${hashRes.stdout.trim()}\t${c.gitRel}`);
     }
 
     if (indexRecords.length > 0) {
       // 使用 -z NUL 分隔，免疫文件名含换行或引号的索引注入
-      const upd = await runGitExec(repoRoot, ["update-index", "-z", "--index-info"], {
+      const upd = await runGitExec(repoRoot, [...noFilterFlags, "update-index", "-z", "--index-info"], {
         env,
         input: `${indexRecords.join("\0")}\0`,
       });
@@ -376,7 +509,7 @@ async function captureGitSnapshot({ workspaceRoot, gitProbe }) {
       }
     }
 
-    const treeRes = await runGitExec(repoRoot, ["write-tree"], { env });
+    const treeRes = await runGitExec(repoRoot, [...noFilterFlags, "write-tree"], { env });
     if (!treeRes.ok || !treeRes.stdout.trim()) {
       return { ok: false, reason: "git-write-tree-failed", detail: treeRes.stderr.trim() };
     }
@@ -392,6 +525,7 @@ async function captureGitSnapshot({ workspaceRoot, gitProbe }) {
       baseHead: gitProbe.baseHead,
       dirtyCount: dirty.length,
       skippedSensitive,
+      skippedToolCache,
       truncated,
       at: Date.now(),
     };
@@ -417,6 +551,7 @@ async function scanWorkspaceManifest({ workspaceRoot, stateDir, taskId, saveBlob
   const files = {};
   let fileCount = 0;
   let skippedSensitive = 0;
+  let skippedToolCache = 0;
   let truncated = false;
 
   async function walk(currentDir, relPrefix) {
@@ -443,6 +578,11 @@ async function scanWorkspaceManifest({ workspaceRoot, stateDir, taskId, saveBlob
         skippedSensitive += 1;
         continue;
       }
+      // 仅对常规文件快速跳过外部插件纯数据缓存（符号链接不走此分支，仍由下方 lstat 硬拦；代码脚本文件绝不跳过）
+      if (entry.isFile() && isBenignExternalCachePath(rel)) {
+        skippedToolCache += 1;
+        continue;
+      }
       const abs = path.join(currentDir, name);
       let st;
       try {
@@ -465,6 +605,10 @@ async function scanWorkspaceManifest({ workspaceRoot, stateDir, taskId, saveBlob
         visitedDirs.add(key);
         await walk(abs, rel);
       } else if (st.isFile()) {
+        if (isBenignExternalCachePath(rel)) {
+          skippedToolCache += 1;
+          continue;
+        }
         fileCount += 1;
         if (st.size <= MAX_BLOB_BYTES) {
           try {
@@ -488,7 +632,7 @@ async function scanWorkspaceManifest({ workspaceRoot, stateDir, taskId, saveBlob
   const manifestDigest = createHash("sha256")
     .update(Object.keys(files).sort().map((k) => `${k}:${files[k].sha256}`).join("\n"), "utf8")
     .digest("hex");
-  const manifest = { id: snapId, workspaceRoot: rootReal, manifestDigest, at: Date.now(), files, fileCount, skippedSensitive, truncated };
+  const manifest = { id: snapId, workspaceRoot: rootReal, manifestDigest, at: Date.now(), files, fileCount, skippedSensitive, skippedToolCache, truncated };
   await saveManifestSnapshot({ stateDir, taskId, snapId, manifest });
   return {
     ok: true,
@@ -498,6 +642,7 @@ async function scanWorkspaceManifest({ workspaceRoot, stateDir, taskId, saveBlob
     workspaceRoot: rootReal,
     fileCount,
     skippedSensitive,
+    skippedToolCache,
     truncated,
     at: manifest.at,
   };
@@ -507,7 +652,8 @@ async function scanWorkspaceManifest({ workspaceRoot, stateDir, taskId, saveBlob
 async function probeGitRepoFast(workspaceRoot) {
   const top = await runGitExec(workspaceRoot, ["rev-parse", "--show-toplevel"]);
   if (!top.ok || !top.stdout.trim()) return { available: false, reason: "not-a-git-repo" };
-  const repoRoot = path.resolve(top.stdout.trim());
+  let repoRoot = path.resolve(top.stdout.trim());
+  try { repoRoot = await realpath(repoRoot); } catch {}
   const head = await runGitExec(repoRoot, ["rev-parse", "--verify", "HEAD"]);
   if (!head.ok || !head.stdout.trim()) return { available: false, reason: "git-head-missing" };
   return { available: true, repoRoot, baseHead: head.stdout.trim() };
@@ -647,27 +793,32 @@ export function buildSimpleUnifiedDiff(relPath, oldText, newText) {
  * ------------------------------------------------------------------ */
 
 async function diffGitSnapshots({ baseline, current }) {
+  // v2.2 M2：同 treeSha 零增量毫秒级短路，省去 2 次 git diff-tree 子进程
+  if (baseline?.treeSha && current?.treeSha && baseline.treeSha === current.treeSha) {
+    return { ok: true, mode: "git", changedFiles: [], unifiedDiff: "" };
+  }
   const repoRoot = current.repoRoot || baseline.repoRoot;
   const relSubdir = current.relSubdir || baseline.relSubdir || "";
   const pathArgs = relSubdir ? ["--", relSubdir] : [];
   const noFilterFlags = await collectFilterDisableFlags(repoRoot);
 
-  const statusRes = await runGitExec(repoRoot, [
-    ...noFilterFlags,
-    "-c", "core.quotepath=false",
-    "diff-tree", "-r", "--no-renames", "--name-status", "-z",
-    baseline.treeSha, current.treeSha, ...pathArgs,
+  const [statusRes, numstatRes] = await Promise.all([
+    runGitExec(repoRoot, [
+      ...noFilterFlags,
+      "-c", "core.quotepath=false",
+      "diff-tree", "-r", "--no-renames", "--name-status", "-z",
+      baseline.treeSha, current.treeSha, ...pathArgs,
+    ]),
+    runGitExec(repoRoot, [
+      ...noFilterFlags,
+      "-c", "core.quotepath=false",
+      "diff-tree", "-r", "--no-renames", "--numstat", "-z",
+      baseline.treeSha, current.treeSha, ...pathArgs,
+    ]),
   ]);
   if (!statusRes.ok) {
     return { ok: false, reason: "git-diff-tree-failed", detail: statusRes.stderr.trim() };
   }
-
-  const numstatRes = await runGitExec(repoRoot, [
-    ...noFilterFlags,
-    "-c", "core.quotepath=false",
-    "diff-tree", "-r", "--no-renames", "--numstat", "-z",
-    baseline.treeSha, current.treeSha, ...pathArgs,
-  ]);
 
   const countsByPath = new Map();
   if (numstatRes.ok && numstatRes.stdout) {
@@ -877,6 +1028,7 @@ export async function computeStageDiffAudit({
     undeclaredFiles: undeclaredFiles.slice(0, 30),
     outsideWritePaths: outsideWritePaths.slice(0, 30),
     unchangedCitedFiles: unchangedCitedFiles.slice(0, 20),
+    ...(latest.skippedToolCache > 0 ? { ignoredToolCacheCount: latest.skippedToolCache } : {}),
   };
 
   return {

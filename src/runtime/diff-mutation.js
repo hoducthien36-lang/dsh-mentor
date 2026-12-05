@@ -18,9 +18,10 @@ import { mkdtemp, mkdir, readdir, readFile, writeFile, rm, lstat, realpath, copy
 
 import { isTestFilePath } from "./tamper-scan.js";
 import { isSensitivePath } from "../review/evidence-reader.js";
+import { checkJsSyntaxFromSource } from "./prechecks.js";
 import { rollbackToSnapshot } from "./workspace-diff.js";
 
-const CODE_EXT_RE = /\.(?:js|mjs|cjs|ts|mts|cts)$/iu;
+const CODE_EXT_RE = /\.(?:js|mjs|cjs|ts|mts|cts|py|go|rs|java|kt|cs|c|cc|cpp)$/iu;
 const SKIP_DIRS = new Set([".git", "node_modules", ".dsh", ".cache", "dist", "build", "coverage", ".next", ".turbo"]);
 const MAX_HARD_MUTANTS = 16;
 const DEFAULT_MAX_MUTANTS = 8;
@@ -88,12 +89,12 @@ const MUTATION_OPERATORS = [
 
 function isCommentOrImportLine(line) {
   const t = String(line ?? "").trim();
-  return !t || t.startsWith("//") || t.startsWith("/*") || t.startsWith("*") ||
-    t.startsWith("import ") || t.startsWith("export {") || t.startsWith("export type ");
+  return !t || t.startsWith("//") || t.startsWith("/*") || t.startsWith("*") || t.startsWith("#") ||
+    t.startsWith("import ") || t.startsWith("from ") || t.startsWith("export {") || t.startsWith("export type ");
 }
 
 function hasSkippedSegment(relPath) {
-  return String(relPath ?? "").replace(/\\/gu, "/").split("/").some((seg) => SKIP_DIRS.has(seg) || seg === "..");
+  return String(relPath ?? "").replace(/\\/gu, "/").split("/").some((seg) => SKIP_DIRS.has(seg.toLowerCase()) || seg === "..");
 }
 
 /**
@@ -252,6 +253,31 @@ async function copyWorkspaceToShadow(srcRoot, dstRoot) {
   return count;
 }
 
+async function resolveSafeShadowWriteTarget(shadowReal, relPath) {
+  if (!relPath || hasSkippedSegment(relPath) || path.isAbsolute(relPath) || (process.platform === "win32" && String(relPath).includes(":"))) {
+    return null;
+  }
+  const candidate = path.resolve(shadowReal, relPath);
+  const relCheck = path.relative(shadowReal, candidate);
+  if (!relCheck || relCheck === ".." || relCheck.startsWith(`..${path.sep}`) || path.isAbsolute(relCheck)) {
+    return null;
+  }
+  // 逐段检查已存在的目录/文件是否为符号链接或 junction，绝不穿透 node_modules 联接点改写宿主真实文件
+  let cur = shadowReal;
+  for (const seg of relCheck.replace(/\\/gu, "/").split("/").filter(Boolean)) {
+    cur = path.join(cur, seg);
+    let st;
+    try {
+      st = await lstat(cur);
+    } catch (err) {
+      if (err?.code === "ENOENT") break;
+      return null;
+    }
+    if (st.isSymbolicLink()) return null;
+  }
+  return candidate;
+}
+
 async function resolveSafeShadowFile(shadowReal, relPath) {
   if (!relPath || hasSkippedSegment(relPath) || path.isAbsolute(relPath) || (process.platform === "win32" && relPath.includes(":"))) {
     return null;
@@ -290,9 +316,12 @@ async function ensureDiffTargetsCopied(srcRoot, dstRoot, mutants) {
     try {
       const st = await lstat(srcAbs);
       if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_SHADOW_FILE_BYTES) continue;
+      const srcFileReal = await realpath(srcAbs);
+      const realRel = path.relative(srcReal, srcFileReal);
+      if (!realRel || realRel === ".." || realRel.startsWith(`..${path.sep}`) || path.isAbsolute(realRel) || isSensitivePath(realRel)) continue;
       const dstAbs = path.resolve(dstRoot, rel);
       await mkdir(path.dirname(dstAbs), { recursive: true });
-      await copyFile(srcAbs, dstAbs);
+      await copyFile(srcFileReal, dstAbs);
     } catch {}
   }
 }
@@ -371,6 +400,10 @@ export async function runDiffScopedMutationTest({
     let killed = 0;
     let survived = 0;
     let timedOut = 0;
+    let invalidMutants = 0;
+
+    const SYNTAX_ERROR_OUTPUT_RE = /\b(?:SyntaxError|IndentationError|ParseError|TabError|Unexpected token|expected\s+['"`]?[;)}\]]|error\s+TS\d{4}:|error\[E\d{4}\]:)/u;
+    const JS_LIKE_FILE_RE = /\.(?:[cm]?js)$/iu;
 
     for (const mut of mutants) {
       const targetFile = await resolveSafeShadowFile(shadowReal, mut.file);
@@ -398,8 +431,28 @@ export async function runDiffScopedMutationTest({
         lines[idx] = mut.rawMutated;
       }
 
+      const mutatedSource = lines.join("\n");
+      // v2.0 M0 (B6)：执行前对 JS/MJS/CJS 变异体做零依赖语法预检，拒绝把 SyntaxError 误计成“已杀死”
+      if (JS_LIKE_FILE_RE.test(mut.file)) {
+        const syntax = checkJsSyntaxFromSource(mutatedSource, mut.file);
+        if (!syntax.ok) {
+          invalidMutants += 1;
+          results.push({
+            id: mut.id,
+            operator: mut.operator,
+            file: mut.file,
+            line: mut.line,
+            original: mut.original,
+            mutated: mut.mutated,
+            status: "invalid-mutant",
+            reason: syntax.stderr.slice(0, 160),
+          });
+          continue;
+        }
+      }
+
       try {
-        await writeFile(targetFile, lines.join("\n"), "utf8");
+        await writeFile(targetFile, mutatedSource, "utf8");
         const runRes = await execTest(shadowReal);
         let status;
         if (runRes?.timedOut) {
@@ -408,6 +461,10 @@ export async function runDiffScopedMutationTest({
         } else if (runRes?.ok) {
           status = "survived";
           survived += 1;
+        } else if (SYNTAX_ERROR_OUTPUT_RE.test(String(runRes?.tail ?? ""))) {
+          // 多语言编译/语法错误（Python/Go/Rust/TS/Java）同样归为无效变异体，不虚增杀伤率
+          status = "invalid-mutant";
+          invalidMutants += 1;
         } else {
           status = "killed";
           killed += 1;
@@ -435,11 +492,14 @@ export async function runDiffScopedMutationTest({
         killed: 0,
         survived: 0,
         timedOut: 0,
+        invalidMutants,
         mutationScore: null,
         durationMs: Date.now() - t0,
         mutants: results,
         survivors: [],
-        message: "生成了变异体但全部因路径安全或行不匹配被跳过，未得出有效变异得分。",
+        message: invalidMutants > 0
+          ? `生成的变异体均因语法无效（${invalidMutants} 个）或行不匹配被剔除，未得出有效变异得分。`
+          : "生成了变异体但全部因路径安全或行不匹配被跳过，未得出有效变异得分。",
       };
     }
     const mutationScore = (killed + timedOut) / evaluated;
@@ -451,6 +511,7 @@ export async function runDiffScopedMutationTest({
       killed,
       survived,
       timedOut,
+      invalidMutants,
       mutationScore,
       durationMs: Date.now() - t0,
       mutants: results,
@@ -513,6 +574,8 @@ export async function verifyFailToPass({
   const shadowReal = await realpath(shadowDir);
   try {
     await copyWorkspaceToShadow(workspaceRoot, shadowReal);
+    // 超过 MAX_SHADOW_FILES 的大仓库也必须确保本次改动涉及的生产与测试文件均已拷贝进影子目录
+    await ensureDiffTargetsCopied(workspaceRoot, shadowReal, [...touchedTestFiles, ...touchedProdFiles].map((file) => ({ file })));
     // 1) 当前代码 + 新测试必须先 PASS
     const afterRes = await execTest(shadowReal);
     if (!afterRes?.ok) {
@@ -533,25 +596,38 @@ export async function verifyFailToPass({
     }
 
     if (baselineSnapshot.mode === "git" && baselineSnapshot.repoRoot && baselineSnapshot.treeSha) {
-      const relSubdir = baselineSnapshot.relSubdir || "";
+      const relSubdir = String(baselineSnapshot.relSubdir || "").replace(/\\/gu, "/").replace(/^\/+|\/+$/gu, "");
       for (const rel of touchedProdFiles) {
-        const dst = path.resolve(shadowReal, rel);
-        const relCheck = path.relative(shadowReal, dst);
-        if (!relCheck || relCheck.startsWith("..") || path.isAbsolute(relCheck)) continue;
-        const gitRel = relSubdir ? `${relSubdir}/${rel}` : rel;
-        const bytes = await new Promise((resolve) => {
+        const dst = await resolveSafeShadowWriteTarget(shadowReal, rel);
+        if (!dst) continue;
+        const normRel = String(rel).replace(/\\/gu, "/").replace(/^\.\//u, "");
+        const gitRel = relSubdir ? `${relSubdir}/${normRel}` : normRel;
+        const catRes = await new Promise((resolve) => {
           execFile("git", ["cat-file", "-p", `${baselineSnapshot.treeSha}:${gitRel}`], {
             cwd: baselineSnapshot.repoRoot,
             encoding: "buffer",
             maxBuffer: 2 * 1024 * 1024,
             windowsHide: true,
-          }, (err, out) => resolve(err ? null : out));
+          }, (err, out, stderr) => {
+            if (!err) return resolve({ ok: true, missing: false, bytes: out });
+            const errMsg = `${err.message ?? ""} ${Buffer.isBuffer(stderr) ? stderr.toString("utf8") : String(stderr ?? "")}`;
+            const isMissingInTree = /does not exist|exists on disk, but not in|Not a valid object name|path .* not in/iu.test(errMsg);
+            return resolve({ ok: false, missing: isMissingInTree, error: errMsg.slice(0, 200) });
+          });
         });
-        if (bytes === null) {
+        if (!catRes.ok && !catRes.missing) {
+          return {
+            ok: false,
+            status: "baseline-restore-failed",
+            reason: "git-cat-file-error",
+            message: `影子目录从基线读取 ${normRel} 失败，拒绝伪造 Fail-to-Pass：${catRes.error}`,
+          };
+        }
+        if (catRes.missing) {
           await rm(dst, { force: true }).catch(() => {});
         } else {
           await mkdir(path.dirname(dst), { recursive: true });
-          await writeFile(dst, bytes);
+          await writeFile(dst, catRes.bytes);
         }
       }
     } else {
@@ -568,9 +644,8 @@ export async function verifyFailToPass({
     }
 
     for (const [rel, buf] of savedTests.entries()) {
-      const dst = path.resolve(shadowReal, rel);
-      const relCheck = path.relative(shadowReal, dst);
-      if (!relCheck || relCheck.startsWith("..") || path.isAbsolute(relCheck)) continue;
+      const dst = await resolveSafeShadowWriteTarget(shadowReal, rel);
+      if (!dst) continue;
       await mkdir(path.dirname(dst), { recursive: true });
       await writeFile(dst, buf);
     }
