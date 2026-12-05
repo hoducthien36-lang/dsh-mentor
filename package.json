@@ -1,7 +1,7 @@
 {
   "name": "dsh-mentor",
-  "version": "1.0.0",
-  "description": "Clean-room DSH task supervision plugin: DAG plan review, independent verification, real diff audit, mutation testing, and an Apple-style interactive Mind-Map UI.",
+  "version": "2.4.1",
+  "description": "Clean-room DSH v2.4 Self-Driving Verification & ARBITER plugin: Fast-First Triage + Conformal Escalation, Optimistic Async Plan Audit, ARBITER Zero-FS Counterexample Probe Sandbox, Never-Again Declarative Rule Compiler, Review-ROI Governor & Compute Budget, Coverage Ledger & Denial Resampling, 1-Turn Blind-First Review, 5ms Negative-Space Hazards, Human-Attention Inbox & Live Reviewer X-Ray.",
   "icon": "./icon.svg",
   "author": "hoducthien36-lang",
   "homepage": "https://github.com/hoducthien36-lang/dsh-mentor#readme",
@@ -64,11 +64,14 @@
     }
   },
   "engines": {
-    "node": ">=22"
+    "node": ">=22",
+    "dsh": ">=0.2.1"
   },
   "license": "MIT",
   "scripts": {
     "test": "node --test --test-force-exit test/",
-    "check": "node --check lib/client.js && node --check lib/hot-ui.js && node --check lib/index.js && node --check src/plan/dag.js && node --check src/review/review.js && node --check src/rpc/state.js && node --check src/state/machine.js && node --check src/tools/handlers.js && node --check src/errors.js && node --check src/persist/store.js"
+    "check": "node scripts/check-syntax.mjs && node scripts/build-client.mjs --check",
+    "build:client": "node scripts/build-client.mjs",
+    "check:client": "node scripts/build-client.mjs --check"
   }
 }
