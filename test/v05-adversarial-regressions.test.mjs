@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import os from "node:os";
 import path from "node:path";
 import { mkdtemp, mkdir, writeFile, readFile, readdir, rm, symlink } from "node:fs/promises";
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 
 import { apply } from "../lib/index.js";
 import { createMemoryStore } from "../src/tools/handlers.js";
@@ -382,10 +382,19 @@ test("V05-ADV-3: rollback restores all 60+ files, blocks symlink/traversal/cross
       assert.equal(after.lastDiffAudits.s1, undefined);
       assert.equal(after.lastDiffAudits.s2, undefined);
 
-      // 更换 workspaceRoot 必须清空 stageCheckpoints 与 lastDiffAudits
+      // 更换 workspaceRoot 必须清空旧工作区的阶段快照与 lastDiffAudits，并为新目录重建独立 __task__ 基线（绝无跨目录残留）
       const switched = await execTool(h.tools, "mentor_workspace_set", { workspaceRoot: otherDir }, h.mainAgent);
       assert.equal(switched.ok, true);
-      assert.deepEqual(store.get().stageCheckpoints, {});
+      const afterSwitchCheckpoints = store.get().stageCheckpoints;
+      assert.equal(afterSwitchCheckpoints.s1, undefined, "旧阶段 s1 快照必须清空");
+      assert.equal(afterSwitchCheckpoints.s2, undefined, "旧阶段 s2 快照必须清空");
+      assert.deepEqual(Object.keys(afterSwitchCheckpoints), ["__task__"], "更换工作区后应只保留新目录的 __task__ 基线快照");
+      assert.equal(afterSwitchCheckpoints.__task__.ok, true);
+      assert.equal(
+        realpathSync.native(afterSwitchCheckpoints.__task__.workspaceRoot).toLowerCase(),
+        realpathSync.native(otherDir).toLowerCase(),
+        "新 __task__ 基线必须严格绑定到新目录 otherDir",
+      );
       assert.deepEqual(store.get().lastDiffAudits, {});
     } finally {
       await dispose();

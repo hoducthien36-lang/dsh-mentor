@@ -381,8 +381,10 @@ test("tool visibility: receiptInputs worker gets status, INTEGRATE is not shadow
 
   const store = await dispose.store.forSession("main-reused");
   HANDLERS.mentor_task_create(store, { objective: "fresh", workspaceRoot: process.cwd(), mainSessionId: "main-reused" });
-  // Same sharedContext object now sees planning tools immediately!
-  assert.equal(whenByTool.get("mentor_task_create")(sharedContext), false);
+  // v2.0 M0 (B7) KV-Cache 保卫战（Manus「Mask, Don't Remove」）：
+  // 主会话 26 个非 waive 工具在全生命周期保持静态不变，杜绝切换阶段时击穿 Token-0 前缀缓存；
+  // 重复建任务仍由 handlers.js 精确返回 E_TASK_EXISTS。
+  assert.equal(whenByTool.get("mentor_task_create")(sharedContext), true);
   assert.equal(whenByTool.get("mentor_plan_submit")(sharedContext), true);
 });
 

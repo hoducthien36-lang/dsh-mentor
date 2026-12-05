@@ -1198,22 +1198,23 @@ test("E-C4-2 展开态：页签 / 内容区 / 操作栏都回来，且顶栏内�
   assert.match(all, /1\/2/);
 });
 
-test("E-C4-3 箭头方向跟随展开态翻转", async () => {
-  // v0.2.0 的箭头是 mt-work-top 里一个无 class 的 span，
-  // 用字符本身表达方向（lib/client.js:2106：expanded ? '▾' : '▸'）。
+test("E-C4-3 展开态切换同步翻转 aria-expanded 并渲染折叠指示图标", async () => {
+  // Focus 2.0 顶栏使用 CSS 旋转的 .mt-work-chev 图标 + aria-expanded 表达折叠/展开方向
   resetClientStorage({ collapsed: "closed" });
   let p = makePlugin(() => Promise.resolve({ ok: true, value: { task: ACTIVE_TASK } }));
   let r = await p.rt.mount(p.exp.__test.ComposerBar, {});
-  const closedText = texts(r.final).join(" ");
-  assert.match(closedText, /▸/, "折叠态箭头朝右，实际: " + closedText);
-  assert.doesNotMatch(closedText, /▾/, "折叠态不该出现朝下箭头");
+  const closedBtn = findByClass(r.final, "mt-work-expand");
+  assert.notEqual(closedBtn, null, "折叠态展开按钮要在");
+  assert.equal(closedBtn.props["aria-expanded"], false, "折叠态 aria-expanded 应为 false");
+  assert.notEqual(findByClass(closedBtn, "mt-work-chev"), null, "折叠态应渲染 .mt-work-chev 指示图标");
 
   resetClientStorage({ collapsed: "open" });
   p = makePlugin(() => Promise.resolve({ ok: true, value: { task: ACTIVE_TASK } }));
   r = await p.rt.mount(p.exp.__test.ComposerBar, {});
-  const openText = texts(r.final).join(" ");
-  assert.match(openText, /▾/, "展开态箭头朝下，实际: " + openText);
-  assert.doesNotMatch(openText, /▸/, "展开态不该出现朝右箭头");
+  const openBtn = findByClass(r.final, "mt-work-expand");
+  assert.notEqual(openBtn, null, "展开态展开按钮要在");
+  assert.equal(openBtn.props["aria-expanded"], true, "展开态 aria-expanded 应为 true");
+  assert.notEqual(findByClass(openBtn, "mt-work-chev"), null, "展开态应渲染 .mt-work-chev 指示图标");
 });
 
 test("E-C4-4 折叠入口是原生 button：click 切换 + aria-expanded 翻转（键盘由浏览器默认行为承担）", async () => {
@@ -1843,14 +1844,15 @@ test("G4 package.json 的 dsh.client.inject 不再注入侧栏 provider 包（c7
  * H. 精简与视觉重构回归（2026-11-24）
  * ================================================================== */
 
-test("U1 折叠态极简：顶栏带进度条且不再堆外观按钮；单任务不渲染下拉选择框", async () => {
+test("U1 折叠态极简：顶栏带紧凑进度计数且不再堆外观按钮；单任务不渲染下拉选择框", async () => {
   htmlAttrs.clear();
   resetClientStorage({ collapsed: "closed" });
   const { exp, rt } = makePlugin(() =>
     Promise.resolve({ ok: true, value: { task: ACTIVE_TASK, tasks: [{ taskId: ACTIVE_TASK.id, objective: ACTIVE_TASK.objective, phase: "active" }] } }),
   );
   const { final } = await rt.mount(exp.__test.ComposerBar, {});
-  assert.notEqual(findByClass(final, "mt-work-meter"), null, "顶栏应带紧凑进度条");
+  const countEl = findByClass(final, "mt-work-count") ?? findByClass(final, "mt-work-meter");
+  assert.notEqual(countEl, null, "顶栏应带紧凑进度指示（.mt-work-count 或 .mt-work-meter）");
   assert.equal(findByClass(final, "mt-work-appearance-button"), null, "折叠态顶栏不该堆外观设置按钮");
   assert.equal(findByClass(final, "mt-work-picker"), null, "折叠态与单任务时不该出现任务下拉框");
 });
