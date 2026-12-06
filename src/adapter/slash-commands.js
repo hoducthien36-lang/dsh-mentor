@@ -415,7 +415,15 @@ export function createSlashCommandHandler({ store, ctx, cfg, VERSION, runAction 
       const mode = headTokens.includes("--context") ? "context-only" : headTokens.includes("--code") ? "code-only" : "both";
       const allowTaskFallback = headTokens.includes("--allow-task-fallback") || headTokens.includes("--task-fallback");
       const force = headTokens.includes("--force");
-      const stageId = headTokens.find((t) => !t.startsWith("--")) || cur.nodeRuns?.findLast?.((r) => r?.status !== "pending")?.stageId || "__task__";
+      const explicitStage = headTokens.find((t) => !t.startsWith("--")) || null;
+      const inferredStage = explicitStage || cur.nodeRuns?.findLast?.((r) => r?.status !== "pending")?.stageId || null;
+      if (!inferredStage && !allowTaskFallback) {
+        return {
+          kind: "error",
+          text: "未指定回溯阶段且当前没有已启动阶段，拒绝静默扩大到整个任务；如确需回退整个任务，请显式传入 `__task__` 或附加 `--allow-task-fallback`。",
+        };
+      }
+      const stageId = inferredStage || "__task__";
       const { appendWalEntry, executeCounterfactualRewind } = await import("../runtime/saga-wal.js");
       const rw = await executeCounterfactualRewind({
         task: cur,

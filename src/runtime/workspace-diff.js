@@ -1123,18 +1123,36 @@ export async function rollbackToSnapshot({
     return { ok: false, reason: "snapshot-mode-mismatch", message: "当前工作区快照模式与目标快照不一致，无法安全回滚" };
   }
 
-  // 若给了阶段结束快照 currentSnapshot，使用全量未截断列表检查自阶段结束以来有无外部人工改动
+  // 核对阶段结束以来是否存在外部人工改动：未显式 force 时，缺少可比对快照或差异核对失败/截断一律停止回滚
   const externalConflicts = [];
-  if (currentSnapshot?.ok && currentSnapshot.mode === nowSnap.mode && !force) {
-    const drift = await computeStageDiffAudit({
-      workspaceRoot,
-      stateDir,
-      taskId,
-      baseline: currentSnapshot,
-      current: nowSnap,
-    });
-    if (drift.ok && drift.allChangedFiles.length > 0) {
-      for (const f of drift.allChangedFiles) externalConflicts.push(f.path);
+  let externalCheckBlocked = null;
+  if (!force) {
+    if (!currentSnapshot?.ok || currentSnapshot.mode !== nowSnap.mode) {
+      externalCheckBlocked = {
+        reason: "external-check-snapshot-missing",
+        message: "缺少可比对的阶段结束快照，无法核对外部人工修改，已中止回滚；确认覆盖请加 force",
+      };
+    } else if (currentSnapshot.truncated === true || nowSnap.truncated === true) {
+      externalCheckBlocked = {
+        reason: "external-check-snapshot-truncated",
+        message: "阶段结束或当前工作区快照已截断，无法可靠核对外部人工修改，已中止回滚；确认覆盖请加 force",
+      };
+    } else {
+      const drift = await computeStageDiffAudit({
+        workspaceRoot,
+        stateDir,
+        taskId,
+        baseline: currentSnapshot,
+        current: nowSnap,
+      });
+      if (!drift.ok || drift.truncated === true) {
+        externalCheckBlocked = {
+          reason: "external-check-failed",
+          message: "无法完成外部修改核对（差异计算失败或快照截断），已中止回滚；确认覆盖请加 force",
+        };
+      } else if (drift.allChangedFiles.length > 0) {
+        for (const f of drift.allChangedFiles) externalConflicts.push(f.path);
+      }
     }
   }
 
@@ -1148,6 +1166,7 @@ export async function rollbackToSnapshot({
   if (!delta.ok) {
     return { ok: false, reason: delta.reason || "diff-failed", message: "无法计算回滚差异" };
   }
+  const snapshotTruncated = Boolean(targetSnapshot.truncated || nowSnap.truncated || delta.truncated);
 
   // 使用全量未截断 allChangedFiles，彻底杜绝 >50 文件时的静默半回滚
   const fullChanges = delta.allChangedFiles;
@@ -1189,7 +1208,32 @@ export async function rollbackToSnapshot({
       toDelete,
       externalConflicts,
       missingBackups,
+      truncated: snapshotTruncated,
+      ...(externalCheckBlocked ? { externalCheckWarning: externalCheckBlocked.message } : {}),
       totalAffected: toRestore.length + toDelete.length,
+    };
+  }
+
+  // 任一快照被截断时清单不完整，不能据此判定文件“新增”并删除，写盘前无条件中止自动回滚
+  if (snapshotTruncated) {
+    return {
+      ok: false,
+      reason: "rollback-snapshot-truncated",
+      message: "目标或当前非 Git 快照因超过文件数上限被截断，清单不完整无法安全判定新增/删除文件，已中止自动回滚且未改动磁盘",
+      truncated: true,
+      toRestore,
+      toDelete,
+    };
+  }
+
+  if (externalCheckBlocked && !force) {
+    return {
+      ok: false,
+      reason: externalCheckBlocked.reason,
+      message: externalCheckBlocked.message,
+      externalConflicts,
+      toRestore,
+      toDelete,
     };
   }
 

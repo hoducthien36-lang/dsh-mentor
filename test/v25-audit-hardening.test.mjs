@@ -17,8 +17,11 @@ import { runCounterexampleProbe, verifyFindingCounterexamples } from "../src/rev
 import { buildReviewCoverageLedger } from "../src/review/coverage-ledger.js";
 import { evaluateCommandPolicy } from "../src/runtime/policy-cascade.js";
 import { validateStagePrechecks, runStagePrechecks } from "../src/runtime/prechecks.js";
+import * as worktreeMod from "../src/runtime/worktree.js";
 import { captureWaveBaseCommit, hasWorktreeChanges, mergeWorktreeSequential, revertStructuralMerge } from "../src/runtime/worktree.js";
+import { finalizeWorktreeWavePostChecks } from "../src/adapter/worker-runtime.js";
 import { captureWorkspaceSnapshot, rollbackToSnapshot, computeStageDiffAudit } from "../src/runtime/workspace-diff.js";
+import { createAdminActions } from "../src/adapter/admin-actions.js";
 import { takeoverTaskSession } from "../src/runtime/handoff-shift.js";
 import { createSlashCommandHandler, validateCliTestSpec } from "../src/adapter/slash-commands.js";
 import { lintPlanPreflight } from "../src/plan/preflight-linter.js";
@@ -485,18 +488,120 @@ test("AH-11: non-Git rollback with >512KiB unbacked file fails closed BEFORE tou
   }
 });
 
-test("AH-12: worker-runtime unifies stream-merged and tail-merged stages during post-wave revert and checks revert results", () => {
-  const src = fs.readFileSync(new URL("../src/adapter/worker-runtime.js", import.meta.url), "utf8");
-  assert.match(src, /const allMergedByStage = new Map\(\[\.\.\.streamMergedByStage\.entries\(\), \.\.\.mergeByStage\.entries\(\)\]\)/u);
-  assert.match(src, /const finalStatus = didRevert \? "post-wave-reverted" : "post-wave-revert-failed"/u);
-  assert.match(src, /revertStructuralMerge/u);
-  assert.match(src, /const deferForPostWave = /u);
+test("AH-12: finalizeWorktreeWavePostChecks runs on partial merges (A merged, B failed), preserves recovery branches on fail/error, and only deletes on explicit pass", async () => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "mentor-ah12-"));
+  try {
+    execFileSync("git", ["init", "-q"], { cwd: repo });
+    execFileSync("git", ["config", "core.autocrlf", "false"], { cwd: repo });
+    execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repo });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: repo });
+    const aPath = path.join(repo, "a.js");
+    fs.writeFileSync(aPath, "export const a = 1;\n", "utf8");
+    execFileSync("git", ["add", "a.js"], { cwd: repo });
+    execFileSync("git", ["commit", "-q", "-m", "base"], { cwd: repo });
+    const baseHead = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8" }).trim();
+
+    // Create branch wt-a with change to a.js
+    execFileSync("git", ["checkout", "-q", "-b", "wt-a"], { cwd: repo });
+    fs.writeFileSync(aPath, "export const a = 2;\n", "utf8");
+    execFileSync("git", ["add", "a.js"], { cwd: repo });
+    execFileSync("git", ["commit", "-q", "-m", "worker A"], { cwd: repo });
+    const aSha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8" }).trim();
+    const aPatch = execFileSync("git", ["diff", "--binary", `${baseHead}..${aSha}`], { cwd: repo, encoding: "utf8" });
+
+    // Switch back to base and apply A's patch to simulate A stream-merged while sibling B failed
+    execFileSync("git", ["checkout", "-q", "-"], { cwd: repo });
+    fs.writeFileSync(aPath, "export const a = 2;\n", "utf8");
+
+    const branchExists = (name) => {
+      const out = execFileSync("git", ["branch", "--list", name], { cwd: repo, encoding: "utf8" }).trim();
+      return out.includes(name);
+    };
+
+    // Case 1: Syntax checker THROWS -> status="error", exception NOT swallowed, branch wt-a MUST remain
+    const settledErr = [{ stageId: "sA", attempt: 1, sessionId: "wA", ok: true, reason: null, worktree: { branch: "wt-a", status: "merged" } }];
+    const resErr = await finalizeWorktreeWavePostChecks({
+      wt: worktreeMod,
+      repoRoot: repo,
+      workspaceRoot: repo,
+      enablePostWaveIntegration: true,
+      settled: settledErr,
+      worktreeRecords: new Map([["sA", { stageId: "sA", branch: "wt-a", streamMerged: true }]]),
+      mergeByStage: new Map(),
+      allMergedByStage: new Map([["sA", { stageId: "sA", branch: "wt-a", status: "merged" }]]),
+      mergedFilesAll: ["a.js"],
+      mergedAirlockOrder: [{ kind: "patch", stageId: "sA", patch: aPatch }],
+      deferredStreamBranches: [{ stageId: "sA", branch: "wt-a" }],
+      runSyntaxCheck: async () => { throw new Error("syntax-runner-crashed"); },
+    });
+    assert.equal(resErr.postWaveCheckStatus, "error");
+    assert.equal(resErr.canDeleteMergedBranches, false);
+    assert.equal(branchExists("wt-a"), true, "recovery branch wt-a must NOT be deleted when syntax check throws");
+
+    // Case 2: Partial merge (A stream-merged, B conflicted/failed), syntax check FAILS on A -> A reverted & marked failed, wt-a preserved
+    let checkedFiles = null;
+    const recorded = [];
+    const settledFail = [
+      { stageId: "sA", attempt: 1, sessionId: "wA", ok: true, reason: null, worktree: { branch: "wt-a", status: "merged" } },
+      { stageId: "sB", attempt: 1, sessionId: "wB", ok: false, reason: "worktree-conflict", worktree: { branch: "wt-b", status: "conflict" } },
+    ];
+    const resFail = await finalizeWorktreeWavePostChecks({
+      wt: worktreeMod,
+      repoRoot: repo,
+      workspaceRoot: repo,
+      enablePostWaveIntegration: true,
+      settled: settledFail,
+      worktreeRecords: new Map([["sA", { stageId: "sA", branch: "wt-a", streamMerged: true }]]),
+      mergeByStage: new Map([["sB", { stageId: "sB", branch: "wt-b", status: "conflict", keepBranch: true }]]),
+      allMergedByStage: new Map([
+        ["sA", { stageId: "sA", branch: "wt-a", status: "merged" }],
+        ["sB", { stageId: "sB", branch: "wt-b", status: "conflict", keepBranch: true }],
+      ]),
+      mergedFilesAll: ["a.js"],
+      mergedAirlockOrder: [{ kind: "patch", stageId: "sA", patch: aPatch }],
+      deferredStreamBranches: [{ stageId: "sA", branch: "wt-a" }],
+      runSyntaxCheck: async ({ changedFiles }) => {
+        checkedFiles = changedFiles;
+        return { ok: false, results: [{ ok: false, label: "a.js syntax" }] };
+      },
+      onRecordWorker: (item, status) => recorded.push({ stageId: item.stageId, status, wtStatus: item.worktree?.status }),
+    });
+    assert.deepEqual(checkedFiles, ["a.js"], "partial merge must still syntax-check merged A files");
+    assert.equal(resFail.postWaveCheckStatus, "failed");
+    assert.equal(settledFail[0].ok, false);
+    assert.equal(settledFail[0].worktree.status, "post-wave-reverted");
+    assert.equal(recorded.some((r) => r.stageId === "sA" && r.status === "failed" && r.wtStatus === "post-wave-reverted"), true);
+    assert.equal(fs.readFileSync(aPath, "utf8"), "export const a = 1;\n", "stream-merged patch must be reverted from disk");
+    assert.equal(branchExists("wt-a"), true, "recovery branch wt-a must be preserved after revert");
+
+    // Case 3: Syntax check explicitly PASSES -> deferred recovery branch wt-a IS deleted
+    const resPass = await finalizeWorktreeWavePostChecks({
+      wt: worktreeMod,
+      repoRoot: repo,
+      workspaceRoot: repo,
+      enablePostWaveIntegration: true,
+      settled: [{ stageId: "sA", attempt: 1, sessionId: "wA", ok: true, reason: null, worktree: { branch: "wt-a", status: "merged" } }],
+      worktreeRecords: new Map([["sA", { stageId: "sA", branch: "wt-a", streamMerged: true }]]),
+      mergeByStage: new Map(),
+      allMergedByStage: new Map([["sA", { stageId: "sA", branch: "wt-a", status: "merged" }]]),
+      mergedFilesAll: ["a.js"],
+      mergedAirlockOrder: [],
+      deferredStreamBranches: [{ stageId: "sA", branch: "wt-a" }],
+      runSyntaxCheck: async () => ({ ok: true, results: [] }),
+    });
+    assert.equal(resPass.postWaveCheckStatus, "passed");
+    assert.equal(resPass.canDeleteMergedBranches, true);
+    assert.equal(branchExists("wt-a"), false, "deferred branch wt-a should be cleaned once syntax check explicitly passes");
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
 });
 
-test("AH-13: structural 3-way merge produces reversible structuralSnapshots and revertStructuralMerge restores exact disk content", async () => {
+test("AH-13: structural 3-way merge records postMergeSha256, refuses to overwrite subsequent user edits, and reverts cleanly when unmodified", async () => {
   const repo = fs.mkdtempSync(path.join(os.tmpdir(), "mentor-ah13-"));
   try {
     execFileSync("git", ["init", "-q"], { cwd: repo });
+    execFileSync("git", ["config", "core.autocrlf", "false"], { cwd: repo });
     execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repo });
     execFileSync("git", ["config", "user.name", "Test"], { cwd: repo });
     const cfgPath = path.join(repo, "config.json");
@@ -530,9 +635,25 @@ test("AH-13: structural 3-way merge produces reversible structuralSnapshots and 
     assert.equal(r0.airlock?.reversible, true);
     assert.equal(r0.airlock?.kind, "structural-3way");
     assert.equal(r0.airlock?.structuralSnapshots?.length, 1);
-    assert.deepEqual(JSON.parse(fs.readFileSync(cfgPath, "utf8")), { a: 10, b: 20 });
+    assert.ok(r0.airlock.structuralSnapshots[0].postMergeSha256);
+    const mergedDiskText = fs.readFileSync(cfgPath, "utf8");
+    assert.deepEqual(JSON.parse(mergedDiskText), { a: 10, b: 20 });
 
-    // Revert structural merge and verify exact pre-merge file content is restored
+    // Simulate user editing config.json AFTER structural merge -> revert MUST fail closed and preserve user's edit!
+    const userEditedText = JSON.stringify({ a: 10, b: 20, userManualEdit: true }, null, 2) + "\n";
+    fs.writeFileSync(cfgPath, userEditedText, "utf8");
+    const conflictRev = await revertStructuralMerge({
+      repoRoot: repo,
+      snapshots: r0.airlock.structuralSnapshots,
+      stageId: "s2",
+    });
+    assert.equal(conflictRev.ok, false);
+    assert.equal(conflictRev.reason, "structural-revert-conflict-modified");
+    assert.deepEqual(conflictRev.conflictedFiles, ["config.json"]);
+    assert.equal(fs.readFileSync(cfgPath, "utf8"), userEditedText, "subsequent user edit must NOT be overwritten");
+
+    // When disk matches exact post-merge content, revert succeeds and restores preMergeText
+    fs.writeFileSync(cfgPath, mergedDiskText, "utf8");
     const rev = await revertStructuralMerge({
       repoRoot: repo,
       snapshots: r0.airlock.structuralSnapshots,
@@ -544,7 +665,7 @@ test("AH-13: structural 3-way merge produces reversible structuralSnapshots and 
     // Path traversal snapshot must fail closed
     const badRev = await revertStructuralMerge({
       repoRoot: repo,
-      snapshots: [{ rel: "../escape.json", prevText: "{}" }],
+      snapshots: [{ rel: "../escape.json", prevText: "{}", postMergeSha256: "abc" }],
       stageId: "s2",
     });
     assert.equal(badRev.ok, false);
@@ -657,4 +778,99 @@ test("AH-16: coverage-ledger ignores pending tool/call without tool/result, reje
   assert.deepEqual(truncDiffLedger.inspectedFiles, ["src/a.js"]);
   assert.deepEqual(truncDiffLedger.uninspectedFiles, ["src/b.js", "src/c.js"]);
   assert.equal(truncDiffLedger.coveragePct, 33);
+
+  // 4) Bare mode="diff" with EMPTY tool/result body must NOT claim 100% coverage; marks coverageUnknown=true
+  const emptyDiffLedger = buildReviewCoverageLedger(task, job, [
+    { type: "tool/call", data: { callId: "c_empty", name: "mentor_evidence_read", arguments: { mode: "diff" } } },
+    { type: "tool/result", data: { callId: "c_empty", isError: false } },
+  ]);
+  assert.deepEqual(emptyDiffLedger.inspectedFiles, []);
+  assert.equal(emptyDiffLedger.coveragePct, 0);
+  assert.equal(emptyDiffLedger.coverageUnknown, true);
+  assert.equal(emptyDiffLedger.unknownCoverageCalls, 1);
+});
+
+test("AH-17: rollback & rewind refuse silent __task__ widening when no stage started, and rollbackToSnapshot fails closed when currentSnapshot is missing without force", async () => {
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), "mentor-ah17-ws-"));
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "mentor-ah17-st-"));
+  try {
+    fs.writeFileSync(path.join(ws, "a.js"), "export const a = 1;\n", "utf8");
+    const snap = await captureWorkspaceSnapshot({ workspaceRoot: ws, stateDir, taskId: "t1", saveBlobs: true });
+    fs.writeFileSync(path.join(ws, "a.js"), "export const a = 2;\n", "utf8");
+
+    // 1) /mentor rewind with no started stage must refuse silent __task__ widening
+    let taskState = {
+      id: "t1",
+      phase: "active",
+      revision: 1,
+      planVersion: 1,
+      workspaceRoot: ws,
+      nodeRuns: [{ stageId: "s1", status: "pending", attempt: 1 }],
+      stageCheckpoints: { __task__: snap },
+    };
+    const scoped = { get: () => taskState, set: (v) => { taskState = v; }, settings: { stateDir } };
+    const runCmd = createSlashCommandHandler({
+      store: { shuttingDown: false, forAgent: async () => scoped },
+      ctx: {},
+      cfg: { stateDir },
+      VERSION: "2.4.1",
+      runAction: async () => { throw new Error("must not invoke rollback"); },
+    });
+    const rwRes = await runCmd({}, "rewind");
+    assert.equal(rwRes.kind, "error");
+    assert.match(rwRes.text, /拒绝静默扩大/u);
+
+    // 2) mentor_stage_rollback without stageId and with no active stage refuses silent __task__
+    const admin = createAdminActions({ VERSION: "2.4.1" });
+    await assert.rejects(
+      () => admin.tryHandlePreAuthAction("mentor_stage_rollback", {}, { store: scoped, task: taskState, human: true }),
+      /拒绝静默回滚整个任务/u,
+    );
+
+    // 3) rollbackToSnapshot without currentSnapshot and without force fails closed instead of skipping external check
+    const noCheckRb = await rollbackToSnapshot({
+      workspaceRoot: ws,
+      stateDir,
+      taskId: "t1",
+      targetSnapshot: snap,
+      currentSnapshot: null,
+      force: false,
+    });
+    assert.equal(noCheckRb.ok, false);
+    assert.equal(noCheckRb.reason, "external-check-snapshot-missing");
+    assert.equal(fs.readFileSync(path.join(ws, "a.js"), "utf8"), "export const a = 2;\n", "file must stay untouched");
+  } finally {
+    fs.rmSync(ws, { recursive: true, force: true });
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test("AH-18: truncated non-Git manifest snapshot aborts rollback BEFORE deleting any file even with force=true", async () => {
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), "mentor-ah18-ws-"));
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "mentor-ah18-st-"));
+  try {
+    const oldFile = path.join(ws, "existed.txt");
+    const omittedOldFile = path.join(ws, "omitted-old.txt");
+    fs.writeFileSync(oldFile, "v1\n", "utf8");
+    const snap = await captureWorkspaceSnapshot({ workspaceRoot: ws, stateDir, taskId: "t1", saveBlobs: true });
+
+    // Simulate a file that already existed on disk but was omitted due to 6,000-file truncation in targetSnapshot
+    fs.writeFileSync(omittedOldFile, "pre-existing-important-data\n", "utf8");
+    const truncatedTarget = { ...snap, truncated: true };
+
+    const rb = await rollbackToSnapshot({
+      workspaceRoot: ws,
+      stateDir,
+      taskId: "t1",
+      targetSnapshot: truncatedTarget,
+      force: true,
+    });
+    assert.equal(rb.ok, false);
+    assert.equal(rb.reason, "rollback-snapshot-truncated");
+    assert.equal(fs.existsSync(omittedOldFile), true, "omitted pre-existing file must NEVER be deleted on truncated snapshot");
+    assert.equal(fs.readFileSync(omittedOldFile, "utf8"), "pre-existing-important-data\n");
+  } finally {
+    fs.rmSync(ws, { recursive: true, force: true });
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
 });

@@ -281,6 +281,153 @@ export function recordDelegation(store, entry) {
   }
 }
 
+/**
+ * H5.3 + P1-6：合波后集成校验与保护性分支清理状态机（独立导出便于行为级单测验证）。
+ * 状态显式区分：disabled / not-run / passed / failed / error；
+ * 启用校验时仅在明确 passed（或零合入文件）才允许删除恢复分支；部分合入时仍对已合入文件独立校验。
+ */
+export async function finalizeWorktreeWavePostChecks({
+  wt,
+  repoRoot,
+  workspaceRoot,
+  enablePostWaveIntegration = true,
+  settled = [],
+  worktreeRecords = new Map(),
+  mergeByStage = new Map(),
+  allMergedByStage = new Map(),
+  mergedFilesAll = [],
+  mergedAirlockOrder = [],
+  newAirlocks = {},
+  revertedAirlockKeys = new Set(),
+  deferredStreamBranches = [],
+  runSyntaxCheck = runAutoSyntaxPrechecks,
+  onRecordWorker = null,
+}) {
+  let postWaveCheckStatus = enablePostWaveIntegration === false ? "disabled" : "not-run";
+  let postWaveCheckError = null;
+
+  if (enablePostWaveIntegration !== false && mergedFilesAll.length > 0 && workspaceRoot) {
+    try {
+      const postWaveSyntax = await runSyntaxCheck({
+        workspaceRoot,
+        changedFiles: [...new Set(mergedFilesAll)],
+      });
+      if (postWaveSyntax && postWaveSyntax.ok === true) {
+        postWaveCheckStatus = "passed";
+      } else if (postWaveSyntax && postWaveSyntax.ok === false) {
+        postWaveCheckStatus = "failed";
+        const revertedStages = new Set();
+        const revertFailedByStage = new Map();
+        for (const revItem of [...mergedAirlockOrder].reverse()) {
+          let revRes = { ok: false, reason: "revert-not-executed" };
+          try {
+            revRes = revItem.kind === "structural-3way"
+              ? await wt.revertStructuralMerge({
+                  repoRoot,
+                  snapshots: revItem.structuralSnapshots,
+                  stageId: revItem.stageId,
+                })
+              : await wt.revertAirlockPatch({
+                  repoRoot,
+                  patch: revItem.patch,
+                  stageId: revItem.stageId,
+                });
+          } catch (err) {
+            revRes = { ok: false, reason: "revert-threw", detail: String(err?.message ?? err) };
+          }
+          if (revRes?.ok === true) {
+            revertedStages.add(revItem.stageId);
+            revertedAirlockKeys.add(revItem.stageId);
+            delete newAirlocks[revItem.stageId];
+          } else {
+            revertFailedByStage.set(revItem.stageId, revRes?.detail || revRes?.reason || "revert-failed");
+          }
+        }
+        const failedLabels = (postWaveSyntax.results ?? [])
+          .filter((r) => !r?.ok)
+          .map((r) => r.label || r.command)
+          .slice(0, 4)
+          .join("、");
+        for (const item of settled) {
+          const m = allMergedByStage.get(item.stageId);
+          if (m && m.status === "merged") {
+            const didRevert = revertedStages.has(item.stageId);
+            const finalStatus = didRevert ? "post-wave-reverted" : "post-wave-revert-failed";
+            m.status = finalStatus;
+            m.keepBranch = true;
+            item.ok = false;
+            const failDetail = revertFailedByStage.get(item.stageId) || "未具备可逆快照或补丁逆转失败";
+            item.reason = didRevert
+              ? `post-wave-integration-failed: ${failedLabels || "合波后全工作区语法校验失败，已逆转改动并保留分支"}`
+              : `post-wave-integration-failed（回滚未成功，磁盘仍保留改动，需人工核查：${failDetail}）: ${failedLabels || "合波后全工作区语法校验失败"}`;
+            item.worktree = { ...(item.worktree ?? {}), status: finalStatus };
+            onRecordWorker?.(item, "failed");
+          }
+        }
+      } else {
+        postWaveCheckStatus = "error";
+        postWaveCheckError = "post-wave-syntax-invalid-result";
+      }
+    } catch (err) {
+      postWaveCheckStatus = "error";
+      postWaveCheckError = String(err?.message ?? err);
+    }
+  }
+
+  const canDeleteMergedBranches =
+    mergedFilesAll.length === 0 ||
+    postWaveCheckStatus === "disabled" ||
+    postWaveCheckStatus === "passed";
+
+  if (canDeleteMergedBranches && deferredStreamBranches.length > 0 && typeof wt.deleteWorktreeBranch === "function") {
+    for (const item of deferredStreamBranches) {
+      try { await wt.deleteWorktreeBranch({ repoRoot, branch: item.branch }); } catch {}
+    }
+  }
+
+  const newlyOrphaned = [];
+  for (const [stageId, rec] of worktreeRecords.entries()) {
+    if (rec.streamMerged) continue;
+    const m = mergeByStage.get(stageId);
+    if (m && m.status === "no-changes") {
+      const cl = await wt.cleanupWorktree({ repoRoot, worktreePath: rec.worktreePath, branch: rec.branch, keepBranch: false });
+      if (!cl.ok && cl.orphanedPath) newlyOrphaned.push(cl.orphanedPath);
+      continue;
+    }
+    if (m && m.status === "merged") {
+      const cl = await wt.cleanupWorktree({ repoRoot, worktreePath: rec.worktreePath, branch: rec.branch, keepBranch: !canDeleteMergedBranches });
+      if (!cl.ok && cl.orphanedPath) newlyOrphaned.push(cl.orphanedPath);
+      continue;
+    }
+    if (m && m.keepBranch && rec.commitSha) {
+      // 冲突或中止但改动已安全提交至分支：移除工作目录并保留分支供人工处理
+      const cl = await wt.cleanupWorktree({ repoRoot, worktreePath: rec.worktreePath, branch: rec.branch, keepBranch: true });
+      if (!cl.ok && cl.orphanedPath) newlyOrphaned.push(cl.orphanedPath);
+      continue;
+    }
+    // 失败/超时/取消的 worker：仅当 worktree 确认零改动时清理，否则完整保留目录与分支防丢数据
+    const dirty = await wt.hasWorktreeChanges(rec.worktreePath, rec.waveBaseCommit || rec.baseHead);
+    if (!dirty) {
+      const cl = await wt.cleanupWorktree({ repoRoot, worktreePath: rec.worktreePath, branch: rec.branch, keepBranch: false });
+      if (!cl.ok && cl.orphanedPath) newlyOrphaned.push(cl.orphanedPath);
+    } else {
+      const failedItem = settled.find((s) => s.stageId === stageId);
+      if (failedItem) {
+        failedItem.worktree = { ...(failedItem.worktree ?? {}), branch: rec.branch, status: "preserved", preservedPath: rec.worktreePath };
+        onRecordWorker?.(failedItem, "failed");
+      }
+    }
+  }
+
+  return {
+    postWaveCheckStatus,
+    postWaveCheckError,
+    postWaveIntegrationFailed: postWaveCheckStatus === "failed" || postWaveCheckStatus === "error",
+    canDeleteMergedBranches,
+    newlyOrphaned,
+  };
+}
+
 export function createWorkerOrchestrator({
   continueMain,
   spawnReviewer,
@@ -927,109 +1074,39 @@ export function createWorkerOrchestrator({
         recordRuntimeWorker(store, task.id, value.batchId, item.stageId, item.attempt,
           { sessionId: item.sessionId, status: item.ok ? "completed" : "failed", error: item.reason, worktree: item.worktree });
       }
-      // H5.3 + P1-6：合波后全工作区集成门禁；若语法校验失败，逆序回滚可逆气闸（含流式合入与结构化三路合并），并按真实撤销结果更新状态
-      let postWaveIntegrationFailed = false;
-      if (mergeOutcome.ok && mergedFilesAll.length > 0 && store.settings?.enablePostWaveIntegration !== false && task.workspaceRoot) {
-        try {
-          const postWaveSyntax = await runAutoSyntaxPrechecks({
-            workspaceRoot: task.workspaceRoot,
-            changedFiles: [...new Set(mergedFilesAll)],
+      const {
+        postWaveIntegrationFailed,
+        newlyOrphaned,
+      } = await finalizeWorktreeWavePostChecks({
+        wt,
+        repoRoot: gitProbe.repoRoot,
+        workspaceRoot: task.workspaceRoot,
+        enablePostWaveIntegration: store.settings?.enablePostWaveIntegration !== false,
+        settled,
+        worktreeRecords,
+        mergeByStage,
+        allMergedByStage,
+        mergedFilesAll,
+        mergedAirlockOrder,
+        newAirlocks,
+        revertedAirlockKeys,
+        deferredStreamBranches,
+        onRecordWorker: (item, status) => {
+          recordRuntimeWorker(store, task.id, value.batchId, item.stageId, item.attempt, {
+            sessionId: item.sessionId,
+            status,
+            error: item.reason,
+            worktree: item.worktree,
           });
-          if (postWaveSyntax && postWaveSyntax.ok === false) {
-            postWaveIntegrationFailed = true;
-            const revertedStages = new Set();
-            const revertFailedByStage = new Map();
-            for (const revItem of [...mergedAirlockOrder].reverse()) {
-              let revRes = { ok: false, reason: "revert-not-executed" };
-              try {
-                revRes = revItem.kind === "structural-3way"
-                  ? await wt.revertStructuralMerge({
-                      repoRoot: gitProbe.repoRoot,
-                      snapshots: revItem.structuralSnapshots,
-                      stageId: revItem.stageId,
-                    })
-                  : await wt.revertAirlockPatch({
-                      repoRoot: gitProbe.repoRoot,
-                      patch: revItem.patch,
-                      stageId: revItem.stageId,
-                    });
-              } catch (err) {
-                revRes = { ok: false, reason: "revert-threw", detail: String(err?.message ?? err) };
-              }
-              if (revRes?.ok === true) {
-                revertedStages.add(revItem.stageId);
-                revertedAirlockKeys.add(revItem.stageId);
-                delete newAirlocks[revItem.stageId];
-              } else {
-                revertFailedByStage.set(revItem.stageId, revRes?.detail || revRes?.reason || "revert-failed");
-              }
-            }
-            const failedLabels = (postWaveSyntax.results ?? [])
-              .filter((r) => !r?.ok)
-              .map((r) => r.label || r.command)
-              .slice(0, 4)
-              .join("、");
-            for (const item of settled) {
-              const m = allMergedByStage.get(item.stageId);
-              if (m && m.status === "merged") {
-                const didRevert = revertedStages.has(item.stageId);
-                const finalStatus = didRevert ? "post-wave-reverted" : "post-wave-revert-failed";
-                m.status = finalStatus;
-                m.keepBranch = true;
-                item.ok = false;
-                const failDetail = revertFailedByStage.get(item.stageId) || "未具备可逆快照或补丁逆转失败";
-                item.reason = didRevert
-                  ? `post-wave-integration-failed: ${failedLabels || "合波后全工作区语法校验失败，已逆转改动并保留分支"}`
-                  : `post-wave-integration-failed（回滚未成功，磁盘仍保留改动，需人工核查：${failDetail}）: ${failedLabels || "合波后全工作区语法校验失败"}`;
-                item.worktree = { ...(item.worktree ?? {}), status: finalStatus };
-                recordRuntimeWorker(store, task.id, value.batchId, item.stageId, item.attempt,
-                  { sessionId: item.sessionId, status: "failed", error: item.reason, worktree: item.worktree });
-              }
-            }
-          }
-        } catch {}
-      }
-      if (!postWaveIntegrationFailed && deferredStreamBranches.length > 0 && typeof wt.deleteWorktreeBranch === "function") {
-        for (const item of deferredStreamBranches) {
-          try { await wt.deleteWorktreeBranch({ repoRoot: gitProbe.repoRoot, branch: item.branch }); } catch {}
-        }
-      }
-      const newlyOrphaned = [];
-      for (const [stageId, rec] of worktreeRecords.entries()) {
-        if (rec.streamMerged) continue;
-        const m = mergeByStage.get(stageId);
-        if (m && ["merged", "no-changes"].includes(m.status)) {
-          const cl = await wt.cleanupWorktree({ repoRoot: gitProbe.repoRoot, worktreePath: rec.worktreePath, branch: rec.branch, keepBranch: false });
-          if (!cl.ok && cl.orphanedPath) newlyOrphaned.push(cl.orphanedPath);
-          continue;
-        }
-        if (m && m.keepBranch && rec.commitSha) {
-          // 冲突或中止但改动已安全提交至分支：移除工作目录并保留分支供人工处理
-          const cl = await wt.cleanupWorktree({ repoRoot: gitProbe.repoRoot, worktreePath: rec.worktreePath, branch: rec.branch, keepBranch: true });
-          if (!cl.ok && cl.orphanedPath) newlyOrphaned.push(cl.orphanedPath);
-          continue;
-        }
-        // 失败/超时/取消的 worker：仅当 worktree 确认零改动时清理，否则完整保留目录与分支防丢数据
-        const dirty = await wt.hasWorktreeChanges(rec.worktreePath, rec.waveBaseCommit || rec.baseHead);
-        if (!dirty) {
-          const cl = await wt.cleanupWorktree({ repoRoot: gitProbe.repoRoot, worktreePath: rec.worktreePath, branch: rec.branch, keepBranch: false });
-          if (!cl.ok && cl.orphanedPath) newlyOrphaned.push(cl.orphanedPath);
-        } else {
-          const failedItem = settled.find((s) => s.stageId === stageId);
-          if (failedItem) {
-            failedItem.worktree = { ...(failedItem.worktree ?? {}), branch: rec.branch, status: "preserved", preservedPath: rec.worktreePath };
-            recordRuntimeWorker(store, task.id, value.batchId, failedItem.stageId, failedItem.attempt,
-              { sessionId: failedItem.sessionId, status: "failed", error: failedItem.reason, worktree: failedItem.worktree });
-          }
-        }
-      }
+        },
+      });
       const curAfterWave = store.get();
       if (curAfterWave?.id === task.id) {
         const mergedAirlocks = { ...(curAfterWave.airlockPatches ?? {}), ...newAirlocks };
         for (const key of revertedAirlockKeys) delete mergedAirlocks[key];
         store.set({
           ...curAfterWave,
-          ...(!postWaveIntegrationFailed && mergeOutcome.postTreeSha ? { waveTreeSha: mergeOutcome.postTreeSha } : {}),
+          ...(!postWaveIntegrationFailed && mergeOutcome.ok && mergeOutcome.postTreeSha ? { waveTreeSha: mergeOutcome.postTreeSha } : {}),
           ...((Object.keys(newAirlocks).length || revertedAirlockKeys.size) ? { airlockPatches: mergedAirlocks } : {}),
           ...(newlyOrphaned.length ? { orphanedWorktrees: [...new Set([...(curAfterWave.orphanedWorktrees ?? []), ...newlyOrphaned])] } : {}),
         });

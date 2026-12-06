@@ -383,21 +383,50 @@ export async function hasWorktreeChanges(worktreePath, baseHead, repoRoot = null
   return false;
 }
 
+function sha256Text(text) {
+  return createHash("sha256").update(String(text ?? ""), "utf8").digest("hex");
+}
+
 export async function revertStructuralMerge({ repoRoot, snapshots = [], stageId = "unknown" }) {
   if (!repoRoot || !Array.isArray(snapshots) || snapshots.length === 0) {
     return { ok: false, reason: "missing-structural-snapshots" };
   }
   return withRepoWorktreeLock(repoRoot, async () => {
     const validated = [];
+    const conflictedFiles = [];
     for (const snap of snapshots) {
-      if (!snap || typeof snap.rel !== "string" || typeof snap.prevText !== "string") {
-        return { ok: false, reason: "invalid-structural-snapshot", detail: "结构化合并回滚快照缺少文件路径或原文" };
+      if (
+        !snap ||
+        typeof snap.rel !== "string" ||
+        typeof snap.prevText !== "string" ||
+        typeof snap.postMergeSha256 !== "string" ||
+        !snap.postMergeSha256
+      ) {
+        return { ok: false, reason: "invalid-structural-snapshot", detail: "结构化合并回滚快照缺少文件路径、原文或合并后哈希" };
       }
       const safeAbs = await assertSafeRepoFile(repoRoot, snap.rel);
       if (!safeAbs) {
         return { ok: false, reason: "unsafe-structural-revert-path", detail: `拒绝回滚越界或符号链接路径：${snap.rel}` };
       }
+      let liveText = null;
+      try {
+        liveText = await readFile(safeAbs, "utf8");
+      } catch {
+        liveText = null;
+      }
+      if (liveText === null || sha256Text(liveText) !== snap.postMergeSha256) {
+        conflictedFiles.push(snap.rel);
+        continue;
+      }
       validated.push({ rel: snap.rel, safeAbs, prevText: snap.prevText });
+    }
+    if (conflictedFiles.length > 0) {
+      return {
+        ok: false,
+        reason: "structural-revert-conflict-modified",
+        detail: `以下文件在结构化合并后已被修改，已保留现场并中止撤销：${conflictedFiles.join("、")}`,
+        conflictedFiles,
+      };
     }
     const restoredFiles = [];
     try {
@@ -607,7 +636,11 @@ export async function mergeWorktreeSequential({
                     preTreeSha,
                     kind: "structural-3way",
                     reversible: true,
-                    structuralSnapshots: resolvedWrites.map(({ rel, prevText }) => ({ rel, prevText })),
+                    structuralSnapshots: resolvedWrites.map(({ rel, prevText, mergedText }) => ({
+                      rel,
+                      prevText,
+                      postMergeSha256: sha256Text(mergedText),
+                    })),
                   },
                 });
               }

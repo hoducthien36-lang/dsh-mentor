@@ -122,6 +122,13 @@ async function handleStageRollback({ args, store, task, human }) {
   }
   const explicitStage = typeof args.stageId === "string" && args.stageId.trim() ? args.stageId.trim() : null;
   const inferredStage = explicitStage || task.continuation?.stageId || task.nodeRuns?.find((r) => ["rework", "reported", "running"].includes(r.status))?.stageId || null;
+  if (!inferredStage && args.allowTaskFallback !== true) {
+    throw new MentorError(
+      ERR.EVIDENCE_UNKNOWN,
+      "未指定回滚阶段且当前没有可推断的活动阶段，拒绝静默回滚整个任务；如确需回滚整任务请显式指定 stageId='__task__' 或附加 --allow-task-fallback",
+      { stageId: null, availableCheckpoints: Object.keys(task.stageCheckpoints ?? {}) },
+    );
+  }
   let stageId = inferredStage || "__task__";
   let targetSnapshot = task.stageCheckpoints?.[stageId] ?? null;
   if (!targetSnapshot?.ok) {

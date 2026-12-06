@@ -141,6 +141,7 @@ export function buildReviewCoverageLedger(task, job, events = []) {
     if (!cid) continue;
     resultByCallId.set(cid, parseToolResult(ev));
   }
+  let unknownCoverageCalls = 0;
   for (const ev of eventList) {
     if (ev?.type !== "tool/call") continue;
     if (ev.data?.name !== "mentor_evidence_read") continue;
@@ -163,8 +164,9 @@ export function buildReviewCoverageLedger(task, job, events = []) {
         for (const f of res.returnedFiles) addInspected(f);
       } else if (args.file) {
         addInspected(args.file);
-      } else if (!res.truncated && !res.hasBody) {
-        for (const k of scopeMap.keys()) inspectedKeys.add(k);
+      } else {
+        // 不指定文件的 diff 回执为空或缺少可确认文件名单时，记为覆盖范围未知，绝不虚报 100%
+        unknownCoverageCalls += 1;
       }
     } else if (res.returnedFiles.length > 0) {
       for (const f of res.returnedFiles) addInspected(f);
@@ -184,6 +186,7 @@ export function buildReviewCoverageLedger(task, job, events = []) {
     inspectedFiles,
     uninspectedFiles,
     coveragePct,
+    ...(unknownCoverageCalls > 0 ? { coverageUnknown: true, unknownCoverageCalls } : {}),
   };
 }
 
