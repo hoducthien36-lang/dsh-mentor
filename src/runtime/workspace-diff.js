@@ -1038,6 +1038,7 @@ export async function computeStageDiffAudit({
     allChangedFiles: rawDiff.changedFiles,
     currentSnapshot: latest,
     unifiedDiff: rawDiff.unifiedDiff,
+    truncated: Boolean(baseline?.truncated || latest?.truncated),
   };
 }
 
@@ -1153,6 +1154,31 @@ export async function rollbackToSnapshot({
   const toRestore = fullChanges.filter((f) => f.status === "modified" || f.status === "deleted").map((f) => f.path);
   const toDelete = fullChanges.filter((f) => f.status === "added").map((f) => f.path);
 
+  // 预检所有待恢复文件的快照内容完整性（非 Git 模式下 >512 KiB 文件或丢失 blob 绝不能静默跳过后报 ok:true）
+  const restorePayloads = new Map();
+  const missingBackups = [];
+  if (targetSnapshot.mode === "git") {
+    const repoRoot = targetSnapshot.repoRoot;
+    const relSubdir = targetSnapshot.relSubdir || "";
+    for (const rel of toRestore) {
+      const gitRel = relSubdir ? `${relSubdir}/${rel}` : rel;
+      const bytes = await readFileFromGitTree(repoRoot, targetSnapshot.treeSha, gitRel);
+      if (bytes === null) missingBackups.push(rel);
+      else if (!dryRun) restorePayloads.set(rel, bytes);
+    }
+  } else {
+    const targetManifest = await loadManifestSnapshot({ stateDir, taskId, snapId: targetSnapshot.id });
+    if (!targetManifest) {
+      return { ok: false, reason: "manifest-snapshot-missing", message: "找不到目标非 Git 快照清单" };
+    }
+    for (const rel of toRestore) {
+      const entry = targetManifest.files?.[rel];
+      const bytes = entry?.backedUp ? await readManifestBlob({ stateDir, taskId, hash: entry.sha256 }) : null;
+      if (bytes === null) missingBackups.push(rel);
+      else if (!dryRun) restorePayloads.set(rel, bytes);
+    }
+  }
+
   if (dryRun) {
     return {
       ok: true,
@@ -1162,6 +1188,7 @@ export async function rollbackToSnapshot({
       toRestore,
       toDelete,
       externalConflicts,
+      missingBackups,
       totalAffected: toRestore.length + toDelete.length,
     };
   }
@@ -1172,6 +1199,18 @@ export async function rollbackToSnapshot({
       reason: "external-modifications-detected",
       message: `检测到阶段快照之后有外部修改（${externalConflicts.slice(0, 5).join("、")}），已中止回滚以防丢失人工改动；确认覆盖请加 force`,
       externalConflicts,
+      toRestore,
+      toDelete,
+    };
+  }
+
+  if (missingBackups.length > 0) {
+    return {
+      ok: false,
+      reason: "rollback-incomplete-backup",
+      message: `以下 ${missingBackups.length} 个待恢复文件缺少可读快照内容（例如非 Git 工作区中超过 512 KiB 的未备份文件），已中止回滚且未改动磁盘：${missingBackups.slice(0, 5).join("、")}`,
+      missingBackups,
+      skippedFiles: missingBackups,
       toRestore,
       toDelete,
     };
@@ -1199,42 +1238,17 @@ export async function rollbackToSnapshot({
     };
   }
 
-  if (targetSnapshot.mode === "git") {
-    const repoRoot = targetSnapshot.repoRoot;
-    const relSubdir = targetSnapshot.relSubdir || "";
-    for (const rel of toRestore) {
-      const abs = safeTargets.get(rel);
-      const gitRel = relSubdir ? `${relSubdir}/${rel}` : rel;
-      const bytes = await readFileFromGitTree(repoRoot, targetSnapshot.treeSha, gitRel);
-      if (bytes === null) { skippedFiles.push(rel); continue; }
-      await mkdir(path.dirname(abs), { recursive: true });
-      await writeFile(abs, bytes);
-      restoredFiles.push(rel);
-    }
-    for (const rel of toDelete) {
-      const abs = safeTargets.get(rel);
-      await safeUnlinkRetry(abs);
-      deletedFiles.push(rel);
-    }
-  } else {
-    const targetManifest = await loadManifestSnapshot({ stateDir, taskId, snapId: targetSnapshot.id });
-    if (!targetManifest) {
-      return { ok: false, reason: "manifest-snapshot-missing", message: "找不到目标非 Git 快照清单" };
-    }
-    for (const rel of toRestore) {
-      const abs = safeTargets.get(rel);
-      const entry = targetManifest.files?.[rel];
-      const bytes = entry?.backedUp ? await readManifestBlob({ stateDir, taskId, hash: entry.sha256 }) : null;
-      if (bytes === null) { skippedFiles.push(rel); continue; }
-      await mkdir(path.dirname(abs), { recursive: true });
-      await writeFile(abs, bytes);
-      restoredFiles.push(rel);
-    }
-    for (const rel of toDelete) {
-      const abs = safeTargets.get(rel);
-      await safeUnlinkRetry(abs);
-      deletedFiles.push(rel);
-    }
+  for (const rel of toRestore) {
+    const abs = safeTargets.get(rel);
+    const bytes = restorePayloads.get(rel);
+    await mkdir(path.dirname(abs), { recursive: true });
+    await writeFile(abs, bytes);
+    restoredFiles.push(rel);
+  }
+  for (const rel of toDelete) {
+    const abs = safeTargets.get(rel);
+    await safeUnlinkRetry(abs);
+    deletedFiles.push(rel);
   }
 
   return {

@@ -17,7 +17,10 @@ import { runCounterexampleProbe, verifyFindingCounterexamples } from "../src/rev
 import { buildReviewCoverageLedger } from "../src/review/coverage-ledger.js";
 import { evaluateCommandPolicy } from "../src/runtime/policy-cascade.js";
 import { validateStagePrechecks, runStagePrechecks } from "../src/runtime/prechecks.js";
-import { captureWaveBaseCommit, hasWorktreeChanges } from "../src/runtime/worktree.js";
+import { captureWaveBaseCommit, hasWorktreeChanges, mergeWorktreeSequential, revertStructuralMerge } from "../src/runtime/worktree.js";
+import { captureWorkspaceSnapshot, rollbackToSnapshot, computeStageDiffAudit } from "../src/runtime/workspace-diff.js";
+import { takeoverTaskSession } from "../src/runtime/handoff-shift.js";
+import { createSlashCommandHandler, validateCliTestSpec } from "../src/adapter/slash-commands.js";
 import { lintPlanPreflight } from "../src/plan/preflight-linter.js";
 import { analyzePlanAmbiguity } from "../src/plan/ambiguity-gate.js";
 import { pathsOverlap } from "../src/tools/parallel.js";
@@ -32,7 +35,6 @@ import { createSessionTaintState, evaluateTaintTransition } from "../src/runtime
 import { verifyTaskPassport } from "../src/runtime/task-passport.js";
 import { readTextChunk } from "../src/runtime/activity.js";
 import { structuralMergeImports } from "../src/runtime/structural-merge.js";
-import { validateCliTestSpec } from "../src/adapter/slash-commands.js";
 import { progressView } from "../src/runtime/progress-view.js";
 
 test("AH-01: Cordis 4 throwing getter on un-injected optional service falls back safely via ctx.get", async () => {
@@ -409,4 +411,250 @@ test("AH-09: Built lib/client.js contains Wave C1 CSS collision, React 19 inert,
   assert.match(clientSrc, /el\.inert\s*=\s*!open/u, "ModalSheet must set inert imperatively for React 18/19 compatibility");
   assert.match(clientSrc, /panelRect\.width\s*<=\s*0\s*\|\|\s*panelRect\.height\s*<=\s*0/u, "ModalSheet must guard zero-dimension panel/dock rects");
   assert.match(clientSrc, /const\s+sortedCols\s*=/u, "layoutMindMap must iterate wave columns in sorted topological order");
+});
+
+test("AH-10: /mentor rewind defaults allowTaskFallback=false and force=false and ignores flags after --postmortem", async () => {
+  const calls = [];
+  let taskState = {
+    id: "t_rewind",
+    phase: "active",
+    revision: 3,
+    planVersion: 1,
+    nodeRuns: [{ stageId: "s1", status: "reported", attempt: 1 }],
+    stageCheckpoints: { __task__: { ok: true, id: "snap_task" } },
+  };
+  const scoped = { get: () => taskState, set: (next) => { taskState = next; } };
+  const fakeStore = { shuttingDown: false, forAgent: async () => scoped };
+  const runCmd = createSlashCommandHandler({
+    store: fakeStore,
+    ctx: {},
+    cfg: { stateDir: "" },
+    VERSION: "2.4.1",
+    runAction: async (action, params) => {
+      calls.push({ action, params });
+      return { ok: false, message: "blocked" };
+    },
+  });
+
+  await runCmd({}, "rewind s1 --postmortem need --force --allow-task-fallback");
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].action, "mentor_stage_rollback");
+  assert.equal(calls[0].params.stageId, "s1");
+  assert.equal(calls[0].params.allowTaskFallback, false);
+  assert.equal(calls[0].params.force, false);
+
+  await runCmd({}, "rewind s1 --allow-task-fallback --force --postmortem explicit");
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].params.allowTaskFallback, true);
+  assert.equal(calls[1].params.force, true);
+});
+
+test("AH-11: non-Git rollback with >512KiB unbacked file fails closed BEFORE touching any file on disk", async () => {
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), "mentor-ah11-ws-"));
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "mentor-ah11-st-"));
+  try {
+    const smallPath = path.join(ws, "small.txt");
+    const bigPath = path.join(ws, "big.bin");
+    fs.writeFileSync(smallPath, "original-small\n", "utf8");
+    fs.writeFileSync(bigPath, Buffer.alloc(600 * 1024, 0x41));
+
+    const snap = await captureWorkspaceSnapshot({ workspaceRoot: ws, stateDir, taskId: "t1", saveBlobs: true });
+    assert.equal(snap.ok, true);
+    assert.equal(snap.mode, "manifest");
+
+    // Modify both small and >512KiB file + create a new file
+    fs.writeFileSync(smallPath, "modified-small\n", "utf8");
+    fs.writeFileSync(bigPath, Buffer.alloc(600 * 1024, 0x42));
+    const addedPath = path.join(ws, "added.txt");
+    fs.writeFileSync(addedPath, "added\n", "utf8");
+
+    const dry = await rollbackToSnapshot({ workspaceRoot: ws, stateDir, taskId: "t1", targetSnapshot: snap, dryRun: true });
+    assert.equal(dry.ok, true);
+    assert.ok(dry.missingBackups.includes("big.bin"));
+
+    const rb = await rollbackToSnapshot({ workspaceRoot: ws, stateDir, taskId: "t1", targetSnapshot: snap, force: true });
+    assert.equal(rb.ok, false);
+    assert.equal(rb.reason, "rollback-incomplete-backup");
+    assert.ok(rb.missingBackups.includes("big.bin"));
+    // Verify ZERO partial writes/deletions happened on disk
+    assert.equal(fs.readFileSync(smallPath, "utf8"), "modified-small\n");
+    assert.equal(fs.existsSync(addedPath), true);
+  } finally {
+    fs.rmSync(ws, { recursive: true, force: true });
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test("AH-12: worker-runtime unifies stream-merged and tail-merged stages during post-wave revert and checks revert results", () => {
+  const src = fs.readFileSync(new URL("../src/adapter/worker-runtime.js", import.meta.url), "utf8");
+  assert.match(src, /const allMergedByStage = new Map\(\[\.\.\.streamMergedByStage\.entries\(\), \.\.\.mergeByStage\.entries\(\)\]\)/u);
+  assert.match(src, /const finalStatus = didRevert \? "post-wave-reverted" : "post-wave-revert-failed"/u);
+  assert.match(src, /revertStructuralMerge/u);
+  assert.match(src, /const deferForPostWave = /u);
+});
+
+test("AH-13: structural 3-way merge produces reversible structuralSnapshots and revertStructuralMerge restores exact disk content", async () => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "mentor-ah13-"));
+  try {
+    execFileSync("git", ["init", "-q"], { cwd: repo });
+    execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repo });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: repo });
+    const cfgPath = path.join(repo, "config.json");
+    fs.writeFileSync(cfgPath, JSON.stringify({ a: 1, b: 2 }, null, 2) + "\n", "utf8");
+    execFileSync("git", ["add", "config.json"], { cwd: repo });
+    execFileSync("git", ["commit", "-q", "-m", "base"], { cwd: repo });
+    const baseHead = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8" }).trim();
+
+    // Create worker branch modifying key "b"
+    execFileSync("git", ["checkout", "-q", "-b", "wt-s2"], { cwd: repo });
+    fs.writeFileSync(cfgPath, JSON.stringify({ a: 1, b: 20 }, null, 2) + "\n", "utf8");
+    execFileSync("git", ["add", "config.json"], { cwd: repo });
+    execFileSync("git", ["commit", "-q", "-m", "worker s2"], { cwd: repo });
+    const workerSha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8" }).trim();
+    const patch = execFileSync("git", ["diff", "--binary", `${baseHead}..${workerSha}`], { cwd: repo, encoding: "utf8" });
+
+    // Switch back to main and modify adjacent key "a" in working tree so git apply --check conflicts, forcing structural-3way
+    execFileSync("git", ["checkout", "-q", "-"], { cwd: repo });
+    const preMergeText = JSON.stringify({ a: 10, b: 2 }, null, 2) + "\n";
+    fs.writeFileSync(cfgPath, preMergeText, "utf8");
+
+    const mergeRes = await mergeWorktreeSequential({
+      repoRoot: repo,
+      baseHead,
+      items: [{ stageId: "s2", branch: "wt-s2", commitSha: workerSha, hasChanges: true, patch, changedFiles: ["config.json"] }],
+      enableStructuralMerge: true,
+    });
+    assert.equal(mergeRes.ok, true);
+    const r0 = mergeRes.results[0];
+    assert.equal(r0.mergeStrategy, "structural-3way");
+    assert.equal(r0.airlock?.reversible, true);
+    assert.equal(r0.airlock?.kind, "structural-3way");
+    assert.equal(r0.airlock?.structuralSnapshots?.length, 1);
+    assert.deepEqual(JSON.parse(fs.readFileSync(cfgPath, "utf8")), { a: 10, b: 20 });
+
+    // Revert structural merge and verify exact pre-merge file content is restored
+    const rev = await revertStructuralMerge({
+      repoRoot: repo,
+      snapshots: r0.airlock.structuralSnapshots,
+      stageId: "s2",
+    });
+    assert.equal(rev.ok, true);
+    assert.equal(fs.readFileSync(cfgPath, "utf8"), preMergeText);
+
+    // Path traversal snapshot must fail closed
+    const badRev = await revertStructuralMerge({
+      repoRoot: repo,
+      snapshots: [{ rel: "../escape.json", prevText: "{}" }],
+      stageId: "s2",
+    });
+    assert.equal(badRev.ok, false);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test("AH-14: truncated non-Git snapshot sets delta.truncated=true and blocks zero-delta completion certificate reuse", async () => {
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), "mentor-ah14-ws-"));
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "mentor-ah14-st-"));
+  try {
+    fs.writeFileSync(path.join(ws, "a.js"), "export const a = 1;\n", "utf8");
+    const snap = await captureWorkspaceSnapshot({ workspaceRoot: ws, stateDir, taskId: "t1", saveBlobs: false });
+    const truncatedSnap = { ...snap, truncated: true };
+    const delta = await computeStageDiffAudit({
+      workspaceRoot: ws,
+      stateDir,
+      taskId: "t1",
+      baseline: truncatedSnap,
+    });
+    assert.equal(delta.ok, true);
+    assert.equal(delta.truncated, true);
+
+    const indexSrc = fs.readFileSync(new URL("../lib/index.js", import.meta.url), "utf8");
+    assert.match(indexSrc, /latestSnap\?\.ok\s*&&\s*latestSnap\.truncated\s*!==\s*true/u);
+    assert.match(indexSrc, /taskBaseline\.truncated\s*===\s*true/u);
+  } finally {
+    fs.rmSync(ws, { recursive: true, force: true });
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test("AH-15: takeoverTaskSession rolls back targetStore memory when flushStrict fails (no dual-owner split-brain)", async () => {
+  const origTask = {
+    id: "t_takeover",
+    phase: "active",
+    revision: 5,
+    planVersion: 1,
+    mainSessionId: "sess_old",
+    ownershipGeneration: 1,
+    objective: "Migrate safely",
+    stages: [],
+    nodeRuns: [],
+  };
+  let sourceMem = origTask;
+  const sourceStore = {
+    get: () => sourceMem,
+    set: (v) => { sourceMem = v; },
+    removePersisted: async () => { sourceMem = null; },
+  };
+  let targetMem = null;
+  const targetStore = {
+    get: () => targetMem,
+    set: (v) => { targetMem = v; },
+    restoreMemory: (v) => { targetMem = v; },
+    flushStrict: async () => { throw new Error("ENOSPC: disk full"); },
+  };
+  const registry = {
+    findSession: (sid) => (sid === "sess_new" ? targetStore : null),
+    forSession: async () => targetStore,
+  };
+
+  await assert.rejects(
+    () => takeoverTaskSession({ registry, sourceStore, targetSessionId: "sess_new", reason: "shift" }),
+    /ENOSPC/u,
+  );
+  assert.equal(sourceStore.get()?.id, "t_takeover", "sourceStore must still hold original task");
+  assert.equal(targetStore.get(), null, "targetStore memory must be rolled back to null on flushStrict failure");
+});
+
+test("AH-16: coverage-ledger ignores pending tool/call without tool/result, rejects ok:false payloads, and credits only returned diff files", () => {
+  const task = {
+    stages: [{ id: "s1", writePaths: ["src/a.js", "src/b.js", "src/c.js"] }],
+    lastDiffAudits: { s1: { changedFiles: [{ path: "src/a.js" }, { path: "src/b.js" }, { path: "src/c.js" }] } },
+  };
+  const job = { kind: "stage", stageId: "s1", inlineEligible: false };
+
+  // 1) Pending tool/call without matching tool/result must NOT count
+  const pendingLedger = buildReviewCoverageLedger(task, job, [
+    { type: "tool/call", data: { callId: "c_pending", name: "mentor_evidence_read", arguments: { file: "src/a.js" } } },
+  ]);
+  assert.deepEqual(pendingLedger.inspectedFiles, []);
+  assert.equal(pendingLedger.coveragePct, 0);
+
+  // 2) JSON { ok: false } payload must NOT count even if isError is false
+  const okFalseLedger = buildReviewCoverageLedger(task, job, [
+    { type: "tool/call", data: { callId: "c_fail_json", name: "mentor_evidence_read", arguments: { mode: "diff" } } },
+    { type: "tool/result", data: { callId: "c_fail_json", isError: false, result: JSON.stringify({ ok: false, reason: "no-baseline-snapshot" }) } },
+  ]);
+  assert.deepEqual(okFalseLedger.inspectedFiles, []);
+
+  // 3) Bare mode="diff" truncated payload containing only src/a.js must credit ONLY src/a.js (not all 3 files!)
+  const truncDiffLedger = buildReviewCoverageLedger(task, job, [
+    { type: "tool/call", data: { callId: "c_diff", name: "mentor_evidence_read", arguments: { mode: "diff" } } },
+    {
+      type: "tool/result",
+      data: {
+        callId: "c_diff",
+        isError: false,
+        result: JSON.stringify({
+          ok: true,
+          truncated: true,
+          changedFiles: [{ path: "src/a.js" }, { path: "src/b.js" }, { path: "src/c.js" }],
+          diff: "diff --git a/src/a.js b/src/a.js\n+++ b/src/a.js\n@@ -1 +1 @@\n+export const x = 2;\n",
+        }),
+      },
+    },
+  ]);
+  assert.deepEqual(truncDiffLedger.inspectedFiles, ["src/a.js"]);
+  assert.deepEqual(truncDiffLedger.uninspectedFiles, ["src/b.js", "src/c.js"]);
+  assert.equal(truncDiffLedger.coveragePct, 33);
 });

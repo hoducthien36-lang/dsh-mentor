@@ -62,21 +62,92 @@ export function buildReviewCoverageLedger(task, job, events = []) {
   if (job.inlineEligible === true && job.inlineHasUnifiedDiff === true) {
     for (const k of scopeMap.keys()) inspectedKeys.add(k);
   }
-  // 3) 交互式工具调用 `mentor_evidence_read` 记录（兼容 DSH 字符串化 arguments，且排除 isError=true 的失败调用）
+  // 3) 交互式工具调用 `mentor_evidence_read` 记录：必须存在对应的成功 `tool/result` 回执才计入覆盖，
+  //    并优先以回执实际返回的文件/Diff 头为准，避免未完成请求或截断 Diff 虚报 100% 覆盖率。
   const eventList = Array.isArray(events) ? events : [];
-  const failedCallIds = new Set();
+  const extractResultText = (ev) => {
+    const candidates = [
+      ev?.data?.result,
+      ev?.data?.output,
+      ev?.data?.content,
+      ev?.data?.message?.content,
+    ];
+    for (const raw of candidates) {
+      if (typeof raw === "string") return raw;
+      if (Array.isArray(raw)) {
+        const joined = raw
+          .filter((part) => part && typeof part === "object" && typeof part.text === "string")
+          .map((part) => part.text)
+          .join("\n");
+        if (joined) return joined;
+      }
+    }
+    return null;
+  };
+  const extractDiffHeaderFiles = (diffText) => {
+    const out = [];
+    if (typeof diffText !== "string" || !diffText) return out;
+    for (const line of diffText.split(/\r?\n/u)) {
+      const mGit = line.match(/^diff --git "?a\/(.+?)"? "?b\/(.+?)"?$/u);
+      if (mGit) {
+        out.push(mGit[2]);
+        continue;
+      }
+      if (line.startsWith("+++ ")) {
+        const mPlus = line.match(/^\+\+\+\s+(?:b\/)?(.+)$/u);
+        if (mPlus && mPlus[1] !== "/dev/null") out.push(mPlus[1].trim());
+      }
+    }
+    return out;
+  };
+  const parseToolResult = (ev) => {
+    const msg = ev.data?.message;
+    const isErr = ev.data?.isError === true || msg?.isError === true;
+    const text = extractResultText(ev);
+    const hasBody = typeof text === "string" && text.trim().length > 0;
+    let payloadOk = true;
+    let truncated = false;
+    const returnedFiles = [];
+    if (hasBody) {
+      let parsed = null;
+      try {
+        const obj = JSON.parse(text);
+        if (obj && typeof obj === "object") parsed = obj;
+      } catch {}
+      if (parsed) {
+        if (parsed.ok === false) payloadOk = false;
+        if (parsed.truncated === true) truncated = true;
+        if (typeof parsed.file === "string" && parsed.file.trim()) returnedFiles.push(parsed.file);
+        if (typeof parsed.diff === "string" && parsed.diff.trim()) {
+          returnedFiles.push(...extractDiffHeaderFiles(parsed.diff));
+        } else if (!truncated && Array.isArray(parsed.changedFiles)) {
+          for (const f of parsed.changedFiles) {
+            const p = typeof f === "string" ? f : f?.path;
+            if (typeof p === "string" && p.trim()) returnedFiles.push(p);
+          }
+        }
+      } else {
+        returnedFiles.push(...extractDiffHeaderFiles(text));
+      }
+    }
+    return { isError: isErr, payloadOk, truncated, returnedFiles, hasBody };
+  };
+
+  const resultByCallId = new Map();
   for (const ev of eventList) {
     if (ev?.type !== "tool/result") continue;
     const msg = ev.data?.message;
     const cid = ev.data?.callId ?? ev.data?.toolCallId ?? ev.data?.id ?? msg?.toolCallId ?? msg?.source?.callId ?? null;
-    const isErr = ev.data?.isError === true || msg?.isError === true;
-    if (cid && isErr) failedCallIds.add(cid);
+    if (!cid) continue;
+    resultByCallId.set(cid, parseToolResult(ev));
   }
   for (const ev of eventList) {
     if (ev?.type !== "tool/call") continue;
     if (ev.data?.name !== "mentor_evidence_read") continue;
     const cid = ev.data?.callId ?? ev.data?.toolCallId ?? ev.data?.id ?? null;
-    if (cid && failedCallIds.has(cid)) continue;
+    if (!cid) continue;
+    const res = resultByCallId.get(cid);
+    if (!res || res.isError || res.payloadOk === false) continue;
     const rawArgs = ev.data?.arguments ?? ev.data?.args ?? {};
     let args = {};
     if (typeof rawArgs === "string") {
@@ -88,11 +159,15 @@ export function buildReviewCoverageLedger(task, job, events = []) {
       args = rawArgs;
     }
     if (args?.mode === "diff" || args?.mode === "blind-diff") {
-      if (args.file) {
+      if (res.returnedFiles.length > 0) {
+        for (const f of res.returnedFiles) addInspected(f);
+      } else if (args.file) {
         addInspected(args.file);
-      } else {
+      } else if (!res.truncated && !res.hasBody) {
         for (const k of scopeMap.keys()) inspectedKeys.add(k);
       }
+    } else if (res.returnedFiles.length > 0) {
+      for (const f of res.returnedFiles) addInspected(f);
     } else if (args?.file) {
       addInspected(args.file);
     }

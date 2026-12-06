@@ -410,8 +410,11 @@ export function createSlashCommandHandler({ store, ctx, cfg, VERSION, runAction 
       const pmIdx = verbRest.indexOf("--postmortem");
       const postmortem = pmIdx >= 0 ? verbRest.slice(pmIdx + 1).join(" ").trim() : "";
       const headTokens = pmIdx >= 0 ? verbRest.slice(0, pmIdx) : verbRest;
-      // 仅从 --postmortem 之前的参数段解析模式，避免复盘正文包含 --code/--context 劫持模式
+      // 仅从 --postmortem 之前的参数段解析模式与授权标志，避免复盘正文劫持参数；
+      // 默认仅回退指定阶段且保留外部修改检查，扩大到任务基线或强制覆盖均须显式传参。
       const mode = headTokens.includes("--context") ? "context-only" : headTokens.includes("--code") ? "code-only" : "both";
+      const allowTaskFallback = headTokens.includes("--allow-task-fallback") || headTokens.includes("--task-fallback");
+      const force = headTokens.includes("--force");
       const stageId = headTokens.find((t) => !t.startsWith("--")) || cur.nodeRuns?.findLast?.((r) => r?.status !== "pending")?.stageId || "__task__";
       const { appendWalEntry, executeCounterfactualRewind } = await import("../runtime/saga-wal.js");
       const rw = await executeCounterfactualRewind({
@@ -420,7 +423,7 @@ export function createSlashCommandHandler({ store, ctx, cfg, VERSION, runAction 
         mode,
         postmortem,
         restoreFiles: async (cpId) => {
-          const rbRes = await runAction("mentor_stage_rollback", { stageId: cpId, allowTaskFallback: true, force: true }, { agent, store: scoped }, store, ctx, cfg, true);
+          const rbRes = await runAction("mentor_stage_rollback", { stageId: cpId, allowTaskFallback, force }, { agent, store: scoped }, store, ctx, cfg, true);
           return rbRes.ok ? { ok: true, ...rbRes.value } : { ok: false, message: rbRes.message };
         },
       });

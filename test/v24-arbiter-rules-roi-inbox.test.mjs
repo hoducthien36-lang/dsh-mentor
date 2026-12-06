@@ -271,7 +271,8 @@ test("V24-04 (Coverage Ledger + Denial Resampling): 文件覆盖率账本精确�
   };
   const interactiveJob = { id: "j1", kind: "stage", stageId: "s1", inlineEligible: false };
   const covPartial = buildReviewCoverageLedger(taskStub, interactiveJob, [
-    { type: "tool/call", data: { name: "mentor_evidence_read", arguments: { file: "src/a.js" } } },
+    { type: "tool/call", data: { callId: "c1", name: "mentor_evidence_read", arguments: { file: "src/a.js" } } },
+    { type: "tool/result", data: { callId: "c1", isError: false } },
   ]);
   assert.equal(covPartial.coveragePct, 50);
   assert.deepEqual(covPartial.uninspectedFiles, ["src/b.js"]);

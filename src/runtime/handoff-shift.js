@@ -223,12 +223,27 @@ export async function takeoverTaskSession({
       await registry.archiveBeforeReplace(targetStore);
     }
 
-    // 必须先确认目标端落盘成功，再撤销源端所有权与磁盘文件（杜绝双主脑裂或写入失败丢任务）
-    targetStore.set(migrated);
-    if (typeof targetStore.flushStrict === "function") {
-      await targetStore.flushStrict();
-    } else {
-      await targetStore.flush?.();
+    // 必须先确认目标端落盘成功，再撤销源端所有权与磁盘文件（杜绝双主脑裂或写入失败丢任务）；
+    // 若落盘抛错，立即把目标端内存还原至接班前状态，防止进程内出现两个会话同时持有同一任务。
+    const prevTargetMemory = targetStore.get?.() ?? null;
+    try {
+      targetStore.set(migrated);
+      if (typeof targetStore.flushStrict === "function") {
+        await targetStore.flushStrict();
+      } else {
+        await targetStore.flush?.();
+      }
+    } catch (persistErr) {
+      try {
+        if (typeof targetStore.restoreMemory === "function") {
+          targetStore.restoreMemory(prevTargetMemory);
+        } else if (prevTargetMemory == null) {
+          targetStore.clear?.();
+        } else {
+          targetStore.set?.(prevTargetMemory);
+        }
+      } catch {}
+      throw persistErr;
     }
 
     if (sourceStore !== targetStore) {

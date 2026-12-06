@@ -438,6 +438,8 @@ export function createWorkerOrchestrator({
     }
     const byId = new Map((task.stages ?? []).map((stage) => [stage.id, stage]));
     const worktreeRecords = new Map();
+    const streamMergedByStage = new Map();
+    const deferredStreamBranches = [];
     const streamMergedFiles = [];
     const streamAirlockOrder = [];
     let outstanding = dispatch.length;
@@ -784,10 +786,19 @@ export function createWorkerOrchestrator({
           const r0 = sm.results?.[0];
           if (r0 && ["merged", "no-changes"].includes(r0.status)) {
             rec.streamMerged = true;
+            streamMergedByStage.set(item.stageId, { ...r0 });
             if (r0.status === "merged") {
               streamMergedFiles.push(...(r0.changedFiles ?? []));
-              if (r0.airlock?.reversible && r0.airlock.patch) {
-                streamAirlockOrder.push({ stageId: item.stageId, patch: r0.airlock.patch });
+              if (r0.airlock?.reversible) {
+                if (r0.airlock.kind === "structural-3way" && Array.isArray(r0.airlock.structuralSnapshots)) {
+                  streamAirlockOrder.push({
+                    kind: "structural-3way",
+                    stageId: item.stageId,
+                    structuralSnapshots: r0.airlock.structuralSnapshots,
+                  });
+                } else if (r0.airlock.patch) {
+                  streamAirlockOrder.push({ kind: "patch", stageId: item.stageId, patch: r0.airlock.patch });
+                }
               }
             }
             output.worktree = { ...(output.worktree ?? {}), branch: r0.branch, status: r0.status, ...(r0.mergeStrategy ? { mergeStrategy: r0.mergeStrategy } : {}) };
@@ -806,7 +817,18 @@ export function createWorkerOrchestrator({
               recordRuntimeWorker(store, task.id, value.batchId, item.stageId, attempt,
                 { sessionId: output.sessionId, status: "completed", error: null, worktree: output.worktree });
             }
-            const cl = await wt.cleanupWorktree({ repoRoot: gitProbe.repoRoot, worktreePath: rec.worktreePath, branch: rec.branch, keepBranch: false });
+            // 多阶段批次若开启批尾集成语法门禁，先保留隔离分支并暂缓对外广播成功，
+            // 避免批尾语法失败触发回滚后出现“分支已删 + 已通知主会话成功”的假绿状态。
+            const deferForPostWave = store.settings?.enablePostWaveIntegration !== false && dispatch.length > 1;
+            const cl = await wt.cleanupWorktree({
+              repoRoot: gitProbe.repoRoot,
+              worktreePath: rec.worktreePath,
+              branch: rec.branch,
+              keepBranch: deferForPostWave,
+            });
+            if (deferForPostWave && rec.branch) {
+              deferredStreamBranches.push({ stageId: item.stageId, branch: rec.branch });
+            }
             if (!cl.ok && cl.orphanedPath) {
               const curAfterClean = store.get();
               if (curAfterClean?.id === task.id && curAfterClean.planVersion === planVersion && !store.shuttingDown) {
@@ -816,7 +838,7 @@ export function createWorkerOrchestrator({
                 });
               }
             }
-            onSuccess?.(output);
+            if (!deferForPostWave) onSuccess?.(output);
           } else if (r0) {
             rec.streamMergeFailed = true;
             output.ok = false;
@@ -859,9 +881,11 @@ export function createWorkerOrchestrator({
           })
         : { ok: true, results: [] };
       const mergeByStage = new Map(mergeOutcome.results.map((r) => [r.stageId, r]));
+      const allMergedByStage = new Map([...streamMergedByStage.entries(), ...mergeByStage.entries()]);
       const mergedFilesAll = [...streamMergedFiles];
       const mergedAirlockOrder = [...streamAirlockOrder];
       const newAirlocks = {};
+      const revertedAirlockKeys = new Set();
       const MAX_AIRLOCK_PATCH_BYTES = 65_536;
       for (const item of settled) {
         const m = mergeByStage.get(item.stageId);
@@ -878,24 +902,32 @@ export function createWorkerOrchestrator({
           item.reason = `worktree-${m.status}: ${m.detail || m.branch}`;
         } else if (m.status === "merged") {
           mergedFilesAll.push(...(m.changedFiles ?? []));
-          if (m.airlock?.reversible && m.airlock.patch) {
-            mergedAirlockOrder.push({ stageId: item.stageId, patch: m.airlock.patch });
-            // P1-6：限制单条落盘气闸补丁 <= 64KB，防 mentor-task.json 体积膨胀
-            if (Buffer.byteLength(m.airlock.patch, "utf8") <= MAX_AIRLOCK_PATCH_BYTES) {
-              newAirlocks[item.stageId] = {
+          if (m.airlock?.reversible) {
+            if (m.airlock.kind === "structural-3way" && Array.isArray(m.airlock.structuralSnapshots)) {
+              mergedAirlockOrder.push({
+                kind: "structural-3way",
                 stageId: item.stageId,
-                attempt: item.attempt,
-                preTreeSha: m.airlock.preTreeSha ?? null,
-                patch: m.airlock.patch,
-                at: Date.now(),
-              };
+                structuralSnapshots: m.airlock.structuralSnapshots,
+              });
+            } else if (m.airlock.patch) {
+              mergedAirlockOrder.push({ kind: "patch", stageId: item.stageId, patch: m.airlock.patch });
+              // P1-6：限制单条落盘气闸补丁 <= 64KB，防 mentor-task.json 体积膨胀
+              if (Buffer.byteLength(m.airlock.patch, "utf8") <= MAX_AIRLOCK_PATCH_BYTES) {
+                newAirlocks[item.stageId] = {
+                  stageId: item.stageId,
+                  attempt: item.attempt,
+                  preTreeSha: m.airlock.preTreeSha ?? null,
+                  patch: m.airlock.patch,
+                  at: Date.now(),
+                };
+              }
             }
           }
         }
         recordRuntimeWorker(store, task.id, value.batchId, item.stageId, item.attempt,
           { sessionId: item.sessionId, status: item.ok ? "completed" : "failed", error: item.reason, worktree: item.worktree });
       }
-      // H5.3 + P1-6：合波后全工作区集成门禁；若语法校验失败，逆序回滚可逆气闸补丁并保留 worker 分支防丢成果
+      // H5.3 + P1-6：合波后全工作区集成门禁；若语法校验失败，逆序回滚可逆气闸（含流式合入与结构化三路合并），并按真实撤销结果更新状态
       let postWaveIntegrationFailed = false;
       if (mergeOutcome.ok && mergedFilesAll.length > 0 && store.settings?.enablePostWaveIntegration !== false && task.workspaceRoot) {
         try {
@@ -905,25 +937,62 @@ export function createWorkerOrchestrator({
           });
           if (postWaveSyntax && postWaveSyntax.ok === false) {
             postWaveIntegrationFailed = true;
+            const revertedStages = new Set();
+            const revertFailedByStage = new Map();
             for (const revItem of [...mergedAirlockOrder].reverse()) {
-              try { await wt.revertAirlockPatch({ repoRoot: gitProbe.repoRoot, patch: revItem.patch, stageId: revItem.stageId }); } catch {}
-              delete newAirlocks[revItem.stageId];
+              let revRes = { ok: false, reason: "revert-not-executed" };
+              try {
+                revRes = revItem.kind === "structural-3way"
+                  ? await wt.revertStructuralMerge({
+                      repoRoot: gitProbe.repoRoot,
+                      snapshots: revItem.structuralSnapshots,
+                      stageId: revItem.stageId,
+                    })
+                  : await wt.revertAirlockPatch({
+                      repoRoot: gitProbe.repoRoot,
+                      patch: revItem.patch,
+                      stageId: revItem.stageId,
+                    });
+              } catch (err) {
+                revRes = { ok: false, reason: "revert-threw", detail: String(err?.message ?? err) };
+              }
+              if (revRes?.ok === true) {
+                revertedStages.add(revItem.stageId);
+                revertedAirlockKeys.add(revItem.stageId);
+                delete newAirlocks[revItem.stageId];
+              } else {
+                revertFailedByStage.set(revItem.stageId, revRes?.detail || revRes?.reason || "revert-failed");
+              }
             }
+            const failedLabels = (postWaveSyntax.results ?? [])
+              .filter((r) => !r?.ok)
+              .map((r) => r.label || r.command)
+              .slice(0, 4)
+              .join("、");
             for (const item of settled) {
-              const m = mergeByStage.get(item.stageId);
+              const m = allMergedByStage.get(item.stageId);
               if (m && m.status === "merged") {
-                m.status = "post-wave-reverted";
+                const didRevert = revertedStages.has(item.stageId);
+                const finalStatus = didRevert ? "post-wave-reverted" : "post-wave-revert-failed";
+                m.status = finalStatus;
                 m.keepBranch = true;
                 item.ok = false;
-                const failedLabels = (postWaveSyntax.results ?? []).filter((r) => !r?.ok).map((r) => r.label || r.command).slice(0, 4).join("、");
-                item.reason = `post-wave-integration-failed: ${failedLabels || "合波后全工作区语法校验失败，已逆转补丁并保留分支"}`;
-                item.worktree = { ...(item.worktree ?? {}), status: "post-wave-reverted" };
+                const failDetail = revertFailedByStage.get(item.stageId) || "未具备可逆快照或补丁逆转失败";
+                item.reason = didRevert
+                  ? `post-wave-integration-failed: ${failedLabels || "合波后全工作区语法校验失败，已逆转改动并保留分支"}`
+                  : `post-wave-integration-failed（回滚未成功，磁盘仍保留改动，需人工核查：${failDetail}）: ${failedLabels || "合波后全工作区语法校验失败"}`;
+                item.worktree = { ...(item.worktree ?? {}), status: finalStatus };
                 recordRuntimeWorker(store, task.id, value.batchId, item.stageId, item.attempt,
                   { sessionId: item.sessionId, status: "failed", error: item.reason, worktree: item.worktree });
               }
             }
           }
         } catch {}
+      }
+      if (!postWaveIntegrationFailed && deferredStreamBranches.length > 0 && typeof wt.deleteWorktreeBranch === "function") {
+        for (const item of deferredStreamBranches) {
+          try { await wt.deleteWorktreeBranch({ repoRoot: gitProbe.repoRoot, branch: item.branch }); } catch {}
+        }
       }
       const newlyOrphaned = [];
       for (const [stageId, rec] of worktreeRecords.entries()) {
@@ -956,10 +1025,12 @@ export function createWorkerOrchestrator({
       }
       const curAfterWave = store.get();
       if (curAfterWave?.id === task.id) {
+        const mergedAirlocks = { ...(curAfterWave.airlockPatches ?? {}), ...newAirlocks };
+        for (const key of revertedAirlockKeys) delete mergedAirlocks[key];
         store.set({
           ...curAfterWave,
           ...(!postWaveIntegrationFailed && mergeOutcome.postTreeSha ? { waveTreeSha: mergeOutcome.postTreeSha } : {}),
-          ...(Object.keys(newAirlocks).length ? { airlockPatches: { ...(curAfterWave.airlockPatches ?? {}), ...newAirlocks } } : {}),
+          ...((Object.keys(newAirlocks).length || revertedAirlockKeys.size) ? { airlockPatches: mergedAirlocks } : {}),
           ...(newlyOrphaned.length ? { orphanedWorktrees: [...new Set([...(curAfterWave.orphanedWorktrees ?? []), ...newlyOrphaned])] } : {}),
         });
       }

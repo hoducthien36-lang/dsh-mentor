@@ -132,7 +132,7 @@ async function handleStageRollback({ args, store, task, human }) {
       throw new MentorError(
         ERR.EVIDENCE_UNKNOWN,
         stageId !== "__task__" && task.stageCheckpoints?.__task__?.ok
-          ? `找不到阶段 ${stageId} 的专属快照（拒绝静默回滚整任务基线；如确需回滚整任务请显式指定 stageId='__task__'）`
+          ? `找不到阶段 ${stageId} 的专属快照（拒绝静默回滚整任务基线；如确需回滚整任务请显式指定 stageId='__task__' 或附加 --allow-task-fallback）`
           : `找不到阶段 ${stageId} 的可回滚基线快照`,
         { stageId, availableCheckpoints: Object.keys(task.stageCheckpoints ?? {}) },
       );
@@ -167,7 +167,18 @@ async function handleStageRollback({ args, store, task, human }) {
       for (const id of stageId === "__task__" ? Object.keys(nextDiffAudits) : affected) delete nextDiffAudits[id];
       const clearCheckpoint = cur.pendingCheckpoint && (stageId === "__task__" || cur.pendingCheckpoint.kind === "completion" || affected.has(cur.pendingCheckpoint.stageId));
       const clearContinuation = cur.continuation && (stageId === "__task__" || affected.has(cur.continuation.stageId));
-      const rollbacks = [...(cur.rollbackHistory ?? []), { at: Date.now(), stageId, affectedStages: [...affected], targetSnapshotId: rb.targetSnapshotId, restoredFiles: rb.restoredFiles, deletedFiles: rb.deletedFiles }].slice(-20);
+      const rollbacks = [
+        ...(cur.rollbackHistory ?? []),
+        {
+          at: Date.now(),
+          stageId,
+          affectedStages: [...affected],
+          targetSnapshotId: rb.targetSnapshotId,
+          restoredFiles: rb.restoredFiles,
+          deletedFiles: rb.deletedFiles,
+          skippedFiles: rb.skippedFiles ?? [],
+        },
+      ].slice(-20);
       const patch = {
         nodeRuns: nextRuns,
         lastDiffAudits: nextDiffAudits,

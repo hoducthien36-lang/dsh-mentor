@@ -75,6 +75,10 @@ export function createPersistentStore(stateDir, initial, startupError) {
     clear: () => {
       mem.clear();
     },
+    restoreMemory: (prev) => {
+      if (prev == null) mem.clear();
+      else mem.set(prev);
+    },
     removePersisted: async () => {
       mem.clear();
       chain = chain.then(() =>

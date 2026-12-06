@@ -19,7 +19,7 @@ All notable changes to `dsh-mentor` are documented in this file.
 - **Wave C — Client UI, Formatting Beautification, Manifest/Docs Sync & Regression Lock**:
   - Resolved `.mt-focus` CSS collision, light-mode `.mt-chip` contrast, React 18/19 `inert` compatibility, zero-dimension `makeSheetScene` rAF guard, topological mind-map wave column sorting, React-controlled composer quoting, passive-safe wheel listener, and hot-UI/live disposer leaks across `src/client/01..07`, `lib/hot-ui.js`, and rebuilt `lib/client.js`.
   - Beautified minified/oddly-indented code in `src/rpc/command.js`, `src/adapter/config-and-tools.js`, `action-guidance.js`, `http-routes.js`, `review-queue.js`, `slash-commands.js` (plus per-binary `validateCliTestSpec` subcommand/flag allowlists & unified `mutate`/`f2p`), `worker-runtime.js`, `src/state/machine.js`, `guard.js`, `src/runtime/progress-view.js` (added `"provisional"` labels), `team.js`, and `src/review/evidence-reader.js`; aligned `package.json` `dsh.engines.dsh` (`>=0.2.1`) and synced `README.md`.
-  - Added `test/v25-audit-hardening.test.mjs` (`AH-01`..`AH-09`), bringing the full suite to **72 test files / 796 tests passing**.
+  - Added `test/v25-audit-hardening.test.mjs` (`AH-01`..`AH-16`), additionally locking `/mentor rewind` explicit scope/force flags, non-Git rollback backup completeness preflight, unified streaming + reversible structural-3way post-wave revert, truncated-snapshot completion-cert fail-closed guard, takeover memory rollback on `flushStrict` failure, and `tool/result`-verified coverage ledger (**72 test files / 803 tests passing**).
 
 ## [2.4.1] - 2026-12-05
 

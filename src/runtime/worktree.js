@@ -383,6 +383,43 @@ export async function hasWorktreeChanges(worktreePath, baseHead, repoRoot = null
   return false;
 }
 
+export async function revertStructuralMerge({ repoRoot, snapshots = [], stageId = "unknown" }) {
+  if (!repoRoot || !Array.isArray(snapshots) || snapshots.length === 0) {
+    return { ok: false, reason: "missing-structural-snapshots" };
+  }
+  return withRepoWorktreeLock(repoRoot, async () => {
+    const validated = [];
+    for (const snap of snapshots) {
+      if (!snap || typeof snap.rel !== "string" || typeof snap.prevText !== "string") {
+        return { ok: false, reason: "invalid-structural-snapshot", detail: "结构化合并回滚快照缺少文件路径或原文" };
+      }
+      const safeAbs = await assertSafeRepoFile(repoRoot, snap.rel);
+      if (!safeAbs) {
+        return { ok: false, reason: "unsafe-structural-revert-path", detail: `拒绝回滚越界或符号链接路径：${snap.rel}` };
+      }
+      validated.push({ rel: snap.rel, safeAbs, prevText: snap.prevText });
+    }
+    const restoredFiles = [];
+    try {
+      for (const item of validated) {
+        await writeFile(item.safeAbs, item.prevText, "utf8");
+        restoredFiles.push(item.rel);
+      }
+      return { ok: true, stageId, restoredFiles };
+    } catch (err) {
+      return { ok: false, reason: "structural-revert-write-failed", detail: String(err?.message ?? err), restoredFiles };
+    }
+  });
+}
+
+export async function deleteWorktreeBranch({ repoRoot, branch }) {
+  if (!repoRoot || !branch) return { ok: false, reason: "missing-branch" };
+  return withRepoWorktreeLock(repoRoot, async () => {
+    const del = await runSafeGit(repoRoot, repoRoot, ["branch", "-D", branch]);
+    return { ok: del.ok, branchDeleted: del.ok, ...(del.ok ? {} : { error: del.stderr.trim() || del.stdout.trim() }) };
+  });
+}
+
 /**
  * H1.3：可逆补丁气闸回滚（供 M3 推测流水线 Show 判 revise 时原子撤销单阶段补丁）。
  */
@@ -565,7 +602,13 @@ export async function mergeWorktreeSequential({
                   mergeStrategy: "structural-3way",
                   keepBranch: false,
                   changedFiles: item.changedFiles ?? [],
-                  airlock: { stageId: item.stageId, preTreeSha, reversible: false },
+                  airlock: {
+                    stageId: item.stageId,
+                    preTreeSha,
+                    kind: "structural-3way",
+                    reversible: true,
+                    structuralSnapshots: resolvedWrites.map(({ rel, prevText }) => ({ rel, prevText })),
+                  },
                 });
               }
             }
