@@ -10,9 +10,20 @@
  */
 export function canonicalJson(value) {
   if (value === null || value === undefined) return "null";
-  if (typeof value !== "object") return JSON.stringify(value);
+  if (typeof value === "object" && typeof value.toJSON === "function") {
+    return canonicalJson(value.toJSON());
+  }
+  if (typeof value !== "object") {
+    const out = JSON.stringify(value);
+    return out === undefined ? "null" : out;
+  }
   if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
-  const keys = Object.keys(value).filter((k) => value[k] !== undefined).sort();
+  const keys = Object.keys(value)
+    .filter((k) => {
+      const v = value[k];
+      return v !== undefined && typeof v !== "function" && typeof v !== "symbol";
+    })
+    .sort();
   return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(value[k])}`).join(",")}}`;
 }
 
@@ -128,10 +139,12 @@ export function sanitizeDsmlArtifacts(text) {
 
 const MAX_REGEX_PATTERN_LEN = 160;
 const MAX_QUANTIFIERS_PER_PATTERN = 10;
+const MAX_UNBOUNDED_WILDCARDS = 2;
 const BACKREF_RE = /\\[1-9]/u;
 const CHAINED_WILDCARD_RE = /(?:\.[+*][?]?){3,}|(?:\.\*[^.\r\n]{0,6}){3,}/u;
 // 拦截 >=3 个连续/相邻带重复量词的原子（如 \w+\w+\w+、a+a+a+、[a-z]*[a-z]*[a-z]*），防止多项式回溯
 const ADJACENT_QUANTIFIED_RE = /(?:(?:\\.|\[[^\]]*\]|[^\\()[\]|+*?{}])(?:[+*]|\{\d+,?\d*\})[?]?){3,}/u;
+const UNBOUNDED_WILDCARD_RE = /(?<!\\)\.[+*]/gu;
 
 /** 括号深度扫描：拦截一切带外层量词的嵌套量词（含 ? 与 {m,n}）、带外层量词的分支交替、以及过多量词，彻底防御 ReDoS。 */
 function hasReDoSQuantifierHazard(pattern) {
@@ -196,6 +209,7 @@ export function isSafeRegexPattern(patternStr) {
   const trimmed = patternStr.trim();
   if (!trimmed || trimmed.length > MAX_REGEX_PATTERN_LEN) return false;
   if (BACKREF_RE.test(trimmed) || CHAINED_WILDCARD_RE.test(trimmed) || ADJACENT_QUANTIFIED_RE.test(trimmed)) return false;
+  if ((trimmed.match(UNBOUNDED_WILDCARD_RE) ?? []).length > MAX_UNBOUNDED_WILDCARDS) return false;
   if (hasReDoSQuantifierHazard(trimmed)) return false;
   try {
     new RegExp(trimmed, "u");

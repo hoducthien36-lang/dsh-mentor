@@ -295,6 +295,13 @@ export function checkCompletionReadiness(task) {
     });
   }
 
+  if (task.pendingCheckpoint && task.pendingCheckpoint.kind && task.pendingCheckpoint.kind !== "completion") {
+    unmet.push({
+      code: "unmet_pending_checkpoint",
+      message: `存在未完成的检查点（${task.pendingCheckpoint.kind}）`,
+    });
+  }
+
   const lastReview = (task.reviews ?? []).at(-1);
   if (!lastReview || lastReview.verdict !== "pass") {
     unmet.push({

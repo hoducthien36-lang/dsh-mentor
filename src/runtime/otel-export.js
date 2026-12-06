@@ -52,9 +52,9 @@ export function exportTaskToOtelSpans(task, { pluginVersion = "2.0.0", tokenMetr
         { key: "dsh_mentor.rigor.tier", value: { stringValue: String(task.rigor?.tier ?? "standard") } },
         { key: "dsh_mentor.security.blocks", value: { intValue: String((task.securityBlocks ?? []).length) } },
         ...(tokenMetrics ? [
-          { key: "gen_ai.usage.input_tokens", value: { intValue: String(tokenMetrics.inputTokens ?? 0) } },
-          { key: "gen_ai.usage.output_tokens", value: { intValue: String(tokenMetrics.outputTokens ?? 0) } },
-          { key: "gen_ai.usage.cache_read_input_tokens", value: { intValue: String(tokenMetrics.cachedTokens ?? 0) } },
+          { key: "gen_ai.usage.input_tokens", value: { intValue: String(tokenMetrics.inputTokens ?? tokenMetrics.promptTokens ?? tokenMetrics.prompt_tokens ?? tokenMetrics.input_tokens ?? 0) } },
+          { key: "gen_ai.usage.output_tokens", value: { intValue: String(tokenMetrics.outputTokens ?? tokenMetrics.completionTokens ?? tokenMetrics.completion_tokens ?? tokenMetrics.output_tokens ?? 0) } },
+          { key: "gen_ai.usage.cache_read_input_tokens", value: { intValue: String(tokenMetrics.cachedTokens ?? tokenMetrics.cached_tokens ?? tokenMetrics.cacheReadInputTokens ?? tokenMetrics.cache_read_input_tokens ?? 0) } },
         ] : []),
       ],
     },
@@ -218,8 +218,12 @@ export function calibrateFromAtifTraces(traces = [], { alpha = 0.1 } = {}) {
     return {
       ok: true,
       sampleCount: 0,
+      alpha,
+      conformalErrorUpperBound: null,
       conformalUpperErrorBound: null,
+      conformalStuckUpperBound: null,
       recommendations: ["尚无历史 ATIF 轨迹，完成至少 1 个任务后再运行 /mentor calibrate。"],
+      summary: "尚无历史 ATIF 轨迹，完成至少 1 个任务后再运行 /mentor calibrate。",
     };
   }
 

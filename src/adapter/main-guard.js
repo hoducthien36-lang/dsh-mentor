@@ -59,23 +59,31 @@ export function registerMainSessionGuard(ctx, store, cfg, disposers) {
       return reason;
     }
 
-    // 2) 仓库 .mentor/policy.json protectedPaths 写保护（realpath 防符号链接绕过 + fail-closed）
+    // 2) 仓库 .mentor/policy.json protectedPaths 写保护（同时支持 literal realpath 防符号链接绕过与 glob 匹配 + fail-closed）
     if (isWriteToolName(toolName) && Array.isArray(task.repoPolicy?.protectedPaths) && task.repoPolicy.protectedPaths.length) {
       const targets = extractWriteTargetPaths(toolName, exec.arguments);
-      if (/(?:^|_)patch$/iu.test(toolName) && targets.length === 0) {
-        const reason = `mentor-policy-protected-path: .mentor/policy.json 已启用受保护路径，拒绝无法解析目标文件的 ${toolName} 补丁（fail-closed）`;
-        recordSecurityBlock(scoped, { kind: "protected-path", tool: toolName, target: "<unparsed-patch>", reason });
+      if (targets.length === 0) {
+        const reason = `mentor-policy-protected-path: .mentor/policy.json 已启用受保护路径，拒绝无法解析目标文件的 ${toolName} 写入（fail-closed）`;
+        recordSecurityBlock(scoped, { kind: "protected-path", tool: toolName, target: "<unparsed-target>", reason });
         return reason;
       }
       const rootDir = task.workspaceRoot || process.cwd();
-      const sep = process.platform === "win32" ? path.sep.toLowerCase() : path.sep;
+      const canonicalRoot = resolveCanonical(rootDir, ".");
+      const sep = path.sep;
+      const rootPrefix = canonicalRoot.endsWith(sep) ? canonicalRoot : canonicalRoot + sep;
       for (const t of targets) {
         const resolvedT = resolveCanonical(rootDir, t);
+        const inWorkspace = resolvedT === canonicalRoot || resolvedT.startsWith(rootPrefix);
+        const relPosix = inWorkspace ? path.relative(canonicalRoot, resolvedT).replace(/\\/gu, "/") : "";
         const hitProtected = task.repoPolicy.protectedPaths.find((pp) => {
           const cleanPp = String(pp ?? "").trim();
           if (!cleanPp) return false;
+          if (/[*?]/u.test(cleanPp)) {
+            return Boolean(relPosix && globMatchesPath(cleanPp, relPosix));
+          }
           const resolvedP = resolveCanonical(rootDir, cleanPp);
-          return resolvedT === resolvedP || resolvedT.startsWith(resolvedP + sep);
+          const pPrefix = resolvedP.endsWith(sep) ? resolvedP : resolvedP + sep;
+          return resolvedT === resolvedP || resolvedT.startsWith(pPrefix);
         });
         if (hitProtected) {
           const reason = `mentor-policy-protected-path: .mentor/policy.json 禁止修改受保护路径 ${hitProtected}`;
@@ -108,15 +116,18 @@ export function registerMainSessionGuard(ctx, store, cfg, disposers) {
         if (declaredWrites.length > 0 && targets.length > 0) {
           const rootDir = task.workspaceRoot || process.cwd();
           const canonicalRoot = resolveCanonical(rootDir, ".");
-          const sep = process.platform === "win32" ? path.sep.toLowerCase() : path.sep;
+          const sep = path.sep;
+          const rootPrefix = canonicalRoot.endsWith(sep) ? canonicalRoot : canonicalRoot + sep;
           const literalAllowed = declaredWrites.filter((wp) => !/[*?]/u.test(wp)).map((wp) => resolveCanonical(rootDir, wp));
           const globAllowed = declaredWrites.filter((wp) => /[*?]/u.test(wp));
           for (const t of targets) {
             const resolvedT = resolveCanonical(rootDir, t);
-            const inWorkspace = resolvedT === canonicalRoot || resolvedT.startsWith(canonicalRoot + sep);
+            const inWorkspace = resolvedT === canonicalRoot || resolvedT.startsWith(rootPrefix);
             const relPosix = inWorkspace ? path.relative(canonicalRoot, resolvedT).replace(/\\/gu, "/") : "";
-            const allowed = literalAllowed.some((rp) => resolvedT === rp || resolvedT.startsWith(rp + sep)) ||
-              (inWorkspace && relPosix && globAllowed.some((g) => globMatchesPath(g, relPosix)));
+            const allowed = literalAllowed.some((rp) => {
+              const rpPrefix = rp.endsWith(sep) ? rp : rp + sep;
+              return resolvedT === rp || resolvedT.startsWith(rpPrefix);
+            }) || (inWorkspace && relPosix && globAllowed.some((g) => globMatchesPath(g, relPosix)));
             if (!allowed) {
               const reason = `mentor-stage-write-scope: 正在执行的阶段 ${activeStage.id} 声明写域为 [${declaredWrites.slice(0, 4).join(", ")}]，禁止越域写入 ${t.replace(/\\/gu, "/")}`;
               recordSecurityBlock(scoped, { kind: "write-scope", stageId: activeStage.id, tool: toolName, target: t.replace(/\\/gu, "/"), reason });
@@ -124,20 +135,39 @@ export function registerMainSessionGuard(ctx, store, cfg, disposers) {
             }
           }
         }
-        // 当阶段声明 testChangePolicy === "none" 时，预拦截 patch 或 edit 中直接删除测试断言的行为
+        // 当阶段声明 testChangePolicy === "none" 时，预拦截 patch / edit / multi_edit / 整文件覆写删除测试断言的行为
         if (activeStage && (activeStage.testChangePolicy ?? "none") === "none" && targets.length > 0) {
-          const touchesTest = targets.some((t) => /(?:^|\/)(?:__tests__|tests?|spec)\/|\.(?:test|spec)\.[cm]?[jt]sx?$|_test\.(?:go|py|rs)$|^test_.*\.py$/iu.test(t.replace(/\\/gu, "/")));
+          const touchesTest = targets.some((t) => /(?:^|\/)(?:__tests__|tests?|spec)\/|\.(?:test|spec)\.[cm]?[jt]sx?$|_test\.(?:go|py|rs)$|(?:^|\/)test_[^/]*\.py$/iu.test(t.replace(/\\/gu, "/")));
           if (touchesTest) {
             const ASSERT_RE = /\b(?:assert(?:\.\w+)?\s*\(|expect\s*\(|assertEqual\s*\()/gu;
             const patchText = String(exec.arguments?.patch ?? exec.arguments?.diff ?? exec.arguments?.input ?? "");
             const patchDropsAssert = Boolean(patchText && /^-[^-].*\b(?:assert(?:\.\w+)?\s*\(|expect\s*\(|assertEqual\s*\()/mu.test(patchText));
-            const oldStr = String(exec.arguments?.old_string ?? exec.arguments?.oldText ?? exec.arguments?.Target ?? "");
-            const newStr = String(exec.arguments?.new_string ?? exec.arguments?.newText ?? exec.arguments?.Replacement ?? "");
-            const oldAsserts = oldStr ? (oldStr.match(ASSERT_RE) ?? []).length : 0;
-            const newAsserts = newStr ? (newStr.match(ASSERT_RE) ?? []).length : 0;
-            const editDropsAssert = oldAsserts > 0 && newAsserts < oldAsserts;
-            if (patchDropsAssert || editDropsAssert) {
-              const reason = `mentor-prewrite-test-tamper: 阶段 ${activeStage.id} 的 testChangePolicy=none，禁止在写盘前直接删除测试断言`;
+            const editPairs = [];
+            const topOld = exec.arguments?.old_string ?? exec.arguments?.oldText ?? exec.arguments?.Target;
+            const topNew = exec.arguments?.new_string ?? exec.arguments?.newText ?? exec.arguments?.Replacement;
+            if (typeof topOld === "string" || typeof topNew === "string") {
+              editPairs.push([String(topOld ?? ""), String(topNew ?? "")]);
+            }
+            if (Array.isArray(exec.arguments?.edits)) {
+              for (const ed of exec.arguments.edits) {
+                if (ed && typeof ed === "object") {
+                  editPairs.push([
+                    String(ed.old_string ?? ed.oldText ?? ed.Target ?? ""),
+                    String(ed.new_string ?? ed.newText ?? ed.Replacement ?? ""),
+                  ]);
+                }
+              }
+            }
+            const editDropsAssert = editPairs.some(([oldStr, newStr]) => {
+              const oldAsserts = oldStr ? (oldStr.match(ASSERT_RE) ?? []).length : 0;
+              const newAsserts = newStr ? (newStr.match(ASSERT_RE) ?? []).length : 0;
+              return oldAsserts > 0 && newAsserts < oldAsserts;
+            });
+            const fullWriteWipesTest = /^(?:write|write_file|create_file)$/iu.test(toolName) &&
+              typeof (exec.arguments?.content ?? exec.arguments?.Content) === "string" &&
+              ((String(exec.arguments?.content ?? exec.arguments?.Content).match(ASSERT_RE) ?? []).length === 0);
+            if (patchDropsAssert || editDropsAssert || fullWriteWipesTest) {
+              const reason = `mentor-prewrite-test-tamper: 阶段 ${activeStage.id} 的 testChangePolicy=none，禁止在写盘前直接删除或清空测试断言`;
               recordSecurityBlock(scoped, { kind: "prewrite-test-tamper", stageId: activeStage.id, tool: toolName, reason });
               return reason;
             }
@@ -153,12 +183,18 @@ export function registerMainSessionGuard(ctx, store, cfg, disposers) {
         taintState = createSessionTaintState(sid);
         taintBySession.set(sid, taintState);
         while (taintBySession.size > 128) {
-          const activeSids = new Set([
-            sid,
-            task.mainSessionId,
-            ...(task.reviewJobs ?? []).filter((j) => ["queued", "running"].includes(j?.status)).map((j) => j.sessionId),
-            ...(task.workers ?? []).filter((w) => ["queued", "running"].includes(w?.status)).map((w) => w.sessionId),
-          ].filter(Boolean));
+          const activeSids = new Set([sid]);
+          for (const st of typeof store.all === "function" ? store.all() : [scoped]) {
+            const t = st?.get?.();
+            if (!t) continue;
+            if (t.mainSessionId) activeSids.add(t.mainSessionId);
+            for (const j of t.reviewJobs ?? []) {
+              if (["queued", "running"].includes(j?.status) && j.sessionId) activeSids.add(j.sessionId);
+            }
+            for (const w of t.workers ?? []) {
+              if (["queued", "running"].includes(w?.status) && w.sessionId) activeSids.add(w.sessionId);
+            }
+          }
           let victim = null;
           for (const k of taintBySession.keys()) {
             if (!activeSids.has(k)) { victim = k; break; }
@@ -186,7 +222,7 @@ export function registerMainSessionGuard(ctx, store, cfg, disposers) {
 
     // 4) 5 级确定性命令策略级联（拦截 P0 破坏性命令与只读阶段写 Shell）
     if (cfg.enableCommandPolicy !== false && /^(?:bash|sh|zsh|pwsh|powershell|cmd|cg|exec_command|run_command|shell)$/iu.test(toolName)) {
-      const cmd = exec.arguments?.command ?? exec.arguments?.cmd ?? exec.arguments?.script ?? exec.arguments?.CommandLine ?? "";
+      const cmd = exec.arguments?.command ?? exec.arguments?.cmd ?? exec.arguments?.script ?? exec.arguments?.CommandLine ?? exec.arguments?.input ?? "";
       if (typeof cmd === "string" && cmd.trim()) {
         const polRes = evaluateCommandPolicy(cmd, {
           phase: task.phase,

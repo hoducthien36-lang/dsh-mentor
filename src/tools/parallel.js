@@ -95,18 +95,26 @@ export function pathsOverlap(a, b) {
   if (pa === pb) return true;
   const aIsGlob = pa.includes("*") || pa.includes("?");
   const bIsGlob = pb.includes("*") || pb.includes("?");
+  const globMatchesDirOrDescendant = (globPat, literalDir) => {
+    if (globMatchesPath(globPat, literalDir)) return true;
+    const pre = staticGlobPrefix(globPat);
+    if (!pre || pre === literalDir || pre.startsWith(`${literalDir}/`)) return true;
+    // 处理 glob 比字面量目录更深的情况（如 glob="src/*/index.js", dir="src/app"；或 glob="src/foo*", dir="src/foobar/a.js"）
+    const globSegs = globPat.split("/");
+    const litSegs = literalDir.split("/");
+    if (globSegs.length >= litSegs.length) {
+      const prefixGlob = globSegs.slice(0, litSegs.length).join("/");
+      if (globMatchesPath(prefixGlob, literalDir)) return true;
+    }
+    if (litSegs.length > globSegs.length) {
+      const litPrefix = litSegs.slice(0, globSegs.length).join("/");
+      if (globMatchesPath(globPat, litPrefix)) return true;
+    }
+    return false;
+  };
   if (aIsGlob || bIsGlob) {
-    if (aIsGlob && !bIsGlob) {
-      if (globMatchesPath(pa, pb)) return true;
-      const pre = staticGlobPrefix(pa);
-      // 字面量目录是 glob 静态前缀的祖先（如 pb="src", pa="src/*.js"）时必然重叠
-      return !pre || pre === pb || pre.startsWith(`${pb}/`);
-    }
-    if (bIsGlob && !aIsGlob) {
-      if (globMatchesPath(pb, pa)) return true;
-      const pre = staticGlobPrefix(pb);
-      return !pre || pre === pa || pre.startsWith(`${pa}/`);
-    }
+    if (aIsGlob && !bIsGlob) return globMatchesDirOrDescendant(pa, pb);
+    if (bIsGlob && !aIsGlob) return globMatchesDirOrDescendant(pb, pa);
     // 两者均为 glob：静态目录前缀为空或互相覆盖时保守判重叠
     const preA = staticGlobPrefix(pa);
     const preB = staticGlobPrefix(pb);

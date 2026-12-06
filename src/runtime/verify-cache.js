@@ -71,6 +71,10 @@ export async function initVerifyCachePersistence(stateDir, { now = Date.now() } 
     return { ok: false, loaded: 0, path: null };
   }
   const target = path.join(path.resolve(stateDir), VERIFY_CACHE_FILE_NAME);
+  if (persistFilePath && persistFilePath !== target) {
+    // 切换 stateDir 时先隔离内存缓存，防跨工作区/跨 stateDir 污染
+    cacheMap.clear();
+  }
   persistFilePath = target;
   let loaded = 0;
   try {
@@ -78,14 +82,23 @@ export async function initVerifyCachePersistence(stateDir, { now = Date.now() } 
     if (raw && raw.version === VERIFY_CACHE_SCHEMA_VERSION && Array.isArray(raw.entries)) {
       for (const item of raw.entries) {
         if (!item || typeof item.key !== "string" || !item.value || item.value.ok !== true) continue;
-        if (item.expiresAt !== null && (!Number.isFinite(item.expiresAt) || now > item.expiresAt)) continue;
+        const kind = item.kind || "precheck";
+        // 仅允许纯内容哈希的 auto-syntax 永不过期；precheck 条目强制受 TTL 上限约束，防磁盘注入永久假绿
+        const maxAllowedExpiry = now + DEFAULT_PRECHECK_CACHE_TTL_MS;
+        let expiresAt = item.expiresAt === null ? null : Number(item.expiresAt);
+        if (kind !== "auto-syntax") {
+          if (expiresAt === null || !Number.isFinite(expiresAt) || now > expiresAt) continue;
+          if (expiresAt > maxAllowedExpiry) expiresAt = maxAllowedExpiry;
+        } else if (expiresAt !== null && (!Number.isFinite(expiresAt) || now > expiresAt)) {
+          continue;
+        }
         if (!cacheMap.has(item.key)) {
           cacheMap.set(item.key, {
-            kind: item.kind || "precheck",
+            kind,
             value: compactValueForPersist(item.value),
             savedDurationMs: Math.max(0, Number(item.savedDurationMs) || 0),
             storedAt: Number.isFinite(item.storedAt) ? item.storedAt : now,
-            expiresAt: item.expiresAt === null ? null : item.expiresAt,
+            expiresAt,
           });
           loaded += 1;
         }

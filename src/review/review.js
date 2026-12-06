@@ -501,6 +501,14 @@ export function applyReview(task, review) {
       { duplicateIds: dupIds },
     );
   }
+  // 同一 review.id 重放必须严格幂等：直接返回原任务快照，绝不重复作废已重启的下游阶段或空增 revision
+  if (isReplay) {
+    return {
+      ...task,
+      invalidated: [],
+      closedFindingIds: [],
+    };
+  }
 
   // 1. 新 finding。重放同一 review 时要过滤掉已挂载的（保持幂等、不重复 push）；
   //    走到这里的非重放路径已经在上一步把撞 id 的情况抛掉了，所以是全量。
@@ -518,8 +526,10 @@ export function applyReview(task, review) {
   );
   if (marked.size > 0 && review.verdict !== VERDICT.PASS) throw new MentorError(ERR.INTERNAL,"只有 pass 裁决才能关闭 finding");
   for (const id of marked) {
-    const finding=findings.find(f=>f.id===id);
-    if (!finding || finding.stageId !== review.scope.stageId) throw new MentorError(ERR.REVIEW_SCOPE,"整改项不属于本阶段",{findingId:id});
+    const finding = findings.find((f) => f.id === id);
+    if (!finding || finding.stageId !== review.scope?.stageId) {
+      throw new MentorError(ERR.REVIEW_SCOPE, "整改项不属于本阶段", { findingId: id });
+    }
   }
   const closedFindingIds = [...marked];
   // 2026-11-09：pass 可以关闭本阶段的 open finding —— finding 通常在上一轮 revise 提出，

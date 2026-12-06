@@ -3,7 +3,7 @@ import { readdir, mkdir, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { calibrateWork } from "./work-history.js";
 import { writeState } from "../persist/store.js";
-import { queryAcceptedLessons, listProjectLessons, loadProjectLessons, normalizeProjectKey, sanitizeLessonText, lessonFingerprint, recordLessonFeedback } from "./lessons.js";
+import { queryAcceptedLessons, listProjectLessons, recordLessonFeedback } from "./lessons.js";
 
 export async function createSessionStores(factory, config) {
   const stores = new Map();
@@ -135,7 +135,6 @@ export async function createSessionStores(factory, config) {
     const keyword = String(query).trim().toLowerCase();
     const results = [];
     const seenLesson = new Set();
-    const projectKey = normalizeProjectKey(current?.workspaceRoot);
     if (config.stateDir && current?.workspaceRoot) {
       // v0.5 修复：持久化模式严格遵守 candidate-first，绝不经 projectHistory 泄漏未采纳历史 finding
       try {

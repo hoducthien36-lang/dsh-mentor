@@ -121,9 +121,59 @@ const MULTILINE_IMPORT_OPEN_RE = /^\s*import\s+(?:type\s+)?(?:[\w*$]+\s*,\s*)?\{
  * 若顶部存在多行 import 块则安全放弃结构化合并，避免生成语法损坏代码。
  */
 export function structuralMergeImports(baseStr, oursStr, theirsStr) {
+  const extractImportedBindings = (importLine) => {
+    const names = [];
+    const m = importLine.match(/^\s*import\s+([\s\S]+?)\s+from\s+["'][^"']+["']/u);
+    if (!m) return names;
+    const clause = m[1].trim();
+    const braceMatch = clause.match(/\{([^}]*)\}/u);
+    if (braceMatch) {
+      for (const part of braceMatch[1].split(",")) {
+        const clean = part.trim();
+        if (!clean) continue;
+        const asParts = clean.split(/\s+as\s+/u);
+        names.push((asParts[1] ?? asParts[0]).trim());
+      }
+    }
+    const outsideBraces = clause.replace(/\{[^}]*\}/u, "").trim();
+    for (const part of outsideBraces.split(",")) {
+      const clean = part.trim();
+      if (!clean) continue;
+      const ns = clean.match(/^\*\s+as\s+([A-Za-z_$][\w$]*)$/u);
+      if (ns) names.push(ns[1]);
+      else if (/^[A-Za-z_$][\w$]*$/u.test(clean)) names.push(clean);
+    }
+    return names;
+  };
   const splitParts = (src) => {
     const lines = String(src ?? "").split(/\r?\n/u);
     let idx = 0;
+    let inBlockComment = false;
+    // 先跳过顶部 shebang / 注释 / "use strict" 导语，避免真实文件直接判 body-conflict
+    const prologueLines = [];
+    while (idx < lines.length) {
+      const trimmed = lines[idx].trim();
+      if (inBlockComment) {
+        prologueLines.push(lines[idx]);
+        if (trimmed.includes("*/")) inBlockComment = false;
+        idx += 1;
+        continue;
+      }
+      if (trimmed === "" && prologueLines.length === 0) { idx += 1; continue; }
+      if (trimmed.startsWith("#!") || trimmed.startsWith("//") || trimmed === '"use strict";' || trimmed === "'use strict';") {
+        prologueLines.push(lines[idx]);
+        idx += 1;
+        continue;
+      }
+      if (trimmed.startsWith("/*")) {
+        prologueLines.push(lines[idx]);
+        if (!trimmed.includes("*/")) inBlockComment = true;
+        idx += 1;
+        continue;
+      }
+      break;
+    }
+    const importStart = idx;
     while (idx < lines.length) {
       const line = lines[idx];
       if (line.trim() === "") {
@@ -139,9 +189,9 @@ export function structuralMergeImports(baseStr, oursStr, theirsStr) {
       }
       break;
     }
-    const imports = lines.slice(0, idx).filter((l) => l.trim().length > 0);
+    const imports = lines.slice(importStart, idx).filter((l) => l.trim().length > 0);
     const body = lines.slice(idx).join("\n");
-    return { unsupported: false, imports, body };
+    return { unsupported: false, prologue: prologueLines.join("\n"), imports, body };
   };
   const b = splitParts(baseStr);
   const o = splitParts(oursStr);
@@ -149,6 +199,10 @@ export function structuralMergeImports(baseStr, oursStr, theirsStr) {
   if (b.unsupported || o.unsupported || t.unsupported) {
     return { ok: false, reason: "multiline-import-unsupported", mergedText: null };
   }
+  if (o.prologue !== t.prologue && o.prologue !== b.prologue && t.prologue !== b.prologue) {
+    return { ok: false, reason: "prologue-conflict", mergedText: null };
+  }
+  const mergedPrologue = o.prologue === b.prologue ? t.prologue : o.prologue;
 
   let mergedBody;
   if (o.body === t.body) mergedBody = o.body;
@@ -161,17 +215,28 @@ export function structuralMergeImports(baseStr, oursStr, theirsStr) {
   const theirsSet = new Set(t.imports);
   const removedByOurs = new Set([...baseSet].filter((x) => !oursSet.has(x)));
   const removedByTheirs = new Set([...baseSet].filter((x) => !theirsSet.has(x)));
+  // 若一方删掉某 import 而另一方修改了正文，可能仍引用该绑定，保守放弃自动合并
+  if ((removedByOurs.size > 0 && t.body !== b.body) || (removedByTheirs.size > 0 && o.body !== b.body)) {
+    return { ok: false, reason: "removed-import-with-body-change", mergedText: null };
+  }
 
   const mergedImports = [];
   const seen = new Set();
+  const seenBindings = new Set();
   for (const line of [...o.imports, ...t.imports]) {
     if (seen.has(line)) continue;
     if (removedByOurs.has(line) || removedByTheirs.has(line)) continue;
+    const bindings = extractImportedBindings(line);
+    if (bindings.some((name) => seenBindings.has(name))) {
+      return { ok: false, reason: "duplicate-import-binding", mergedText: null };
+    }
+    for (const name of bindings) seenBindings.add(name);
     seen.add(line);
     mergedImports.push(line);
   }
-  const prefix = mergedImports.length ? mergedImports.join("\n") + "\n\n" : "";
-  return { ok: true, mergedText: prefix + mergedBody, addedImports: mergedImports.length };
+  const prologuePrefix = mergedPrologue ? mergedPrologue + "\n\n" : "";
+  const importPrefix = mergedImports.length ? mergedImports.join("\n") + "\n\n" : "";
+  return { ok: true, mergedText: prologuePrefix + importPrefix + mergedBody, addedImports: mergedImports.length };
 }
 
 /** v2.1 M2：统一三路结构化合并分发器（JSON 走键级合并，JS/TS 走 Import 块并集合并）。 */

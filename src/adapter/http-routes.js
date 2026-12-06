@@ -7,11 +7,8 @@ import { readFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
-import { createStateHandler } from "../rpc/state.js";
 import { COMMAND_ACTIONS, dispatchCommand } from "../rpc/command.js";
 import { atomicWriteJson } from "../persist/store.js";
-import { setPhase } from "../runtime/phase-writer.js";
-import { PHASES } from "../state/machine.js";
 import { loadCreateUserMessage } from "../runtime/host-message.js";
 import { runtimePayload } from "../runtime/activity.js";
 import { listProjectLessons } from "../runtime/lessons.js";
@@ -586,7 +583,7 @@ export function tryRegisterRoutes(source, store, disposers, runAction, cfg = nul
         },
       };
     }
-    const scoped = await store.select(safePayload);
+    const scoped = await store.selectReadOnly(safePayload);
     return dispatchCommand(scoped, safePayload, (action, args) => {
       const id = scoped.get()?.mainSessionId;
       let main;
@@ -722,22 +719,7 @@ export function tryRegisterRoutes(source, store, disposers, runAction, cfg = nul
  * 面板是可选能力，这里任何失败都只能降级成"没有"，不能冒泡。
  */
 export function resolveConnection(source) {
-  if (!source || typeof source !== "object") return undefined;
-
-  try {
-    if (source.connection) return source.connection;
-  } catch {
-    // 未 inject —— 继续尝试 ctx.get()
-  }
-
-  if (typeof source.get === "function") {
-    try {
-      return source.get("connection");
-    } catch {
-      return undefined;
-    }
-  }
-  return undefined;
+  return resolveService(source, "connection");
 }
 
 /**

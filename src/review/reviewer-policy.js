@@ -44,9 +44,9 @@ const FORBIDDEN_PATTERNS = Object.freeze([
   /^bash$/,
   // 2026-11-24（Round 5a）：本机宿主把 PowerShell 暴露为 `pwsh`，与 bash 同族，
   // 但旧名单只写了 bash —— 审查员在 Windows 上可以起 shell 而不被看门狗拦。
-  /^pwsh$/,
-  /^powershell$/,
-  /^cmd$/,
+  /^pwsh$/i,
+  /^powershell$/i,
+  /^cmd$/i,
   /^spawn_teammate$/,
   /^send_message$/,
   /^wait_agent$/,

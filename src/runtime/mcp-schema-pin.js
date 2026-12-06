@@ -241,6 +241,10 @@ export async function verifyAndPinMcpTools({
       alerts,
     };
     if (res.ok && memoKey) {
+      if (cleanPinMemo.size >= 32) {
+        const oldest = cleanPinMemo.keys().next().value;
+        if (oldest !== undefined) cleanPinMemo.delete(oldest);
+      }
       cleanPinMemo.set(memoKey, {
         digest: batchDigest,
         result: { ok: true, checked: list.length, pinned: [], verified: [...verified, ...pinned], alerts: [] },
@@ -254,14 +258,12 @@ export async function verifyAndPinMcpTools({
 
 /** 人工显式信任并更新某个 MCP 工具的新 Schema 哈希（用于合法版本升级）。 */
 export async function trustMcpToolPin(stateDir, tool) {
-  if (stateDir) {
-    cleanPinMemo.delete(process.platform === "win32" ? path.resolve(stateDir).toLowerCase() : path.resolve(stateDir));
-  }
   if (!stateDir) return { ok: false, reason: "no-state-dir", message: "未启用持久化 stateDir，无法保存工具固定哈希" };
   if (!tool || typeof tool.name !== "string" || !tool.name.trim()) {
     return { ok: false, reason: "invalid-tool", message: "缺少有效的工具定义" };
   }
   return enqueuePinWrite(stateDir, async () => {
+    cleanPinMemo.delete(process.platform === "win32" ? path.resolve(stateDir).toLowerCase() : path.resolve(stateDir));
     const store = await readPinsStore(stateDir);
     if (store.readError) {
       return { ok: false, reason: "pins-store-corrupt", message: `固定表损坏（${store.readError}），拒绝覆写` };

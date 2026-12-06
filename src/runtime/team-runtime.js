@@ -76,6 +76,15 @@ export function scheduleTeam(ctx, store, main, helpers) {
     return started;
   }
   updateTeam(store, { completionRequestedVersion: latest.planVersion });
+  const handleCompletionDispatch = (review) => {
+    if (review?.queued === false && current()) {
+      const reason = `整体验收审查派发失败：${review.reason || "unknown"}`;
+      updateTeam(store, { issue: reason });
+      if (store.settings?.autoWakeMain !== false) {
+        void helpers.continue(ctx, store, reason).catch(() => {});
+      }
+    }
+  };
   if (typeof helpers.tryFastFinalize === "function" && helpers.canTryFastFinalize?.(store) === true) {
     void (async () => {
       try {
@@ -93,14 +102,16 @@ export function scheduleTeam(ctx, store, main, helpers) {
           curAfterFast.phase !== "reviewing" || curAfterFast.pendingCheckpoint?.kind !== "completion") {
         return;
       }
-      await helpers.spawn(ctx, store, exec, check);
+      handleCompletionDispatch(await helpers.spawn(ctx, store, exec, check));
     })().catch(error => {
       if (current()) updateTeam(store, { issue: String(error?.message ?? error) });
     });
   } else {
-    void helpers.spawn(ctx, store, exec, check).catch(error => {
-      if (current()) updateTeam(store, { issue: String(error?.message ?? error) });
-    });
+    void helpers.spawn(ctx, store, exec, check)
+      .then(handleCompletionDispatch)
+      .catch(error => {
+        if (current()) updateTeam(store, { issue: String(error?.message ?? error) });
+      });
   }
   return started;
 

@@ -15,7 +15,7 @@
 
 import { isRetryableReview } from "../review/job-scope.js";
 import { ERR, MentorError, assertOrThrow } from "../errors.js";
-import { PHASES, isFinished, isTerminal, allowedNext } from "./machine.js";
+import { PHASES, isFinished, allowedNext } from "./machine.js";
 import { readyNodes, reviewOrderConflict, reviewOrderMessage } from "../plan/dag.js";
 
 /** 拒绝理由的稳定 code（写进 error.details.reason，便于客户端分支） */

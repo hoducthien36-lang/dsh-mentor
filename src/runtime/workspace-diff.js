@@ -24,7 +24,6 @@ import {
   readdir,
   readFile,
   realpath,
-  rm,
   unlink,
   writeFile,
 } from "node:fs/promises";
@@ -331,11 +330,13 @@ function parsePorcelainZ(raw) {
     if (!token || token.length < 4) continue;
     const xy = token.slice(0, 2);
     const filePath = token.slice(3);
-    // 重命名/复制格式：XY newPath\0oldPath\0
-    if (xy[0] === "R" || xy[0] === "C" || xy[1] === "R" || xy[1] === "C") {
+    // 重命名/复制格式：XY newPath\0oldPath\0；仅 Rename(R) 视作删除 oldPath，Copy(C) 源文件仍在磁盘上
+    const isRename = xy[0] === "R" || xy[1] === "R";
+    const isCopy = xy[0] === "C" || xy[1] === "C";
+    if (isRename || isCopy) {
       const oldPath = tokens[i + 1] ?? "";
       i += 1;
-      if (oldPath) entries.push({ xy: "D ", path: toPosix(oldPath) });
+      if (isRename && oldPath) entries.push({ xy: "D ", path: toPosix(oldPath) });
       entries.push({ xy: "A ", path: toPosix(filePath) });
     } else {
       entries.push({ xy, path: toPosix(filePath) });
@@ -1053,11 +1054,13 @@ export async function readFileDiffExcerpt({
   if (!res.ok) return res;
   let text = res.unifiedDiff || "";
   if (file) {
-    const norm = toPosix(file);
+    const norm = toPosix(file).replace(/^\.\//u, "");
     const sections = text.split(/(?=^diff --git )/mu);
     const matched = sections.filter((sec) => {
       const firstLine = sec.split(/\r?\n/u, 1)[0] ?? "";
-      return firstLine.includes(`a/${norm} `) || firstLine.endsWith(`b/${norm}`);
+      const m = firstLine.match(/^diff --git "?a\/(.+?)"? "?b\/(.+?)"?$/u);
+      if (m) return toPosix(m[1]) === norm || toPosix(m[2]) === norm;
+      return firstLine === `diff --git a/${norm} b/${norm}`;
     });
     text = matched.join("");
   }

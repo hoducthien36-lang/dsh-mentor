@@ -309,7 +309,7 @@ async function ensureDiffTargetsCopied(srcRoot, dstRoot, mutants) {
   const srcReal = await realpath(srcRoot);
   const uniqueFiles = [...new Set(mutants.map((m) => m.file).filter(Boolean))];
   for (const rel of uniqueFiles) {
-    if (hasSkippedSegment(rel) || isSensitivePath(rel) || path.isAbsolute(rel)) continue;
+    if (hasSkippedSegment(rel) || isSensitivePath(rel) || path.isAbsolute(rel) || (process.platform === "win32" && String(rel).includes(":"))) continue;
     const srcAbs = path.resolve(srcReal, rel);
     const relCheck = path.relative(srcReal, srcAbs);
     if (!relCheck || relCheck.startsWith("..") || path.isAbsolute(relCheck)) continue;
@@ -319,7 +319,8 @@ async function ensureDiffTargetsCopied(srcRoot, dstRoot, mutants) {
       const srcFileReal = await realpath(srcAbs);
       const realRel = path.relative(srcReal, srcFileReal);
       if (!realRel || realRel === ".." || realRel.startsWith(`..${path.sep}`) || path.isAbsolute(realRel) || isSensitivePath(realRel)) continue;
-      const dstAbs = path.resolve(dstRoot, rel);
+      const dstAbs = await resolveSafeShadowWriteTarget(dstRoot, rel);
+      if (!dstAbs) continue;
       await mkdir(path.dirname(dstAbs), { recursive: true });
       await copyFile(srcFileReal, dstAbs);
     } catch {}

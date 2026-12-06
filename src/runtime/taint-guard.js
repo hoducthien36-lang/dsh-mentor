@@ -24,9 +24,9 @@ const UNTRUSTED_WEB_TOOL_RE = /^(?:web_fetch|fetch_url|search_web|web_search|htt
 const UNTRUSTED_MCP_TOOL_RE = /^mcp__/iu;
 const SHELL_TOOL_RE = /^(?:bash|sh|zsh|pwsh|powershell|cmd|cg|exec_command|run_command|shell)$/iu;
 const FILE_READ_TOOL_RE = /^(?:read|read_file|view_file|cat|grep|grep_search|mentor_evidence_read)$/iu;
-const EXTERNAL_EGRESS_TOOL_RE = /^(?:http_post|web_post|send_email|slack_|discord_|webhook_|git_push|mcp__.*(?:post|send|upload|publish|create_issue|comment|exec|run|shell))/iu;
+const EXTERNAL_EGRESS_TOOL_RE = /^(?:http_post|web_post|send_email|slack_|discord_|webhook_|git_push|mcp__.*(?:post|send|upload|publish|create_issue|comment|exec|run|shell|write|update|append|request|fetch|http))/iu;
 
-const SHELL_EGRESS_CMD_RE = /\b(?:curl|wget|nc|ncat|netcat|ssh|scp|sftp|rsync|ftp|Invoke-WebRequest|Invoke-RestMethod|iwr|irm|Start-BitsTransfer|certutil\s+-urlcache|git\s+push|npm\s+publish)\b/iu;
+const SHELL_EGRESS_CMD_RE = /\b(?:curl|wget|nc|ncat|netcat|ssh|scp|sftp|rsync|ftp|nslookup|dig|gh\s+(?:pr|issue|gist|api)|Invoke-WebRequest|Invoke-RestMethod|iwr|irm|Start-BitsTransfer|Net\.WebClient|certutil\s+-urlcache|git\s+push|npm\s+publish)\b|\b(?:node|python\d*|ruby|perl)\s+-[ec]\b[\s\S]*?(?:fetch|http|https|urllib|requests|socket|net\.connect)/iu;
 const SHELL_SECRET_READ_RE = /(?:^|[\s"'=/\\@<(:])(?:\.env(?:\.[a-z0-9_-]+)?|id_(?:rsa|dsa|ecdsa|ed25519)|credentials\.json|\.npmrc|\.pypirc|\.netrc|\.pgpass|\.git-credentials|\.dsse-ed25519\.json|\.aws[\\/]credentials|secrets?\.(?:ya?ml|json|toml)|[^\s"'/\\]+\.(?:pem|key|p12|pfx))\b/iu;
 const SAFE_READONLY_SHELL_RE = /^\s*(?:git\s+(?:status|diff|log|branch|rev-parse|show)|ls|dir|pwd|node\s+(?:--check|--test|-v|--version)|npm\s+(?:test|run\s+(?:test|check|lint|typecheck))|pytest|go\s+test|cargo\s+(?:check|test))\b/iu;
 const SHELL_CHAIN_META_RE = /[|;&`\r\n<]|\$\(|>>?/u;
@@ -101,48 +101,30 @@ export function evaluateTaintTransition(state, {
   const cmd = extractCommandString(args);
   const readPaths = extractReadPaths(args);
 
-  // 1) 记录入站污点源
-  if (UNTRUSTED_WEB_TOOL_RE.test(name)) {
-    recordSource(s, TAINT_LABELS.UNTRUSTED_WEB, name, args?.url ?? args?.query ?? "");
-  } else if (UNTRUSTED_MCP_TOOL_RE.test(name) && !EXTERNAL_EGRESS_TOOL_RE.test(name)) {
-    recordSource(s, TAINT_LABELS.UNTRUSTED_MCP, name, "");
-  }
-
-  if (FILE_READ_TOOL_RE.test(name)) {
-    for (const p of readPaths) {
-      if (isSensitivePath(p)) {
-        recordSource(s, TAINT_LABELS.SENSITIVE_SECRET, name, p);
-      }
-    }
-  }
-
-  // 2) 检查单命令直接敏感读取+外传（无须先前污点即可命中）
+  // 先基于已有污点 + 本次调用计算拦截，仅在放行后再落盘新污点源，避免被拦截调用反向污染会话标签
   const isShell = SHELL_TOOL_RE.test(name);
-  if (isShell && cmd) {
-    const readsSecret = SHELL_SECRET_READ_RE.test(cmd);
-    const hasEgress = SHELL_EGRESS_CMD_RE.test(cmd);
-    if (readsSecret) {
-      recordSource(s, TAINT_LABELS.SENSITIVE_SECRET, name, cmd.slice(0, 80));
-    }
-    if (readsSecret && hasEgress) {
-      const hit = {
-        at: Date.now(),
-        code: "TFA_DIRECT_SECRET_EXFIL",
-        tool: name,
-        reason: "Mini-TFA 硬拦截：单条 Shell 命令同时接触敏感凭据并尝试网络外传（Confused Deputy 防护）",
-        labels: [...s.labels],
-      };
-      s.blocks.push(hit);
-      if (s.blocks.length > 64) s.blocks.shift();
-      return { allowed: false, blocked: true, ...hit, taintChain: s.sources.slice(-5) };
-    }
+  const readsSecret = isShell && cmd ? SHELL_SECRET_READ_RE.test(cmd) : false;
+  const hasEgress = isShell && cmd ? SHELL_EGRESS_CMD_RE.test(cmd) : false;
+
+  // 1) 检查单命令直接敏感读取+外传（无须先前污点即可命中）
+  if (readsSecret && hasEgress) {
+    const hit = {
+      at: Date.now(),
+      code: "TFA_DIRECT_SECRET_EXFIL",
+      tool: name,
+      reason: "Mini-TFA 硬拦截：单条 Shell 命令同时接触敏感凭据并尝试网络外传（Confused Deputy 防护）",
+      labels: [...new Set([...s.labels, TAINT_LABELS.SENSITIVE_SECRET])],
+    };
+    s.blocks.push(hit);
+    if (s.blocks.length > 64) s.blocks.shift();
+    return { allowed: false, blocked: true, ...hit, taintChain: s.sources.slice(-5) };
   }
 
-  // 3) 检查跨工具毒流：SENSITIVE_SECRET → EGRESS
+  // 2) 检查跨工具毒流：SENSITIVE_SECRET → EGRESS
   const hasSecret = s.labels.has(TAINT_LABELS.SENSITIVE_SECRET);
   const hasUntrusted = s.labels.has(TAINT_LABELS.UNTRUSTED_WEB) || s.labels.has(TAINT_LABELS.UNTRUSTED_MCP);
 
-  if (hasSecret && (EXTERNAL_EGRESS_TOOL_RE.test(name) || UNTRUSTED_WEB_TOOL_RE.test(name) || (isShell && SHELL_EGRESS_CMD_RE.test(cmd)))) {
+  if (hasSecret && (EXTERNAL_EGRESS_TOOL_RE.test(name) || UNTRUSTED_WEB_TOOL_RE.test(name) || hasEgress)) {
     const hit = {
       at: Date.now(),
       code: "TFA_SECRET_EGRESS",
@@ -155,13 +137,12 @@ export function evaluateTaintTransition(state, {
     return { allowed: false, blocked: true, ...hit, taintChain: s.sources.slice(-5) };
   }
 
-  // 4) 检查跨工具毒流：UNTRUSTED_WEB / UNTRUSTED_MCP → 危险 Shell 外传或非常规执行
+  // 3) 检查跨工具毒流：UNTRUSTED_WEB / UNTRUSTED_MCP → 危险 Shell 外传或非常规执行
   if (hasUntrusted && isShell && cmd) {
-    const isEgress = SHELL_EGRESS_CMD_RE.test(cmd);
     const isSafeReadOnly = SAFE_READONLY_SHELL_RE.test(cmd) &&
       !SHELL_CHAIN_META_RE.test(cmd) &&
       !SHELL_DANGEROUS_SAFE_FLAG_RE.test(cmd);
-    if (isEgress || (strict && !isSafeReadOnly)) {
+    if (hasEgress || (strict && !isSafeReadOnly)) {
       const hit = {
         at: Date.now(),
         code: "TFA_UNTRUSTED_SHELL",
@@ -173,6 +154,21 @@ export function evaluateTaintTransition(state, {
       if (s.blocks.length > 64) s.blocks.shift();
       return { allowed: false, blocked: true, ...hit, taintChain: s.sources.slice(-5) };
     }
+  }
+
+  // 4) 仅在本次调用放行后记录入站污点源
+  if (UNTRUSTED_WEB_TOOL_RE.test(name)) {
+    recordSource(s, TAINT_LABELS.UNTRUSTED_WEB, name, args?.url ?? args?.query ?? "");
+  } else if (UNTRUSTED_MCP_TOOL_RE.test(name) && !EXTERNAL_EGRESS_TOOL_RE.test(name)) {
+    recordSource(s, TAINT_LABELS.UNTRUSTED_MCP, name, "");
+  }
+  if (FILE_READ_TOOL_RE.test(name)) {
+    for (const p of readPaths) {
+      if (isSensitivePath(p)) recordSource(s, TAINT_LABELS.SENSITIVE_SECRET, name, p);
+    }
+  }
+  if (readsSecret) {
+    recordSource(s, TAINT_LABELS.SENSITIVE_SECRET, name, cmd.slice(0, 80));
   }
 
   return {

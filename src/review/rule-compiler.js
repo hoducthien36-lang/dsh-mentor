@@ -91,13 +91,26 @@ function compiledGuardsFilePath(stateDir) {
   return stateDir ? path.join(stateDir, "compiled-guards.json") : null;
 }
 
+function sanitizeLoadedRule(r) {
+  if (!r || typeof r !== "object" || !isSafeRegexPattern(r.pattern)) return null;
+  const rawId = typeof r.id === "string" ? r.id.trim().replace(/[^a-zA-Z0-9._-]/gu, "_").slice(0, 64) : "";
+  if (!rawId) return null;
+  const rawQuestion = typeof r.question === "string" ? sanitizeLessonText(r.question).slice(0, 220) : "";
+  if (rawQuestion && isPoisonedLessonText(rawQuestion)) return null;
+  return {
+    ...r,
+    id: rawId,
+    question: rawQuestion || "命中项目编译防回归规则",
+  };
+}
+
 async function readRulesFile(filePath) {
   if (!filePath) return [];
   try {
     const raw = await readFile(filePath, "utf8");
     const parsed = JSON.parse(raw);
     const list = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.rules) ? parsed.rules : []);
-    return list.filter((r) => r && typeof r === "object" && isSafeRegexPattern(r.pattern));
+    return list.map(sanitizeLoadedRule).filter(Boolean);
   } catch {
     return [];
   }
@@ -132,9 +145,20 @@ export async function saveCompiledGuardRule(stateDir, workspaceRoot, rule) {
     const byKey = new Map(existing.map((r) => [`${r.projectKey ?? ""}|${r.id}`, r]));
     const record = { ...rule, projectKey, updatedAt: Date.now() };
     byKey.set(`${projectKey}|${record.id}`, record);
-    const list = [...byKey.values()].sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0)).slice(0, MAX_COMPILED_RULES);
+    // 按 projectKey 独立限容，避免项目 B 的规则把项目 A 的规则挤掉
+    const perProject = new Map();
+    for (const item of byKey.values()) {
+      const pk = item.projectKey ?? "";
+      if (!perProject.has(pk)) perProject.set(pk, []);
+      perProject.get(pk).push(item);
+    }
+    const list = [];
+    for (const items of perProject.values()) {
+      list.push(...items.sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0)).slice(0, MAX_COMPILED_RULES));
+    }
+    const projectTotal = (perProject.get(projectKey) ?? []).length;
     await atomicWriteJson(file, { schemaVersion: 1, updatedAt: Date.now(), rules: list });
-    return { ok: true, rule: record, total: list.length };
+    return { ok: true, rule: record, total: Math.min(projectTotal, MAX_COMPILED_RULES) };
   });
 }
 
@@ -148,7 +172,9 @@ export async function compileClosedFindingsFromTask(stateDir, task) {
     if (!rev) continue;
     const stage = (task.stages ?? []).find((s) => s && s.id === f.stageId);
     const stageWrites = Array.isArray(stage?.writePaths) ? stage.writePaths.filter((p) => typeof p === "string" && p.trim()) : [];
-    const anchorFile = typeof f.anchor === "string" && f.anchor.includes(":") && !/^\d+:/u.test(f.anchor) ? f.anchor.split(":")[0].trim() : "";
+    const anchorFile = typeof f.anchor === "string" && !/^\d+:/u.test(f.anchor)
+      ? f.anchor.replace(/:\d+(?::[0-9a-z]{2,3})?$/iu, "").trim()
+      : "";
     const fileGlob = (typeof f.file === "string" && f.file.trim()) || anchorFile || (stageWrites.length === 1 ? stageWrites[0] : "*");
     const res = compileFindingToGuardRule(f, { fileGlob });
     if (res.ok) {

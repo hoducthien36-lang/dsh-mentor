@@ -24,15 +24,12 @@ import { S, TOOLS } from "./config-and-tools.js";
 import { loadCreateUserMessage } from "../runtime/host-message.js";
 import { runStagePrechecks, runAutoSyntaxPrechecks } from "../runtime/prechecks.js";
 import { summarizeModelRoute } from "../runtime/model-routing.js";
-import { applyEvidenceDirection, noteRecipients, changeDirection, recordTeamNote, teamContext } from "../runtime/team.js";
+import { applyEvidenceDirection, noteRecipients, recordTeamNote, teamContext } from "../runtime/team.js";
 import { scheduleTeam, requireWorkerAttempt } from "../runtime/team-runtime.js";
-import { sanitizeDsmlArtifacts } from "../common.js";
-import { redactSensitiveOutput } from "../runtime/taint-guard.js";
 import {
   REVIEW_FOLLOWUP_TIMEOUT_MS,
   withFollowupTimeout,
   reviewerAgentOptions,
-  defaultSessionIdOf,
   pendingMainReviews,
   settlePendingReview,
   recordWake,

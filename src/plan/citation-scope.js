@@ -8,7 +8,7 @@ const negated = /(?:不用|无需|无须|不再要求|不必|不需要|不要|�
 
 function citationDecision(text, reportingOnly = false) {
   let result;
-  for (const clause of String(text ?? "").split(/[。！？；;\n]/u)) {
+  for (const clause of String(text ?? "").split(/(?:[。！？；;\n]|[.!?](?=\s|$))/u)) {
     if ((!reportingOnly || reporting.test(clause)) && perItem.test(clause) && sourceLine.test(clause)) result = !negated.test(clause);
   }
   return result;

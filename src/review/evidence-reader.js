@@ -30,12 +30,16 @@ export function isSensitivePath(filePath) {
   for (let i = 0; i < parts.length - 1; i += 1) {
     if (SENSITIVE_DIR_SEGMENTS.has(parts[i].toLowerCase())) return true;
   }
-  const base = parts[parts.length - 1];
+  const rawBase = parts[parts.length - 1];
+  // 防御 Windows NTFS 备用数据流（::$DATA）与尾部点/空格绕过敏感文件名匹配
+  const base = rawBase.replace(/:.*$/u, "").replace(/[\s.]+$/u, "") || rawBase;
   if (SENSITIVE_DIR_SEGMENTS.has(base.toLowerCase())) return true;
   return SENSITIVE_BASENAMES.some((pattern) => pattern.test(base));
 }
 
-export function readEvidenceText(root, file, maxBytes = Infinity) {
+const DEFAULT_MAX_EVIDENCE_BYTES = 16 * 1024 * 1024;
+
+export function readEvidenceText(root, file, maxBytes = DEFAULT_MAX_EVIDENCE_BYTES) {
   if (isSensitivePath(file)) {
     throw new MentorError(ERR.EVIDENCE_OUTSIDE, "出于安全限制，不允许读取凭据或密钥类敏感文件作为证据");
   }

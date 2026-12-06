@@ -10,7 +10,6 @@ import { HANDLERS, taskRestore } from "../tools/handlers.js";
 import { ERR, MentorError } from "../errors.js";
 import { recordReviewRead } from "../runtime/checkpoints.js";
 import { runtimePayload, aggregateTaskTokenMetrics } from "../runtime/activity.js";
-import { computeNextStep } from "../state/guard.js";
 import { setLessonStatus } from "../runtime/lessons.js";
 import { captureWorkspaceSnapshot, rollbackToSnapshot } from "../runtime/workspace-diff.js";
 import { evaluatePlanRigor, normalizeRigor, RIGOR_TIERS } from "../runtime/rigor.js";
@@ -374,6 +373,9 @@ export function createAdminActions({ VERSION, startTeam, deliverTeamNote, contin
       return { ok: true, value: { taskId: task.id, clarifications: nextClarifications, ambiguityReport: nextReport, revision: store.get().revision } };
     }
     if (name === "mentor_receipt_build") {
+      if (!human && task && sid && sid !== task.mainSessionId) {
+        throw new MentorError(ERR.REVIEW_IDENTITY, "独立审查员不能直接拉取整任务验证收据，请按审查协议取证");
+      }
       if (!task) throw new MentorError(ERR.NO_TASK, "当前没有任务");
       return import("../review/receipt.js").then(({ buildVerificationReceipt }) => ({ ok: true, value: buildVerificationReceipt(task) }));
     }
@@ -423,7 +425,6 @@ export function createAdminActions({ VERSION, startTeam, deliverTeamNote, contin
       }
       const preset = PROFILE_PRESETS[rawProf];
       const nextSettings = Object.freeze({ ...(store.settings ?? cfg), efficiencyProfile: rawProf, ...preset });
-      if (!Object.isFrozen(cfg)) Object.assign(cfg, { efficiencyProfile: rawProf, ...preset });
       try { store.settings = nextSettings; } catch {}
       if (task && !["archived", "completed"].includes(task.phase)) {
         const nextRigor = evaluatePlanRigor({
@@ -466,7 +467,7 @@ export function createAdminActions({ VERSION, startTeam, deliverTeamNote, contin
       updateTeam(store, { enabled: true, mode, issue: null });
       const started = startTeam(ctx, store, exec?.agent);
       const attention = teamAttention(store.get());
-      if (!human && attention?.waiting) exec.concludeTurn?.();
+      if (!human && attention?.waiting) exec?.concludeTurn?.();
       return { ok: true, value: { taskId: task.id, mode, started, attention } };
     }
     if (name === "mentor_team_direction") {

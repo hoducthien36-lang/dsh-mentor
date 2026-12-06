@@ -142,36 +142,60 @@ async function quarantineFile(filePath, quarantineDir) {
  * @param {object} state 必须含 revision
  * @param {{expectedRevision?:number}} [options]
  */
+const writeStateChains = new Map();
+
+function serializeStateWrite(filePath, fn) {
+  const abs = path.resolve(filePath);
+  const key = process.platform === "win32" ? abs.toLowerCase() : abs;
+  const prev = writeStateChains.get(key) ?? Promise.resolve();
+  const next = prev.then(fn, fn);
+  const tail = next.catch(() => {});
+  writeStateChains.set(key, tail);
+  tail.finally(() => {
+    if (writeStateChains.get(key) === tail) writeStateChains.delete(key);
+  });
+  return next;
+}
+
 export async function writeState(filePath, state, options = {}) {
-  if (!state || typeof state.revision !== "number") {
+  if (!state || !Number.isSafeInteger(state.revision) || state.revision < 0) {
     throw new MentorError(
       ERR.INTERNAL,
-      "writeState 需要带数字 revision 的状态对象",
+      "writeState 需要带有效非负整数 revision 的状态对象",
     );
   }
 
-  const { expectedRevision } = options;
-  if (expectedRevision !== undefined) {
-    const current = await readState(filePath);
-    if (current.corrupt) {
-      throw new MentorError(
-        ERR.STATE_CORRUPT,
-        `目标状态文件已损坏，拒绝在未隔离前静默覆写：${current.reason ?? "corrupt JSON"}`,
-        { filePath, reason: current.reason ?? null },
-      );
+  return serializeStateWrite(filePath, async () => {
+    const { expectedRevision } = options;
+    if (expectedRevision !== undefined) {
+      const current = await readState(filePath);
+      if (current.corrupt) {
+        throw new MentorError(
+          ERR.STATE_CORRUPT,
+          `目标状态文件已损坏，拒绝在未隔离前静默覆写：${current.reason ?? "corrupt JSON"}`,
+          { filePath, reason: current.reason ?? null },
+        );
+      }
+      if (current.state && !Number.isSafeInteger(current.state.revision)) {
+        throw new MentorError(
+          ERR.STATE_CORRUPT,
+          "目标状态文件缺少合法数字 revision，拒绝静默覆写",
+          { filePath },
+        );
+      }
+      const currentRevision = current.state ? current.state.revision : 0;
+      if (currentRevision !== expectedRevision) {
+        throw new MentorError(
+          ERR.REVISION_CONFLICT,
+          `revision 冲突：期望 ${expectedRevision}，实际 ${currentRevision}`,
+          { expectedRevision, currentRevision },
+        );
+      }
     }
-    const currentRevision = current.state ? current.state.revision : 0;
-    if (currentRevision !== expectedRevision) {
-      throw new MentorError(
-        ERR.REVISION_CONFLICT,
-        `revision 冲突：期望 ${expectedRevision}，实际 ${currentRevision}`,
-        { expectedRevision, currentRevision },
-      );
-    }
-  }
 
-  await atomicWriteJson(filePath, state);
-  return state;
+    await atomicWriteJson(filePath, state);
+    return state;
+  });
 }
 
 /** 内容指纹：字节数与 sha256（用于"改前/改后"可比对） */

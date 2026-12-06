@@ -56,15 +56,23 @@ export function computeParallelism(stages, options = {}) {
 
   // 本可并行却被串起来：分层里宽度>1 的轮次带来的「本可同时」机会，
   // 用「节点数 - 轮数」衡量 —— 差越大说明并行被利用得越多。
-  const parallelizableCount = Math.max(0, list.length - serialRounds);
+  const parallelizableCount = Math.max(0, list.length - leftover.length - serialRounds);
 
   const schedule = executionWaves(list, options.maxParallel);
+  // 仅检查可同波次并发的阶段写域冲突（避免对合法串行链 s1 -> s2 误报冲突）
+  const stageById = new Map(list.map((s) => [s.id, s]));
+  const writeConflicts = [];
+  for (const waveIds of waves) {
+    if (waveIds.length < 2) continue;
+    const waveStages = waveIds.map((id) => stageById.get(id)).filter(Boolean);
+    writeConflicts.push(...findWriteConflicts(waveStages));
+  }
   return {
     executionWaves: schedule.waves,
     usableParallelism: schedule.maxWidth,
     executionRounds: schedule.waves.length,
     maxParallel: schedule.maxParallel,
-    writeConflicts: findWriteConflicts(list),
+    writeConflicts,
     nodeCount: list.length,
     maxWidth,
     waves,

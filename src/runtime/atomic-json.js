@@ -1,11 +1,11 @@
 /**
- * 共享原子持久化原语（Per-File Serialized Queue + Atomic Rename with Windows Retry + Cleanup）。
- * 统一服务 lessons.js / rule-compiler.js / review-roi.js，杜绝并发写丢失与孤儿 .tmp 残留。
+ * 共享原子持久化原语（Per-File Serialized Queue + 复用 persist/store.js fsync 原子写）。
+ * 统一服务 lessons.js / rule-compiler.js / review-roi.js / task-passport.js / trust-battery.js，
+ * 杜绝并发写丢失、孤儿 .tmp 残留与跨模块耐久度分裂。
  */
 
-import { randomBytes } from "node:crypto";
-import { mkdir, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { atomicWriteJson as persistAtomicWriteJson } from "../persist/store.js";
 
 const writeChains = new Map();
 
@@ -27,25 +27,7 @@ export function serializeFileOp(filePath, fn) {
   return next;
 }
 
-/** 原子写 JSON：写临时文件 → 重命名替换（Windows 瞬态锁退避重试）→ 失败必清理临时文件并抛错。 */
+/** 原子写 JSON（委托 persist/store.js：UUID 临时文件 + fsync + Windows 退避重命名 + 失败清理）。 */
 export async function atomicWriteJson(file, payload) {
-  await mkdir(path.dirname(file), { recursive: true });
-  const tmp = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-  await writeFile(tmp, JSON.stringify(payload, null, 2), "utf8");
-  let lastErr = null;
-  for (let i = 0; i < 6; i += 1) {
-    try {
-      await rename(tmp, file);
-      return;
-    } catch (err) {
-      lastErr = err;
-      if (process.platform === "win32" && ["EPERM", "EACCES", "EBUSY"].includes(err?.code)) {
-        await new Promise((r) => setTimeout(r, 20 * (i + 1)));
-        continue;
-      }
-      break;
-    }
-  }
-  await rm(tmp, { force: true }).catch(() => {});
-  throw lastErr ?? new Error(`atomicWriteJson failed for ${file}`);
+  return persistAtomicWriteJson(file, payload);
 }

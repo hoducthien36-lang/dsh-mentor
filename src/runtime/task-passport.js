@@ -290,13 +290,15 @@ export async function verifyTaskPassport({
         }
         signatureVerified = true;
       }
-    } else if (localSignature && !allowUnsigned) {
+    } else if (!allowUnsigned) {
       return {
         ok: false,
         integrityOk: false,
         signed: false,
-        reason: "signature-unverifiable",
-        message: "护照携带 localSignature 但当前 stateDir 缺少本地 HMAC 密钥，按 fail-closed 拒绝静默跳过验签",
+        reason: localSignature ? "signature-unverifiable" : "signature-missing",
+        message: localSignature
+          ? "护照携带 localSignature 但当前 stateDir 缺少本地 HMAC 密钥，按 fail-closed 拒绝静默跳过验签"
+          : "当前 stateDir 已启用安全校验但护照缺少 localSignature（未显式允许无签名导入），拒绝加载",
       };
     }
   }

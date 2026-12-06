@@ -32,7 +32,6 @@ import {
   DEFAULT_MAX_PARALLEL,
   validateBatch,
   planBatch,
-  rollbackFor,
 } from "./parallel.js";
 import { computeParallelism, suggestSplit } from "../plan/parallelism.js";
 import {
@@ -41,13 +40,11 @@ import {
   PHASES,
   checkCompletionReadiness,
   createTask as createTaskModel,
-  isFinished,
   isPauseReason,
   pauseReasonList,
-  transition,
 } from "../state/machine.js";
 import { objectiveCriteria, includeObjectiveCriteria } from "../plan/objective-criteria.js";
-import { BLOCK, allowedTransitions, assertWritable, isLive } from "../state/guard.js";
+import { BLOCK, allowedTransitions, assertWritable } from "../state/guard.js";
 import { setPhase, restorePhase } from "../runtime/phase-writer.js";
 import { buildStatePayload } from "../rpc/state.js";
 import { collectDependents, readyNodes, validatePlan, verificationPoint, stageAttemptRef, reviewOrderConflict, reviewOrderMessage } from "../plan/dag.js";
@@ -576,8 +573,7 @@ const writableStageReport = writable(stageReport);
  */
 export function stageReportGated(store, params, deps = {}) {
   return guard((s, p) => {
-    const task = s.get();
-    assertOrThrow(!!task, ERR.NO_TASK, "当前没有任务", { taskId: p.taskId ?? null });
+    const task = requireTask(s, p.taskId);
 
     // 2026-11-09：可写判定必须排在门禁之前。
     // 以前 HANDLERS 上包了一层 writable()，暂停/关闭/归档会先拿到 TASK_PAUSED；
@@ -1191,7 +1187,9 @@ export const taskResume = guard((store, params) => {
   // 优先用记录的 prePausePhase；老数据（本次升级前暂停的）按需兜底
   let target = task.prePausePhase;
   if (!target || target === PHASES.PAUSED) {
-    target = task.approvedPlanVersion ? PHASES.ACTIVE : PHASES.AWAITING_APPROVAL;
+    target = task.approvedPlanVersion
+      ? PHASES.ACTIVE
+      : (task.planVersion >= 1 ? PHASES.AWAITING_APPROVAL : PHASES.PLANNING);
   }
   if (target === PHASES.ARCHIVED) {
     throw new MentorError(ERR.ILLEGAL_TRANSITION, "暂停前的状态是已归档，无法恢复", {
@@ -1362,6 +1360,9 @@ export const taskOn = guard((store, params) => {
 
 export const reviewWaive = guard((store, params) => {
   const task = requireTask(store, params.taskId);
+  if (task.enabled === false || [PHASES.ARCHIVED, PHASES.COMPLETED].includes(task.phase)) {
+    throw new MentorError(ERR.TASK_INACTIVE, `终态或已关闭任务（${task.phase}）不允许放行审查`, { phase: task.phase });
+  }
   const reason = typeof params.reason === "string" ? params.reason.trim() : "";
   assertOrThrow(reason.length > 0, ERR.INTERNAL, "放行独立审查必须给理由（会记进 waivers 与 review）");
 
@@ -1391,7 +1392,7 @@ export const reviewWaive = guard((store, params) => {
   const next = {
     ...task,
     reviewWaivers: [
-      ...(task.reviewWaivers ?? []).filter((w) => w.reviewJobId !== target.reviewJobId && w.reviewJobId !== target.id),
+      ...(task.reviewWaivers ?? []).filter((w) => w.reviewJobId !== target.id),
       waiver,
     ],
     revision: task.revision + 1,

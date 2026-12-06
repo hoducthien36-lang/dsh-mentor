@@ -148,7 +148,8 @@ export function settlePendingReview(store, reason) {
     entry.result = { status: "skipped", reason };
     entry.notice.finish(entry.result);
   }
-  pendingMainReviews.delete(store);
+  // 保持飞行中状态对象不被删除，维护 single-flight 不变量，避免并发双发 followup
+  if (!state.flushing) pendingMainReviews.delete(store);
 }
 
 function noticeLine(entry) {
@@ -160,12 +161,14 @@ function noticeLine(entry) {
 
 function failReviewBatch(store, entries, reason, taskId) {
   const state = pendingMainReviews.get(store);
+  const activeEntries = entries.filter((e) => !e.result);
+  if (!activeEntries.length) return false;
   try {
     const current = store.get();
-    if (current?.id === taskId) {
+    if (!store.shuttingDown && current?.id === taskId) {
       store.set({ ...current, continuation: {
         status: "needs-attention", kind: "review-delivery-failed",
-        reviewJobIds: entries.map(entry => entry.notice.jobId),
+        reviewJobIds: activeEntries.map(entry => entry.notice.jobId),
         at: Date.now(),
         reason: "审查结果未能送达主会话：" + reason + "。请读取 mentor_task_status 查看这些审查的裁决。",
       } });
@@ -173,7 +176,7 @@ function failReviewBatch(store, entries, reason, taskId) {
   } catch (error) {
     process.stderr.write("[dsh-mentor] review-delivery continuation: " + String(error?.message ?? error) + "\n");
   }
-  for (const entry of entries) {
+  for (const entry of activeEntries) {
     state?.entries.delete(entry.key);
     if (entry.result) continue;
     entry.result = { status: "failed", reason };
@@ -246,7 +249,7 @@ function flushReviewQueue(store, agent, state, taskId) {
                  store.settings?.autoWakeMain !== false) {
             let timer = null;
             const res = await Promise.race([
-              Promise.resolve(curAgent.whenIdle()).then(() => "idle"),
+              Promise.resolve(curAgent.whenIdle()).then(() => "idle", () => "idle"),
               new Promise((resolve) => {
                 timer = setTimeout(() => resolve("timeout"), FLUSH_WHEN_IDLE_TIMEOUT_MS);
                 timer.unref?.();

@@ -18,7 +18,7 @@ const COMMENT_ONLY_LINE_RE = /^(?:\/\/|#(?!\s*(?:noqa|type:\s*ignore))|\/\*|\*(?
 const HUNK_HEADER_RE = /^@@\s+-\d+(?:,\d+)?\s+\+(\d+)(?:,\d+)?\s+@@/u;
 const FILE_HEADER_RE = /^\+\+\+\s+(?:b\/)?(.+)$/u;
 
-const TEST_PATH_RE = /(?:^|\/)(?:__tests__|tests?|spec)\/|\.(?:test|spec)\.[cm]?[jt]sx?$|_test\.(?:go|py|rs)$|^test_.*\.py$/iu;
+const TEST_PATH_RE = /(?:^|\/)(?:__tests__|tests?|spec)\/|\.(?:test|spec)\.[cm]?[jt]sx?$|_test\.(?:go|py|rs)$|(?:^|\/)test_[^/]*\.py$/iu;
 
 const HAZARD_RULES = [
   {
@@ -31,7 +31,7 @@ const HAZARD_RULES = [
   {
     id: "SWALLOWED_EXCEPTION",
     severity: "high",
-    pattern: /(?:catch\s*(?:\([^)]*\))?\s*\{\s*\}|\bexcept(?:\s+[A-Za-z0-9_., ()]+)?\s*:\s*pass\b)/u,
+    pattern: /(?:catch\s*(?:\([^)]*\))?\s*\{\s*\}|\bexcept(?:\s+[A-Za-z0-9_.,()]+(?:\s+[A-Za-z0-9_.,()]+)*)?\s*:\s*pass\b)/u,
     question: (f, l) => `${f}:${l} 存在空 catch / except: pass 静默吞掉异常，是否会掩盖真实故障或返回错误成功态？`,
   },
   {
@@ -131,6 +131,8 @@ export function extractDiffHazards(unifiedDiff = "", changedFiles = [], { extraR
     : (changedFiles?.[0]?.path ?? "unknown");
   let currentLine = 0;
 
+  let hunkStartIdx = 0;
+
   for (let i = 0; i < lines.length; i += 1) {
     const raw = lines[i];
     if (raw.startsWith("+++ ")) {
@@ -138,17 +140,23 @@ export function extractDiffHazards(unifiedDiff = "", changedFiles = [], { extraR
       if (m && m[1] !== "/dev/null") {
         currentFile = m[1].trim().replace(/\\/gu, "/");
       }
+      hunkStartIdx = i + 1;
+      continue;
+    }
+    if (raw.startsWith("--- ")) {
+      hunkStartIdx = i + 1;
       continue;
     }
     if (raw.startsWith("@@ ")) {
       const m = raw.match(HUNK_HEADER_RE);
       if (m) currentLine = Math.max(1, Number(m[1]) || 1);
+      hunkStartIdx = i + 1;
       continue;
     }
-    if (raw.startsWith("-") && !raw.startsWith("---")) {
+    if (raw.startsWith("-")) {
       continue;
     }
-    if (raw.startsWith("+") && !raw.startsWith("+++")) {
+    if (raw.startsWith("+")) {
       const code = raw.slice(1, 2001);
       const lineNo = Math.max(1, currentLine);
       currentLine += 1;
@@ -158,12 +166,15 @@ export function extractDiffHazards(unifiedDiff = "", changedFiles = [], { extraR
       const isCommentLine = COMMENT_ONLY_LINE_RE.test(trimmed);
       const isTestFile = TEST_PATH_RE.test(currentFile);
 
-      // 构造 ±4 行局部上下文窗口用于消除已知守卫的误报
-      const windowText = lines
-        .slice(Math.max(0, i - 4), Math.min(lines.length, i + 5))
-        .filter((l) => !l.startsWith("-"))
-        .map((l) => (l.startsWith("+") ? l.slice(1) : l))
-        .join("\n");
+      // 构造严格限定在当前 hunk 边界内的 ±4 行上下文窗口，避免跨文件头污染 windowGuard
+      const winLines = [];
+      for (let k = Math.max(hunkStartIdx, i - 4); k < Math.min(lines.length, i + 5); k += 1) {
+        const wl = lines[k];
+        if (k > i && (wl.startsWith("+++ ") || wl.startsWith("--- ") || wl.startsWith("@@ ") || wl.startsWith("diff --git "))) break;
+        if (wl.startsWith("-")) continue;
+        winLines.push((wl.startsWith("+") ? wl.slice(1) : wl).slice(0, 2000));
+      }
+      const windowText = winLines.join("\n");
 
       for (const rule of activeRules) {
         // 跳过纯注释行（防止文档/注释提及 eval/json.loads 产生误报），但保留 LINT_SUPPRESSION 扫描

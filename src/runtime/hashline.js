@@ -50,7 +50,7 @@ export function verifyHashlineAnchor(lines, rawAnchor, { window = 5, snippet = n
   const list = Array.isArray(lines) ? lines : String(lines ?? "").split(/\r?\n/u);
   const parsed = typeof rawAnchor === "string" ? parseHashlineAnchor(rawAnchor) : rawAnchor;
   if (!parsed || !Number.isSafeInteger(parsed.line) || parsed.line < 1 || !parsed.hash) {
-    return { ok: false, reason: "invalid-anchor", hint: "锚点格式应为 \"<行号>:<2位base36>\"，例如 \"42:k9\"" };
+    return { ok: false, reason: "invalid-anchor", hint: "锚点格式应为 \"<行号>:<3位base36>\"，例如 \"42:k9x\"" };
   }
   const wantHash = String(parsed.hash).toLowerCase();
   if (parsed.line > list.length) {
@@ -135,6 +135,7 @@ export function seekSequenceProgressive(lines, needle) {
     if (list[i].trim() === tBoth) return { ok: true, tier: "trim", line: i + 1, anchor: makeLineAnchor(i + 1, list[i]) };
   }
   const tNorm = tBoth.replace(/\s+/gu, " ");
+  if (!tNorm) return { ok: false, tier: null, line: null };
   for (let i = 0; i < list.length; i += 1) {
     if (list[i].trim().replace(/\s+/gu, " ").includes(tNorm)) {
       return { ok: true, tier: "normalized-includes", line: i + 1, anchor: makeLineAnchor(i + 1, list[i]) };

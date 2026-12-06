@@ -5,6 +5,7 @@
  */
 
 import { createHash } from "node:crypto";
+import { globMatchesPath } from "../common.js";
 import { createFinding, FINDING_STATUS, SEVERITY } from "./review.js";
 
 export const SARIF_SCHEMA = "https://json.schemastore.org/sarif-2.1.0.json";
@@ -153,12 +154,26 @@ export function importSarifFindings(sarifInput, { stageId = null, maxFindings = 
   const imported = [];
   for (const run of doc.runs) {
     const toolName = run?.tool?.driver?.name || "external-sarif";
+    const ruleLevelById = new Map();
+    for (const rule of Array.isArray(run?.tool?.driver?.rules) ? run.tool.driver.rules : []) {
+      if (rule?.id && rule?.defaultConfiguration?.level) {
+        ruleLevelById.set(rule.id, String(rule.defaultConfiguration.level).toLowerCase());
+      }
+    }
     for (const r of Array.isArray(run?.results) ? run.results : []) {
       if (imported.length >= maxFindings) break;
+      // 遵循 SARIF 2.1.0：跳过已被抑制（suppressions）或非 fail（pass/notApplicable/informational）的结果
+      if (Array.isArray(r?.suppressions) && r.suppressions.length > 0) continue;
+      if (r?.kind && String(r.kind).toLowerCase() !== "fail") continue;
       const loc = r?.locations?.[0]?.physicalLocation;
-      const file = loc?.artifactLocation?.uri ? String(loc.artifactLocation.uri).replace(/\\/gu, "/") : null;
+      let file = loc?.artifactLocation?.uri ? String(loc.artifactLocation.uri).trim() : null;
+      if (file) {
+        file = file.replace(/^file:\/\/\/?/iu, "");
+        try { file = decodeURIComponent(file); } catch {}
+        file = file.replace(/\\/gu, "/");
+      }
       const line = positiveIntOrNull(loc?.region?.startLine);
-      const level = String(r?.level ?? "warning").toLowerCase();
+      const level = String(r?.level ?? ruleLevelById.get(r?.ruleId) ?? "warning").toLowerCase();
       imported.push({
         sourceTool: toolName,
         ruleId: r?.ruleId || "SARIF_RULE",
@@ -208,7 +223,7 @@ function matchStageForSarifFile(task, file, defaultStageId = null) {
       for (const wp of Array.isArray(s?.writePaths) ? s.writePaths : []) {
         const normWp = normRelPath(wp).replace(/\/+$/u, "");
         if (!normWp || normWp === ".") continue;
-        if (rel === normWp || rel.startsWith(`${normWp}/`)) {
+        if (rel === normWp || rel.startsWith(`${normWp}/`) || (/[*?]/u.test(normWp) && globMatchesPath(normWp, rel))) {
           return s.id;
         }
       }

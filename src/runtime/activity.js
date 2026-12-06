@@ -335,6 +335,11 @@ export function readTextChunk(text, offset = 0, maxBytes = 16384) {
   while (start > 0 && start < total && (buffer[start] & 0xc0) === 0x80) start -= 1;
   let end = Math.min(total, start + size);
   while (end > start && end < total && (buffer[end] & 0xc0) === 0x80) end -= 1;
+  // 若 maxBytes < 单个多字节 UTF-8 码点长度，至少推进 1 个完整码点避免调用方分页死循环
+  if (end === start && start < total) {
+    end = start + 1;
+    while (end < total && (buffer[end] & 0xc0) === 0x80) end += 1;
+  }
   return {
     text: buffer.subarray(start, end).toString("utf8"),
     offset: start,
