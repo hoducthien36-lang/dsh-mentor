@@ -733,7 +733,33 @@ export async function runAutoSyntaxPrechecks({
 } = {}) {
   const cwdCheck = resolvePrecheckCwd(workspaceRoot, null);
   if (!cwdCheck.ok) {
-    return { ok: true, total: 0, passed: 0, failed: 0, durationMs: 0, cacheHits: 0, cacheSavedMs: 0, results: [], auto: true };
+    const hasFiles = Array.isArray(changedFiles) && changedFiles.length > 0;
+    if (!hasFiles) {
+      return { ok: true, total: 0, passed: 0, failed: 0, durationMs: 0, cacheHits: 0, cacheSavedMs: 0, results: [], auto: true, truncated: false };
+    }
+    return {
+      ok: false,
+      total: 1,
+      passed: 0,
+      failed: 1,
+      durationMs: 0,
+      cacheHits: 0,
+      cacheSavedMs: 0,
+      results: [{
+        id: "auto_cwd_invalid",
+        label: "auto-syntax: invalid workspaceRoot",
+        command: "",
+        ok: false,
+        exitCode: 1,
+        timedOut: false,
+        durationMs: 0,
+        stdoutTail: "",
+        stderrTail: redactSensitiveOutput(cwdCheck.error || "invalid workspaceRoot").text,
+        auto: true,
+      }],
+      auto: true,
+      truncated: false,
+    };
   }
   const allSupported = (Array.isArray(changedFiles) ? changedFiles : [])
     .map((f) => (typeof f === "string" ? { path: f, status: "modified" } : f))
@@ -755,11 +781,14 @@ export async function runAutoSyntaxPrechecks({
   let cacheSavedMs = 0;
 
   async function trySyntaxCacheLookup(absPath, ext, moduleType, toolSig) {
-    if (!allowCache) return { raw: null, cacheKey: null, cached: null };
     try {
       const raw = await readFile(absPath, "utf8");
       if (Buffer.byteLength(raw, "utf8") > MAX_MANIFEST_READ_BYTES) {
         return { raw: null, cacheKey: null, cached: null };
+      }
+      if (!allowCache) {
+        // 严审重做（useCache=false）仍须保留 raw 源码供 checkEsmSyntaxAsync 检查 ESM 语法，仅跳过缓存读写
+        return { raw, cacheKey: null, cached: null };
       }
       const fileSha256 = createHash("sha256").update(raw, "utf8").digest("hex");
       const cacheKey = buildSyntaxCacheKey({ fileSha256, ext, moduleType, toolSig });

@@ -172,6 +172,15 @@ async function handleStageRollback({ args, store, task, human }) {
       });
       const nextDiffAudits = { ...(cur.lastDiffAudits ?? {}) };
       for (const id of stageId === "__task__" ? Object.keys(nextDiffAudits) : affected) delete nextDiffAudits[id];
+      // 同步失效下游阶段的过期快照、气闸补丁与 waveTreeSha，避免重做后下游仍锚定在被丢弃的旧快照上
+      const nextCheckpoints = { ...(cur.stageCheckpoints ?? {}) };
+      for (const id of stageId === "__task__" ? Object.keys(nextCheckpoints) : affected) {
+        if (id !== "__task__" && id !== stageId) delete nextCheckpoints[id];
+      }
+      const nextAirlocks = stageId === "__task__" ? {} : { ...(cur.airlockPatches ?? {}) };
+      if (stageId !== "__task__") {
+        for (const id of affected) delete nextAirlocks[id];
+      }
       const clearCheckpoint = cur.pendingCheckpoint && (stageId === "__task__" || cur.pendingCheckpoint.kind === "completion" || affected.has(cur.pendingCheckpoint.stageId));
       const clearContinuation = cur.continuation && (stageId === "__task__" || affected.has(cur.continuation.stageId));
       const rollbacks = [
@@ -189,6 +198,9 @@ async function handleStageRollback({ args, store, task, human }) {
       const patch = {
         nodeRuns: nextRuns,
         lastDiffAudits: nextDiffAudits,
+        stageCheckpoints: nextCheckpoints,
+        airlockPatches: nextAirlocks,
+        waveTreeSha: null,
         ...(clearCheckpoint ? { pendingCheckpoint: null } : {}),
         ...(clearContinuation ? { continuation: null } : {}),
         rollbackHistory: rollbacks,

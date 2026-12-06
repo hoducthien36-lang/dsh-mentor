@@ -226,19 +226,22 @@ function runGitExec(cwd, args, { env = null, input = null, encoding = "utf8", ti
 }
 
 async function safeUnlinkRetry(filePath) {
+  let lastErr = null;
   for (let i = 0; i < 6; i += 1) {
     try {
       await unlink(filePath);
-      return;
+      return { ok: true };
     } catch (err) {
-      if (err?.code === "ENOENT") return;
+      if (err?.code === "ENOENT") return { ok: true };
+      lastErr = err;
       if (process.platform === "win32" && ["EBUSY", "EPERM", "EACCES"].includes(err?.code)) {
         await sleep(25 * (i + 1));
         continue;
       }
-      return;
+      return { ok: false, code: err?.code ?? null, error: String(err?.message ?? err) };
     }
   }
+  return { ok: false, code: lastErr?.code ?? null, error: String(lastErr?.message ?? lastErr ?? "unlink-failed") };
 }
 
 function safeTaskSlug(taskId) {
@@ -1289,10 +1292,27 @@ export async function rollbackToSnapshot({
     await writeFile(abs, bytes);
     restoredFiles.push(rel);
   }
+  const failedDeletes = [];
   for (const rel of toDelete) {
     const abs = safeTargets.get(rel);
-    await safeUnlinkRetry(abs);
-    deletedFiles.push(rel);
+    const delRes = await safeUnlinkRetry(abs);
+    if (delRes.ok) deletedFiles.push(rel);
+    else failedDeletes.push({ path: rel, error: delRes.error, code: delRes.code });
+  }
+  if (failedDeletes.length > 0) {
+    return {
+      ok: false,
+      dryRun: false,
+      mode: targetSnapshot.mode,
+      targetSnapshotId: targetSnapshot.id,
+      reason: "rollback-delete-failed",
+      message: `回滚未能删除 ${failedDeletes.length} 个新建文件（${failedDeletes.slice(0, 5).map((d) => d.path).join("、")}），磁盘仍残留部分文件`,
+      restoredFiles,
+      deletedFiles,
+      failedDeletes,
+      skippedFiles,
+      totalAffected: restoredFiles.length + deletedFiles.length,
+    };
   }
 
   return {

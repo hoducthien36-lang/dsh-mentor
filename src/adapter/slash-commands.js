@@ -211,8 +211,15 @@ export function createSlashCommandHandler({ store, ctx, cfg, VERSION, runAction 
         ...(v.externalConflicts?.length ? [`⚠ 外部修改冲突：${v.externalConflicts.join("、")}`] : []),
         ...(!v.externalConflicts?.length && v.externalCheckWarning ? [`⚠ ${v.externalCheckWarning}`] : []),
       ];
+      const hardBlocked = Boolean(v.truncated || v.missingBackups?.length);
+      const needsForce = Boolean(v.externalConflicts?.length || v.externalCheckWarning);
+      const dryRunHint = hardBlocked
+        ? "当前不可执行自动回滚。"
+        : needsForce
+          ? "确认覆盖请去掉 --dry-run 并附加 --force。"
+          : "确认执行请去掉 --dry-run。";
       const text = v.dryRun
-        ? `回滚预览（${v.stageId}）：将恢复 ${v.toRestore.length} 个文件、删除 ${v.toDelete.length} 个新建文件${previewWarnings.length ? `；${previewWarnings.join("；")}` : ""}。${v.truncated || v.missingBackups?.length ? "当前不可执行自动回滚。" : "确认执行请去掉 --dry-run。"}`
+        ? `回滚预览（${v.stageId}）：将恢复 ${v.toRestore.length} 个文件、删除 ${v.toDelete.length} 个新建文件${previewWarnings.length ? `；${previewWarnings.join("；")}` : ""}。${dryRunHint}`
         : `已精准回滚阶段 ${v.stageId}：恢复 ${v.restoredFiles.length} 个文件、移除 ${v.deletedFiles.length} 个新建文件（未修改其他文件 mtime）。`;
       return { kind: "success", text, data: v };
     }

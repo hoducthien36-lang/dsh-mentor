@@ -432,7 +432,7 @@ test("AH-10: /mentor rewind defaults allowTaskFallback=false and force=false and
     store: fakeStore,
     ctx: {},
     cfg: { stateDir: "" },
-    VERSION: "2.4.1",
+    VERSION: "2.5.0",
     runAction: async (action, params) => {
       calls.push({ action, params });
       return { ok: false, message: "blocked" };
@@ -857,7 +857,7 @@ test("AH-17: rollback & rewind refuse silent __task__ widening when no stage sta
       store: { shuttingDown: false, forAgent: async () => scoped },
       ctx: {},
       cfg: { stateDir },
-      VERSION: "2.4.1",
+      VERSION: "2.5.0",
       runAction: async () => { throw new Error("must not invoke rollback"); },
     });
     const rwRes = await runCmd({}, "rewind");
@@ -865,7 +865,7 @@ test("AH-17: rollback & rewind refuse silent __task__ widening when no stage sta
     assert.match(rwRes.text, /拒绝静默扩大/u);
 
     // 2) mentor_stage_rollback without stageId and with no active stage refuses silent __task__
-    const admin = createAdminActions({ VERSION: "2.4.1" });
+    const admin = createAdminActions({ VERSION: "2.5.0" });
     await assert.rejects(
       () => admin.tryHandlePreAuthAction("mentor_stage_rollback", {}, { store: scoped, task: taskState, human: true }),
       /拒绝静默回滚整个任务/u,
@@ -938,7 +938,7 @@ test("AH-19: captureWorktreeDiff fails closed on git query errors, /mentor rollb
     store: { shuttingDown: false, forAgent: async () => fakeScoped },
     ctx: {},
     cfg: { stateDir: "" },
-    VERSION: "2.4.1",
+    VERSION: "2.5.0",
     runAction: async (action, params) => {
       calls.push({ action, params });
       return { ok: true, value: { stageId: "s1", dryRun: true, toRestore: [], toDelete: [], externalConflicts: [], truncated: true } };
@@ -958,4 +958,180 @@ test("AH-19: captureWorktreeDiff fails closed on git query errors, /mentor rollb
   assert.match(clientSrc, /rbHardBlocked\s*=\s*Boolean\(rollbackPreview\.truncated\s*\|\|\s*rollbackPreview\.missingBackups\?\.length\)/u);
   assert.match(clientSrc, /rbNeedsForce\s*=\s*Boolean\(rollbackPreview\.externalConflicts\?\.length\s*\|\|\s*rollbackPreview\.externalCheckWarning\)/u);
   assert.match(clientSrc, /不可自动回滚/u);
+});
+
+test("AH-20: monorepo subdir worktree syntax uses repoRoot, useCache=false still checks ESM syntax, invalid workspaceRoot fails closed, and not-run postWave sets failed", async () => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "mentor-ah20-"));
+  try {
+    const pkgDir = path.join(repo, "packages", "app");
+    fs.mkdirSync(pkgDir, { recursive: true });
+    // Broken ESM syntax inside a monorepo subdirectory (.js without "type": "module")
+    fs.writeFileSync(path.join(pkgDir, "broken.js"), "import { x } from './y.js';\nexport const bad = (\n", "utf8");
+
+    // 1) Monorepo subdir post-wave syntax check must resolve repo-root-relative path against repoRoot (not pkgDir!)
+    const settled = [{ stageId: "s1", attempt: 1, sessionId: "w1", ok: true, reason: null, worktree: { branch: "wt-s1", status: "merged" } }];
+    const res = await finalizeWorktreeWavePostChecks({
+      wt: worktreeMod,
+      repoRoot: repo,
+      workspaceRoot: pkgDir,
+      enablePostWaveIntegration: true,
+      settled,
+      worktreeRecords: new Map([["s1", { stageId: "s1", branch: "wt-s1", streamMerged: true }]]),
+      mergeByStage: new Map(),
+      allMergedByStage: new Map([["s1", { stageId: "s1", branch: "wt-s1", status: "merged" }]]),
+      mergedFilesAll: ["packages/app/broken.js"],
+      mergedAirlockOrder: [],
+      deferredStreamBranches: [],
+      runSyntaxCheck: runAutoSyntaxPrechecks,
+    });
+    assert.equal(res.postWaveCheckStatus, "failed");
+    assert.equal(res.postWaveIntegrationFailed, true);
+    assert.equal(settled[0].ok, false);
+
+    // 2) Strict rework (useCache=false) must STILL run ESM syntax check (not skip reading rawJs)
+    const strictEsm = await runAutoSyntaxPrechecks({
+      workspaceRoot: pkgDir,
+      changedFiles: ["broken.js"],
+      useCache: false,
+    });
+    assert.equal(strictEsm.ok, false);
+
+    // 3) Invalid/missing workspaceRoot with non-empty changedFiles must fail closed
+    const badRoot = await runAutoSyntaxPrechecks({
+      workspaceRoot: path.join(repo, "does-not-exist-dir"),
+      changedFiles: ["broken.js"],
+    });
+    assert.equal(badRoot.ok, false);
+
+    // 4) Missing repoRoot & workspaceRoot with merged files sets postWaveIntegrationFailed=true and fails worker
+    const settledNoRoot = [{ stageId: "s1", attempt: 1, sessionId: "w1", ok: true, reason: null, worktree: { branch: "wt-s1", status: "merged" } }];
+    const resNoRoot = await finalizeWorktreeWavePostChecks({
+      wt: worktreeMod,
+      repoRoot: "",
+      workspaceRoot: "",
+      enablePostWaveIntegration: true,
+      settled: settledNoRoot,
+      worktreeRecords: new Map(),
+      mergeByStage: new Map(),
+      allMergedByStage: new Map([["s1", { stageId: "s1", branch: "wt-s1", status: "merged" }]]),
+      mergedFilesAll: ["a.js"],
+      mergedAirlockOrder: [],
+      deferredStreamBranches: [],
+    });
+    assert.equal(resNoRoot.postWaveCheckStatus, "not-run");
+    assert.equal(resNoRoot.postWaveIntegrationFailed, true);
+    assert.equal(settledNoRoot[0].ok, false);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test("AH-21: coverage-ledger rejects empty diff/excerpt payloads, rollback invalidates downstream checkpoints/airlocks/waveTreeSha, and CLI dry-run hints --force", async () => {
+  // 1) coverage-ledger must NOT credit changedFiles when diff === "" or credit parsed.file when excerpt === []
+  const taskCov = {
+    stages: [{ id: "s1", writePaths: ["src/a.js", "src/b.js"] }],
+    lastDiffAudits: { s1: { changedFiles: [{ path: "src/a.js" }, { path: "src/b.js" }] } },
+  };
+  const jobCov = { kind: "stage", stageId: "s1", inlineEligible: false };
+  const emptyDiffStrLedger = buildReviewCoverageLedger(taskCov, jobCov, [
+    { type: "tool/call", data: { callId: "c1", name: "mentor_evidence_read", arguments: { mode: "diff", file: "src/a.js" } } },
+    {
+      type: "tool/result",
+      data: {
+        callId: "c1",
+        isError: false,
+        result: JSON.stringify({
+          ok: true,
+          changedFiles: [{ path: "src/a.js" }, { path: "src/b.js" }],
+          diff: "",
+          truncated: false,
+        }),
+      },
+    },
+  ]);
+  assert.deepEqual(emptyDiffStrLedger.inspectedFiles, []);
+  assert.equal(emptyDiffStrLedger.coveragePct, 0);
+  assert.equal(emptyDiffStrLedger.coverageUnknown, true);
+
+  const emptyExcerptLedger = buildReviewCoverageLedger(taskCov, jobCov, [
+    { type: "tool/call", data: { callId: "c2", name: "mentor_evidence_read", arguments: { file: "src/a.js", startLine: 999 } } },
+    {
+      type: "tool/result",
+      data: {
+        callId: "c2",
+        isError: false,
+        result: JSON.stringify({ file: "src/a.js", boundLinesOnly: true, excerpt: [], nextLine: null }),
+      },
+    },
+  ]);
+  assert.deepEqual(emptyExcerptLedger.inspectedFiles, []);
+  assert.equal(emptyExcerptLedger.coveragePct, 0);
+  assert.equal(emptyExcerptLedger.coverageUnknown, true);
+
+  // 2) handleStageRollback invalidates downstream stageCheckpoints, airlockPatches, and waveTreeSha
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), "mentor-ah21-ws-"));
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "mentor-ah21-st-"));
+  try {
+    fs.writeFileSync(path.join(ws, "a.js"), "export const a = 1;\n", "utf8");
+    const snap = await captureWorkspaceSnapshot({ workspaceRoot: ws, stateDir, taskId: "t_rb", saveBlobs: true });
+    let taskState = {
+      id: "t_rb",
+      phase: "active",
+      revision: 3,
+      planVersion: 1,
+      workspaceRoot: ws,
+      waveTreeSha: "deadbeef1234",
+      stages: [
+        { id: "s1", title: "S1", dependsOn: [] },
+        { id: "s2", title: "S2", dependsOn: ["s1"] },
+      ],
+      nodeRuns: [
+        { stageId: "s1", status: "accepted", attempt: 1 },
+        { stageId: "s2", status: "accepted", attempt: 1 },
+      ],
+      stageCheckpoints: { __task__: snap, s1: snap, s2: { ...snap, id: "stale_s2" } },
+      airlockPatches: { s1: { patch: "p1" }, s2: { patch: "p2" }, s3: { patch: "p3" } },
+      lastDiffAudits: { s1: { currentSnapshot: snap }, s2: { currentSnapshot: snap } },
+    };
+    const scoped = { get: () => taskState, set: (v) => { taskState = v; }, settings: { stateDir } };
+    const admin = createAdminActions({ VERSION: "2.5.0" });
+    const rbRes = await admin.tryHandlePreAuthAction(
+      "mentor_stage_rollback",
+      { stageId: "s1", force: true },
+      { store: scoped, task: taskState, human: true },
+    );
+    assert.equal(rbRes.ok, true);
+    assert.equal(taskState.waveTreeSha, null);
+    assert.ok(taskState.stageCheckpoints.__task__, "__task__ checkpoint must be preserved");
+    assert.ok(taskState.stageCheckpoints.s1, "target stage s1 checkpoint must be preserved");
+    assert.equal(taskState.stageCheckpoints.s2, undefined, "stale downstream s2 checkpoint must be invalidated");
+    assert.equal(taskState.airlockPatches.s1, undefined);
+    assert.equal(taskState.airlockPatches.s2, undefined);
+    assert.ok(taskState.airlockPatches.s3, "unrelated s3 airlock should stay intact");
+  } finally {
+    fs.rmSync(ws, { recursive: true, force: true });
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+
+  // 3) /mentor rollback --dry-run with externalCheckWarning tells user to pass --force
+  const runCmd = createSlashCommandHandler({
+    store: { shuttingDown: false, forAgent: async () => ({ get: () => ({ id: "t1", phase: "active" }) }) },
+    ctx: {},
+    cfg: { stateDir: "" },
+    VERSION: "2.5.0",
+    runAction: async () => ({
+      ok: true,
+      value: {
+        stageId: "s1",
+        dryRun: true,
+        toRestore: ["a.js"],
+        toDelete: [],
+        externalConflicts: [],
+        externalCheckWarning: "缺少可比对的阶段结束快照",
+      },
+    }),
+  });
+  const cliOut = await runCmd({}, "rollback s1 --dry-run");
+  assert.equal(cliOut.kind, "success");
+  assert.match(cliOut.text, /附加 --force/u);
 });

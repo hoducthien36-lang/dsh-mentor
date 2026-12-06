@@ -38,7 +38,7 @@ import {
 test("M0-01: TOOL_NAMES 严格锁定 27 个且 package.json 声明顶层 engines.dsh", async () => {
   assert.equal(TOOL_NAMES.length, 27);
   const pkg = JSON.parse(await readFile(path.resolve(import.meta.dirname, "../package.json"), "utf8"));
-  assert.equal(pkg.version, "2.4.1");
+  assert.equal(pkg.version, "2.5.0");
   assert.ok(pkg.engines?.dsh, "必须声明顶层 engines.dsh 以通过 dsh.so L3 检查");
 });
 

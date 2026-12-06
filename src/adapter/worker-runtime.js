@@ -307,18 +307,19 @@ export async function finalizeWorktreeWavePostChecks({
   let postWaveCheckError = null;
   const POST_WAVE_SYNTAX_CHUNK = 20;
 
-  if (enablePostWaveIntegration !== false && mergedFilesAll.length > 0 && workspaceRoot) {
+  const syntaxRoot = repoRoot || workspaceRoot;
+  if (enablePostWaveIntegration !== false && mergedFilesAll.length > 0 && syntaxRoot) {
     try {
       const uniqueMergedFiles = [...new Set(mergedFilesAll)];
       const aggregatedResults = [];
       let allChunksPassed = true;
       let failedSyntaxResult = null;
 
-      // 按 20 文件分批覆盖全部已合入文件，避免 >20 文件时尾部文件被截断漏检而误判 passed
+      // 按 20 文件分批覆盖全部已合入文件（使用 repoRoot 解析 git diff 仓库根相对路径，兼容 monorepo 子目录）
       for (let offset = 0; offset < uniqueMergedFiles.length; offset += POST_WAVE_SYNTAX_CHUNK) {
         const chunk = uniqueMergedFiles.slice(offset, offset + POST_WAVE_SYNTAX_CHUNK);
         const postWaveSyntax = await runSyntaxCheck({
-          workspaceRoot,
+          workspaceRoot: syntaxRoot,
           changedFiles: chunk,
         });
         if (!postWaveSyntax || typeof postWaveSyntax.ok !== "boolean") {
@@ -454,6 +455,14 @@ export async function finalizeWorktreeWavePostChecks({
       if (!cl.ok && cl.orphanedPath) newlyOrphaned.push(cl.orphanedPath);
       continue;
     }
+    if (rec.preserveWorktree) {
+      const failedItem = settled.find((s) => s.stageId === stageId);
+      if (failedItem) {
+        failedItem.worktree = { ...(failedItem.worktree ?? {}), branch: rec.branch, status: "preserved", preservedPath: rec.worktreePath };
+        onRecordWorker?.(failedItem, "failed");
+      }
+      continue;
+    }
     // 失败/超时/取消的 worker：仅当 worktree 确认零改动时清理，否则完整保留目录与分支防丢数据
     const dirty = await wt.hasWorktreeChanges(rec.worktreePath, rec.waveBaseCommit || rec.baseHead);
     if (!dirty) {
@@ -468,10 +477,15 @@ export async function finalizeWorktreeWavePostChecks({
     }
   }
 
+  const postWaveIntegrationFailed =
+    postWaveCheckStatus === "failed" ||
+    postWaveCheckStatus === "error" ||
+    (enablePostWaveIntegration !== false && mergedFilesAll.length > 0 && postWaveCheckStatus === "not-run");
+
   return {
     postWaveCheckStatus,
     postWaveCheckError,
-    postWaveIntegrationFailed: postWaveCheckStatus === "failed" || postWaveCheckStatus === "error",
+    postWaveIntegrationFailed,
     canDeleteMergedBranches,
     newlyOrphaned,
   };
@@ -911,16 +925,25 @@ export function createWorkerOrchestrator({
         }
         if (activeWorktree) {
           worktreeDiff = await wt.captureWorktreeDiff({ worktreePath: activeWorktree.worktreePath, stageId: item.stageId, attempt });
-          if (!worktreeDiff.ok) throw new Error(worktreeDiff.reason + ":" + (worktreeDiff.detail ?? ""));
+          if (!worktreeDiff.ok) {
+            if (worktreeDiff.preserveWorktree) {
+              worktreeRecords.set(item.stageId, { ...activeWorktree, stageId: item.stageId, attempt, preserveWorktree: true });
+            }
+            throw new Error(worktreeDiff.reason + ":" + (worktreeDiff.detail ?? ""));
+          }
           // v2.1 Gap 4：在隔离 worktree 合并前执行局部语法/批准前置校验，坏代码零污染主工作区
+          // worktreeDiff.changedFiles 为仓库根相对路径，局部语法校验必须以 activeWorktree.worktreePath 为根并按 20 文件分批
           if (worktreeDiff.hasChanges && store.settings?.enableWorkerLocalPrecheck !== false) {
-            const localSyntax = await runAutoSyntaxPrechecks({
-              workspaceRoot: workerRoot,
-              changedFiles: worktreeDiff.changedFiles ?? [],
-            });
-            if (localSyntax && localSyntax.ok === false) {
-              const failedLabels = (localSyntax.results ?? []).filter((r) => !r?.ok).map((r) => r.label || r.command).slice(0, 4).join("、");
-              throw new Error(`worker-local-syntax-failed: ${failedLabels || "worktree 局部语法校验失败"}`);
+            const localFiles = [...new Set(worktreeDiff.changedFiles ?? [])];
+            for (let offset = 0; offset < localFiles.length; offset += 20) {
+              const localSyntax = await runAutoSyntaxPrechecks({
+                workspaceRoot: activeWorktree.worktreePath,
+                changedFiles: localFiles.slice(offset, offset + 20),
+              });
+              if (localSyntax && (localSyntax.ok === false || localSyntax.truncated === true)) {
+                const failedLabels = (localSyntax.results ?? []).filter((r) => !r?.ok).map((r) => r.label || r.command).slice(0, 4).join("、");
+                throw new Error(`worker-local-syntax-failed: ${failedLabels || "worktree 局部语法校验失败"}`);
+              }
             }
             if (Array.isArray(stage?.prechecks) && stage.prechecks.length > 0 && store.settings?.enablePrechecks !== false) {
               const localPre = await runStagePrechecks({
@@ -1155,7 +1178,9 @@ export function createWorkerOrchestrator({
         for (const key of revertedAirlockKeys) delete mergedAirlocks[key];
         store.set({
           ...curAfterWave,
-          ...(!postWaveIntegrationFailed && mergeOutcome.ok && mergeOutcome.postTreeSha ? { waveTreeSha: mergeOutcome.postTreeSha } : {}),
+          ...(postWaveIntegrationFailed
+            ? { waveTreeSha: null }
+            : (mergeOutcome.ok && mergeOutcome.postTreeSha ? { waveTreeSha: mergeOutcome.postTreeSha } : {})),
           ...((Object.keys(newAirlocks).length || revertedAirlockKeys.size) ? { airlockPatches: mergedAirlocks } : {}),
           ...(newlyOrphaned.length ? { orphanedWorktrees: [...new Set([...(curAfterWave.orphanedWorktrees ?? []), ...newlyOrphaned])] } : {}),
         });

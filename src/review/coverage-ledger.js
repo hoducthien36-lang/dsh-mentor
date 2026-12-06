@@ -107,6 +107,7 @@ export function buildReviewCoverageLedger(task, job, events = []) {
     const hasBody = typeof text === "string" && text.trim().length > 0;
     let payloadOk = true;
     let truncated = false;
+    let hasConfirmedContent = false;
     const returnedFiles = [];
     if (hasBody) {
       let parsed = null;
@@ -117,20 +118,45 @@ export function buildReviewCoverageLedger(task, job, events = []) {
       if (parsed) {
         if (parsed.ok === false) payloadOk = false;
         if (parsed.truncated === true) truncated = true;
-        if (typeof parsed.file === "string" && parsed.file.trim()) returnedFiles.push(parsed.file);
-        if (typeof parsed.diff === "string" && parsed.diff.trim()) {
-          returnedFiles.push(...extractDiffHeaderFiles(parsed.diff));
-        } else if (!truncated && Array.isArray(parsed.changedFiles)) {
-          for (const f of parsed.changedFiles) {
-            const p = typeof f === "string" ? f : f?.path;
-            if (typeof p === "string" && p.trim()) returnedFiles.push(p);
+        const hasDiffField = Object.prototype.hasOwnProperty.call(parsed, "diff");
+        const hasExcerptField = Object.prototype.hasOwnProperty.call(parsed, "excerpt");
+        const nonEmptyDiff = typeof parsed.diff === "string" && parsed.diff.trim().length > 0;
+        const nonEmptyExcerpt = Array.isArray(parsed.excerpt)
+          ? parsed.excerpt.length > 0
+          : (typeof parsed.excerpt === "string" && parsed.excerpt.trim().length > 0);
+
+        if (hasDiffField) {
+          // diff/blind-diff 载荷严禁在 diff 为空时回退到 changedFiles 虚报 100% 覆盖
+          if (nonEmptyDiff) {
+            returnedFiles.push(...extractDiffHeaderFiles(parsed.diff));
+            hasConfirmedContent = true;
+          }
+        } else if (hasExcerptField) {
+          if (nonEmptyExcerpt) {
+            if (typeof parsed.file === "string" && parsed.file.trim()) returnedFiles.push(parsed.file);
+            hasConfirmedContent = true;
+          }
+        } else {
+          if (typeof parsed.file === "string" && parsed.file.trim()) {
+            returnedFiles.push(parsed.file);
+            hasConfirmedContent = true;
+          }
+          if (!truncated && Array.isArray(parsed.changedFiles)) {
+            for (const f of parsed.changedFiles) {
+              const p = typeof f === "string" ? f : f?.path;
+              if (typeof p === "string" && p.trim()) {
+                returnedFiles.push(p);
+                hasConfirmedContent = true;
+              }
+            }
           }
         }
       } else {
         returnedFiles.push(...extractDiffHeaderFiles(text));
+        hasConfirmedContent = true;
       }
     }
-    return { isError: isErr, payloadOk, truncated, returnedFiles, hasBody };
+    return { isError: isErr, payloadOk, truncated, returnedFiles, hasBody, hasConfirmedContent };
   };
 
   const resultByCallId = new Map();
@@ -162,15 +188,15 @@ export function buildReviewCoverageLedger(task, job, events = []) {
     if (args?.mode === "diff" || args?.mode === "blind-diff") {
       if (res.returnedFiles.length > 0) {
         for (const f of res.returnedFiles) addInspected(f);
-      } else if (args.file && res.hasBody) {
+      } else if (args.file && res.hasConfirmedContent) {
         addInspected(args.file);
       } else {
-        // diff 回执为空或缺少可确认文件名单时，记为覆盖范围未知，绝不虚报覆盖率
+        // diff 回执为空、diff="" 或缺少可确认文件名单时，记为覆盖范围未知，绝不虚报覆盖率
         unknownCoverageCalls += 1;
       }
     } else if (res.returnedFiles.length > 0) {
       for (const f of res.returnedFiles) addInspected(f);
-    } else if (args?.file && res.hasBody) {
+    } else if (args?.file && res.hasConfirmedContent) {
       addInspected(args.file);
     } else {
       unknownCoverageCalls += 1;

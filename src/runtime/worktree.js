@@ -424,7 +424,7 @@ export async function revertStructuralMerge({ repoRoot, snapshots = [], stageId 
         conflictedFiles.push(snap.rel);
         continue;
       }
-      validated.push({ rel: snap.rel, safeAbs, prevText: snap.prevText });
+      validated.push({ rel: snap.rel, safeAbs, prevText: snap.prevText, liveText });
     }
     if (conflictedFiles.length > 0) {
       return {
@@ -434,15 +434,19 @@ export async function revertStructuralMerge({ repoRoot, snapshots = [], stageId 
         conflictedFiles,
       };
     }
-    const restoredFiles = [];
+    const written = [];
     try {
       for (const item of validated) {
         await writeFile(item.safeAbs, item.prevText, "utf8");
-        restoredFiles.push(item.rel);
+        written.push(item);
       }
-      return { ok: true, stageId, restoredFiles };
+      return { ok: true, stageId, restoredFiles: written.map((w) => w.rel) };
     } catch (err) {
-      return { ok: false, reason: "structural-revert-write-failed", detail: String(err?.message ?? err), restoredFiles };
+      // 中途写盘失败时尽力逆序恢复已改写的文件回 liveText，避免半回滚状态
+      for (const w of [...written].reverse()) {
+        try { await writeFile(w.safeAbs, w.liveText, "utf8"); } catch {}
+      }
+      return { ok: false, reason: "structural-revert-write-failed", detail: String(err?.message ?? err), restoredFiles: [] };
     }
   });
 }

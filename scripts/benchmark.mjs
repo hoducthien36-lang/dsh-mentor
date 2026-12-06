@@ -1,5 +1,5 @@
 /**
- * dsh-mentor v2.4.1 可复跑端到端性能与质量基准测试套件（零外部依赖）
+ * dsh-mentor 可复跑端到端性能与质量基准测试套件（零外部依赖）
  *
  * 用法：
  *   node scripts/benchmark.mjs          # 输出可读基准表 + 回归门槛检查
@@ -15,7 +15,7 @@
  */
 
 import { execFileSync } from "node:child_process";
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
@@ -260,8 +260,9 @@ async function runAll() {
   const failedCorrectness = correctnessEntries.filter(([, ok]) => !ok).map(([name]) => name);
   const allCorrect = failedCorrectness.length === 0;
   const allWithinBudget = results.every((r) => r.ok) && allCorrect;
+  const pkg = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"));
   const report = {
-    version: "2.4.1",
+    version: pkg.version,
     node: process.version,
     platform: process.platform,
     startedAt,
