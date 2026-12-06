@@ -830,15 +830,15 @@
 .mt-btn-link:hover:not(:disabled){background:color-mix(in srgb,var(--mt-apple-blue) 20%,transparent);border-color:color-mix(in srgb,var(--mt-apple-blue) 55%,transparent)}
 
 /* Apple Freeform / MindNode Organic Mind-Map Canvas */
-.mt-mm-shell{display:flex;flex-direction:column;gap:0;border:1px solid var(--mt-line);border-radius:12px;overflow:hidden;background:color-mix(in srgb,var(--mt-ink) 2.2%,transparent);box-shadow:inset 0 1px 0 var(--mt-glass-hi)}
-.mt-mm-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 10px;border-bottom:1px solid var(--mt-line);background:color-mix(in srgb,var(--mt-ink) 3%,transparent);font-size:11px;color:var(--mt-ink3)}
+.mt-mm-shell{display:flex;flex-direction:column;gap:0;min-width:0;max-width:100%;border:1px solid var(--mt-line);border-radius:12px;overflow:hidden;background:color-mix(in srgb,var(--mt-ink) 2.2%,transparent);box-shadow:inset 0 1px 0 var(--mt-glass-hi)}
+.mt-mm-bar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px 8px;padding:6px 10px;border-bottom:1px solid var(--mt-line);background:color-mix(in srgb,var(--mt-ink) 3%,transparent);font-size:11px;color:var(--mt-ink3)}
 .mt-mm-legend{display:inline-flex;align-items:center;gap:9px;min-width:0;overflow:hidden;white-space:nowrap}
 .mt-mm-legend-item{display:inline-flex;align-items:center;gap:4px}
 .mt-mm-legend-dot{width:6.5px;height:6.5px;border-radius:50%;flex:none;background:var(--mt-ink3)}
 .mt-mm-legend-dot[data-tone=ok]{background:var(--mt-apple-green);box-shadow:0 0 0 2.5px color-mix(in srgb,var(--mt-apple-green) 22%,transparent)}
 .mt-mm-legend-dot[data-tone=live]{background:var(--mt-apple-blue);box-shadow:0 0 0 2.5px color-mix(in srgb,var(--mt-apple-blue) 22%,transparent)}
 .mt-mm-legend-dot[data-tone=warn]{background:var(--mt-apple-orange);box-shadow:0 0 0 2.5px color-mix(in srgb,var(--mt-apple-orange) 22%,transparent)}
-.mt-mm-tools{display:inline-flex;align-items:center;gap:3px;flex:none;padding:2px;border-radius:999px;background:color-mix(in srgb,var(--mt-ink) 4.5%,transparent)}
+.mt-mm-tools{display:inline-flex;flex-wrap:wrap;align-items:center;gap:3px;flex:0 1 auto;max-width:100%;padding:2px;border-radius:999px;background:color-mix(in srgb,var(--mt-ink) 4.5%,transparent)}
 .mt-mm-tool{height:20px;min-width:20px;padding:0 7px;border:0;border-radius:999px;background:transparent;font-size:11px;font-weight:500;color:var(--mt-ink2);transition:background-color 140ms var(--mt-ease),color 140ms var(--mt-ease),box-shadow 140ms var(--mt-ease)}
 .mt-mm-tool:hover{color:var(--mt-ink);background:var(--mt-hover)}
 .mt-mm-tool.active{color:var(--mt-apple-blue);background:var(--mt-glass-surface);box-shadow:inset 0 1px 0 var(--mt-glass-hi),0 1px 2px rgba(0,0,0,.12);font-weight:600}

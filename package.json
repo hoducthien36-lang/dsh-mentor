@@ -72,6 +72,7 @@
     "test": "node --test --test-force-exit test/",
     "check": "node scripts/check-syntax.mjs && node scripts/build-client.mjs --check",
     "build:client": "node scripts/build-client.mjs",
-    "check:client": "node scripts/build-client.mjs --check"
+    "check:client": "node scripts/build-client.mjs --check",
+    "benchmark": "node scripts/benchmark.mjs"
   }
 }

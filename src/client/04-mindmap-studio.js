@@ -421,7 +421,7 @@
     if (!layout.root) return null;
 
     const autoZoom = viewWidth > 40 && layout.width > (viewWidth - 20)
-      ? Math.max(0.58, Math.min(1, Math.floor(((viewWidth - 22) / layout.width) * 100) / 100))
+      ? Math.max(0.45, Math.min(1, Math.floor(((viewWidth - 22) / layout.width) * 100) / 100))
       : 1;
     const zoom = manualZoom === null ? autoZoom : manualZoom;
     const lod = mindMapSemanticLod(zoom);
