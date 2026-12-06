@@ -202,12 +202,15 @@ function runDirectExec(cwd, spec, timeoutMs) {
       env: scrubbedMutationEnv(),
     }, (error, stdout, stderr) => {
       const timedOut = Boolean(error && (error.killed || error.signal === "SIGTERM" || error.code === "ETIMEDOUT"));
+      const spawnError = Boolean(error && !timedOut && (typeof error.code === "string" || (typeof error.code !== "number" && !error.signal)));
       resolve({
         ok: !error,
         timedOut,
-        exitCode: error ? (typeof error.code === "number" ? error.code : 1) : 0,
+        spawnError,
+        errorCode: error?.code ?? null,
+        exitCode: error ? (typeof error.code === "number" ? error.code : null) : 0,
         durationMs: Date.now() - t0,
-        tail: String(stderr || stdout || "").slice(-300),
+        tail: String(stderr || stdout || error?.message || "").slice(-300),
       });
     });
   });
@@ -503,11 +506,22 @@ export async function runDiffScopedMutationTest({
           : "生成了变异体但全部因路径安全或行不匹配被跳过，未得出有效变异得分。",
       };
     }
-    const mutationScore = (killed + timedOut) / evaluated;
+    const decisive = killed + survived;
+    const inconclusive = decisive === 0 && timedOut > 0;
+    const mutationScore = inconclusive ? null : killed / evaluated;
     const survivors = results.filter((r) => r.status === "survived");
+    const status = inconclusive
+      ? "inconclusive-timeout"
+      : survivors.length > 0
+        ? "survivors-found"
+        : timedOut > 0
+          ? "partial-timeout"
+          : "all-killed";
 
     return {
-      ok: true,
+      ok: !inconclusive,
+      status,
+      inconclusive,
       total: evaluated,
       killed,
       survived,
@@ -517,11 +531,13 @@ export async function runDiffScopedMutationTest({
       durationMs: Date.now() - t0,
       mutants: results,
       survivors,
-      summary: evaluated === 0
-        ? "未执行有效变异体。"
-        : survivors.length === 0
+      summary: inconclusive
+        ? `⚠ 变异测试未确定：全部 ${timedOut}/${evaluated} 个变异体超时（0/${evaluated} 断言检出），无法认定全杀。`
+        : survivors.length === 0 && timedOut === 0
           ? `Diff 变异测试全杀（${killed}/${evaluated} killed，得分 ${Math.round(mutationScore * 100)}%）。`
-          : `⚠ 发现 ${survivors.length}/${evaluated} 个变异体存活（得分 ${Math.round(mutationScore * 100)}%），对应改动行可能存在断言空洞！`,
+          : survivors.length === 0
+            ? `Diff 变异测试部分未确定：${killed}/${evaluated} 断言检出、${timedOut} 超时、0 存活（断言检出率 ${Math.round(mutationScore * 100)}%）。`
+            : `⚠ 发现 ${survivors.length}/${evaluated} 个变异体存活（断言检出 ${killed}、超时 ${timedOut}，断言检出率 ${Math.round(mutationScore * 100)}%），对应改动行可能存在断言空洞！`,
     };
   } finally {
     await rm(shadowDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 40 });
@@ -651,8 +667,32 @@ export async function verifyFailToPass({
       await writeFile(dst, buf);
     }
 
-    // 3) 在「旧基线代码 + 新测试」上跑测试：应该 FAIL 才算有效 F2P！
+    // 3) 在「旧基线代码 + 新测试」上跑测试：必须因断言失败退出才算有效 F2P；超时或进程启动错误一律判为未确定
     const beforeRes = await execTest(shadowReal);
+    if (beforeRes?.timedOut === true) {
+      return {
+        ok: false,
+        status: "baseline-timeout",
+        verifiedF2P: false,
+        vacuous: false,
+        inconclusive: true,
+        touchedTestFiles,
+        touchedProdFiles,
+        summary: "⚠ Fail-to-Pass 未确定：旧基线测试执行超时，不能据此认定新测试复现了缺陷。",
+      };
+    }
+    if (beforeRes?.spawnError === true || (!beforeRes?.ok && beforeRes?.exitCode === null)) {
+      return {
+        ok: false,
+        status: "baseline-env-error",
+        verifiedF2P: false,
+        vacuous: false,
+        inconclusive: true,
+        touchedTestFiles,
+        touchedProdFiles,
+        summary: `⚠ Fail-to-Pass 未确定：旧基线测试进程启动或环境异常（${beforeRes?.errorCode || "no-exit-code"}），不能认定复现缺陷。`,
+      };
+    }
     const passedOnBaseline = Boolean(beforeRes?.ok);
     return {
       ok: true,

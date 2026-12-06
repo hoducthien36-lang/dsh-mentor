@@ -9,7 +9,7 @@ import { ERR, MentorError } from "../errors.js";
 import { readEvidenceText } from "../review/evidence-reader.js";
 import {
   runStagePrechecks,
-  runAutoSyntaxPrechecks,
+  runAutoSyntaxPrechecksAll,
   runScopedChangedTestPrechecks,
   DEFAULT_PRECHECK_TIMEOUT_MS,
 } from "../runtime/prechecks.js";
@@ -31,6 +31,23 @@ const ANY_CODE_EXT_RE = /\.(?:[cm]?[jt]sx?|py|go|rs|java|kt|cs|rb|php|sh|bash|ps
 
 function relPathOf(entry) {
   return (typeof entry === "string" ? entry : entry?.path ?? "").replace(/\\/gu, "/");
+}
+
+/** 统一收集阶段全部显式前置检查（全局 stagePrechecks + 阶段 prechecks + 关联验收项 verifyCmd）。 */
+export function collectStagePrechecks(task, stageDef, settings = null) {
+  if (!task || !stageDef) return [];
+  const criterionVerifyPrechecks = (task.criteria ?? [])
+    .filter((c) => c && (stageDef.criterionIds ?? []).includes(c.id) && typeof c.verifyCmd === "string" && c.verifyCmd.trim())
+    .map((c) => ({
+      id: `verify_${c.id}`,
+      label: `criterion ${c.id}: ${c.verifyCmd.trim().slice(0, 48)}`,
+      command: c.verifyCmd.trim(),
+    }));
+  return [
+    ...(settings?.stagePrechecks ?? []),
+    ...(Array.isArray(stageDef.prechecks) ? stageDef.prechecks : []),
+    ...criterionVerifyPrechecks,
+  ];
 }
 
 /** 阶段上报前置门禁（Diff 审计 → 确定性防作弊/架构拦截 → Shell & 多语言自动语法硬检查）。 */
@@ -164,6 +181,11 @@ export async function runStagePreGate({ store, task, args, human, cfg }) {
               );
             }
           }
+          if (diffRes.incomplete === true || diffRes.truncated === true || diffRes.hasUnhashedFiles === true) {
+            result.preGateError = `diff-audit-incomplete:${diffRes.truncated ? "truncated" : diffRes.hasUnhashedFiles ? "unhashed-large-files" : "unreadable"}`;
+          }
+        } else {
+          result.preGateError = `diff-audit-failed:${diffRes.reason || "unknown"}`;
         }
       } catch (err) {
         if (err instanceof MentorError) throw err;
@@ -175,18 +197,7 @@ export async function runStagePreGate({ store, task, args, human, cfg }) {
 
   // 2) 显式前置硬检查（含 criterion.verifyCmd，CAS 缓存）+ 多语言只读安全语法检查
   if (store.settings?.enablePrechecks !== false && stageDef && planMatches) {
-    const criterionVerifyPrechecks = (task.criteria ?? [])
-      .filter((c) => c && (stageDef.criterionIds ?? []).includes(c.id) && typeof c.verifyCmd === "string" && c.verifyCmd.trim())
-      .map((c) => ({
-        id: `verify_${c.id}`,
-        label: `criterion ${c.id}: ${c.verifyCmd.trim().slice(0, 48)}`,
-        command: c.verifyCmd.trim(),
-      }));
-    const prechecks = [
-      ...(store.settings?.stagePrechecks ?? []),
-      ...(Array.isArray(stageDef.prechecks) ? stageDef.prechecks : []),
-      ...criterionVerifyPrechecks,
-    ];
+    const prechecks = collectStagePrechecks(task, stageDef, store.settings);
     const wsDigest = result.hostDiffResult?.currentSnapshot?.treeSha || result.hostDiffResult?.currentSnapshot?.manifestDigest || null;
     const allowPrecheckCache = !(task.rigor?.tier === RIGOR_TIERS.STRICT && reportAttempt >= 2);
     if (prechecks.length > 0) {
@@ -202,13 +213,13 @@ export async function runStagePreGate({ store, task, args, human, cfg }) {
     }
     const syntaxTargets = result.hostDiffResult?.allChangedFiles ?? result.hostDiffResult?.audit?.changedFiles ?? [];
     if (store.settings?.enableAutoSyntaxPrecheck !== false && syntaxTargets.length > 0 && (!result.precheckResult || result.precheckResult.ok)) {
-      const autoRes = await runAutoSyntaxPrechecks({
+      const autoRes = await runAutoSyntaxPrechecksAll({
         workspaceRoot: task.workspaceRoot,
         changedFiles: syntaxTargets,
         timeoutMs: Math.min(store.settings?.precheckTimeoutMs ?? DEFAULT_PRECHECK_TIMEOUT_MS, 15_000),
         useCache: allowPrecheckCache,
       });
-      if (autoRes.total > 0) {
+      if (autoRes.total > 0 || !autoRes.ok) {
         result.precheckResult = result.precheckResult
           ? {
               ok: result.precheckResult.ok && autoRes.ok,

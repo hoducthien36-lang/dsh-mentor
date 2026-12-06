@@ -73,7 +73,7 @@ export function validateCliTestSpec(file, args) {
   return { ok: true, spec: { file: bin === "node" ? process.execPath : bin, args: cleanArgs } };
 }
 
-async function readSafeCliJsonFile(rawPathStr, rootDir, extraAllowedDir = null) {
+async function readSafeCliJsonFile(rawPathStr, rootDir, extraAllowedDir = null, { maxBytes = MAX_CLI_IMPORT_BYTES } = {}) {
   const cleaned = String(rawPathStr ?? "").trim().replace(/^["']|["']$/gu, "");
   if (!cleaned) return { ok: false, error: "文件路径为空" };
   const targetPath = path.isAbsolute(cleaned) ? path.resolve(cleaned) : path.resolve(rootDir, cleaned);
@@ -102,8 +102,8 @@ async function readSafeCliJsonFile(rawPathStr, rootDir, extraAllowedDir = null) 
   try {
     const st = await fh.stat();
     if (!st.isFile()) return { ok: false, error: "目标路径不是普通文件" };
-    if (st.size > MAX_CLI_IMPORT_BYTES) {
-      return { ok: false, error: `文件过大（${st.size}B > ${MAX_CLI_IMPORT_BYTES}B 上限），已拒绝读取` };
+    if (st.size > maxBytes) {
+      return { ok: false, error: `文件过大（${st.size}B > ${maxBytes}B 上限），已拒绝读取` };
     }
     const text = await fh.readFile("utf8");
     return { ok: true, data: JSON.parse(text), realPath: realTarget };
@@ -206,12 +206,14 @@ export function createSlashCommandHandler({ store, ctx, cfg, VERSION, runAction 
       if (!r.ok) return { kind: "error", text: r.message, data: r };
       const v = r.value;
       const previewWarnings = [
-        ...(v.truncated ? ["⛔ 快照已截断，禁止自动回滚"] : []),
+        ...(v.truncated ? ["⛔ 快照已截断，禁止自动回滚"] : v.incomplete ? ["⛔ 快照存在不可读目录或文件，禁止自动回滚"] : []),
+        ...(v.siblingConflicts?.length ? [`⛔ 涉及并行兄弟阶段产物：${v.siblingConflicts.slice(0, 5).join("、")}`] : []),
+        ...(v.oversizedBackups?.length ? [`⛔ 超大 Git 对象（>64 MiB）：${v.oversizedBackups.slice(0, 5).map((x) => x.path || x).join("、")}`] : []),
         ...(v.missingBackups?.length ? [`⛔ 缺少备份文件：${v.missingBackups.slice(0, 5).join("、")}`] : []),
         ...(v.externalConflicts?.length ? [`⚠ 外部修改冲突：${v.externalConflicts.join("、")}`] : []),
         ...(!v.externalConflicts?.length && v.externalCheckWarning ? [`⚠ ${v.externalCheckWarning}`] : []),
       ];
-      const hardBlocked = Boolean(v.truncated || v.missingBackups?.length);
+      const hardBlocked = Boolean(v.truncated || v.incomplete || v.siblingConflicts?.length || v.oversizedBackups?.length || v.missingBackups?.length);
       const needsForce = Boolean(v.externalConflicts?.length || v.externalCheckWarning);
       const dryRunHint = hardBlocked
         ? "当前不可执行自动回滚。"
@@ -296,30 +298,45 @@ export function createSlashCommandHandler({ store, ctx, cfg, VERSION, runAction 
     if (lowVerb === "passport") {
       const scoped = await store.forAgent(agent);
       const sub = (verbRest[0] || "export").toLowerCase();
-      const { exportTaskPassport, verifyTaskPassport, importTaskPassport } = await import("../runtime/task-passport.js");
+      const { exportTaskPassport, verifyTaskPassport, importTaskPassport, MAX_PASSPORT_FILE_BYTES } = await import("../runtime/task-passport.js");
       if (sub === "export") {
         const cur = scoped.get();
         if (!cur) return { kind: "error", text: "当前会话没有可导出护照的任务。" };
         const exp = await exportTaskPassport({ task: cur, stateDir: cfg.stateDir ?? "" });
-        return exp.ok
-          ? { kind: "success", text: `已导出任务护照（${exp.integrityDigest.slice(0, 12)}）${exp.file ? `：${exp.file}` : "（未配置 stateDir，仅返回数据）"}，覆盖 ${exp.evidenceCount} 个证据文件指纹。`, data: exp }
-          : { kind: "error", text: exp.message || "导出护照失败", data: exp };
+        if (!exp.ok) return { kind: "error", text: exp.message || "导出护照失败", data: exp };
+        const extra = [
+          ...(exp.preExportDriftedFiles?.length ? [`⚠ 导出前检测到 ${exp.preExportDriftedFiles.length} 个已验收证据文件已改动`] : []),
+          ...(exp.compacted ? ["已自动压缩冗长历史以适配 4MB 导入上限"] : []),
+          ...(exp.overImportLimit ? [`⚠ 护照体积仍超过 4MB 上限（${exp.byteSize}B），直接回导会被拒绝`] : []),
+        ];
+        return {
+          kind: "success",
+          text: `已导出任务护照（${exp.integrityDigest.slice(0, 12)}）${exp.file ? `：${exp.file}` : "（未配置 stateDir，仅返回数据）"}，覆盖 ${exp.evidenceCount} 个证据文件指纹${extra.length ? `；${extra.join("；")}` : ""}。`,
+          data: exp,
+        };
       }
       if (sub === "verify" || sub === "import") {
         const force = verbRest.includes("--force");
+        const replaceActive = verbRest.includes("--replace");
         const file = verbRest.slice(1).filter((t) => !t.startsWith("--")).join(" ").trim();
-        if (!file) return { kind: "error", text: `用法：/mentor passport ${sub} <passport.json>${sub === "import" ? " [--force]" : ""}` };
+        if (!file) return { kind: "error", text: `用法：/mentor passport ${sub} <passport.json>${sub === "import" ? " [--force] [--replace]" : ""}` };
         try {
-          const root = scoped.get()?.workspaceRoot || agent?.session?.header?.cwd || process.cwd();
-          const loaded = await readSafeCliJsonFile(file, root, cfg.stateDir ? path.join(cfg.stateDir, "passports") : null);
+          const sessionRoot = scoped.get()?.workspaceRoot || agent?.session?.header?.cwd || null;
+          const root = sessionRoot || process.cwd();
+          const loaded = await readSafeCliJsonFile(
+            file,
+            root,
+            cfg.stateDir ? path.join(cfg.stateDir, "passports") : null,
+            { maxBytes: MAX_PASSPORT_FILE_BYTES },
+          );
           if (!loaded.ok) return { kind: "error", text: `读取任务护照失败：${loaded.error}` };
           const passport = loaded.data;
           if (sub === "verify") {
-            const v = await verifyTaskPassport({ passport, stateDir: cfg.stateDir ?? "" });
-            return { kind: v.ok ? "success" : "error", text: v.summary || v.message || "校验完成", data: v };
+            const v = await verifyTaskPassport({ passport, workspaceRoot: sessionRoot, stateDir: cfg.stateDir ?? "" });
+            const rootNote = v.workspaceRoot ? `（核对目录：${v.workspaceRoot}）` : "";
+            return { kind: v.ok ? "success" : "error", text: `${v.summary || v.message || "校验完成"}${rootNote}`, data: v };
           }
           const sid = agent?.session?.id;
-          const sessionRoot = scoped.get()?.workspaceRoot || agent?.session?.header?.cwd || null;
           const imp = await importTaskPassport({
             passport,
             targetStore: scoped,
@@ -327,19 +344,21 @@ export function createSlashCommandHandler({ store, ctx, cfg, VERSION, runAction 
             workspaceRoot: sessionRoot,
             stateDir: cfg.stateDir ?? "",
             force,
+            replaceActive,
+            archiveExisting: (st) => store.archiveBeforeReplace?.(st),
             cancelExistingRuntime: async (st, tid, reason) => {
               await cancelMentorRuntime(st, tid, reason);
               recoverInterrupted(st, "任务已被护照导入替换");
             },
           });
           return imp.ok
-            ? { kind: "success", text: `已安全导入任务护照 ${imp.taskId}（generation=${imp.ownershipGeneration}）${imp.reopenedStages.length ? `；因证据漂移重开阶段：${imp.reopenedStages.join("、")}` : ""}。`, data: imp }
+            ? { kind: "success", text: `已安全导入任务护照 ${imp.taskId}（generation=${imp.ownershipGeneration}）${imp.reopenedStages.length ? `；因证据漂移重开阶段：${imp.reopenedStages.join("、")}` : ""}${imp.interruptedStages?.length ? `；已将中断阶段转为返工：${imp.interruptedStages.join("、")}` : ""}。`, data: imp }
             : { kind: "error", text: imp.message || "导入护照失败", data: imp };
         } catch (err) {
           return { kind: "error", text: `读取任务护照失败：${String(err?.message ?? err)}` };
         }
       }
-      return { kind: "error", text: "用法：/mentor passport <export|verify <file>|import <file> [--force]>" };
+      return { kind: "error", text: "用法：/mentor passport <export|verify <file>|import <file> [--force] [--replace]>" };
     }
     if (lowVerb === "mutate" || lowVerb === "f2p") {
       const isMutate = lowVerb === "mutate";

@@ -220,19 +220,62 @@ export function structuralMergeImports(baseStr, oursStr, theirsStr) {
     return { ok: false, reason: "removed-import-with-body-change", mergedText: null };
   }
 
+  const isSideEffectImport = (line) => /^\s*import\s+["'`][^"'`]+["'`]\s*;?\s*$/u.test(line);
+  const sameSeq = (a, c) => a.length === c.length && a.every((v, idx) => v === c[idx]);
+  const oursImportsUnchanged = sameSeq(o.imports, b.imports);
+  const theirsImportsUnchanged = sameSeq(t.imports, b.imports);
+
   const mergedImports = [];
-  const seen = new Set();
-  const seenBindings = new Set();
-  for (const line of [...o.imports, ...t.imports]) {
-    if (seen.has(line)) continue;
-    if (removedByOurs.has(line) || removedByTheirs.has(line)) continue;
-    const bindings = extractImportedBindings(line);
-    if (bindings.some((name) => seenBindings.has(name))) {
-      return { ok: false, reason: "duplicate-import-binding", mergedText: null };
+  if (oursImportsUnchanged && theirsImportsUnchanged) {
+    mergedImports.push(...b.imports);
+  } else if (oursImportsUnchanged) {
+    // 仅 theirs 改动 import：原样保留 theirs 顺序（含前置副作用 import）
+    mergedImports.push(...t.imports);
+  } else if (theirsImportsUnchanged) {
+    // 仅 ours 改动 import：原样保留 ours 顺序
+    mergedImports.push(...o.imports);
+  } else {
+    // 两侧都改了 import：检查是否涉及顺序敏感操作（重排基线 import、副作用 import、或在已有基线 import 之前插入新 import）
+    const retainedBase = b.imports.filter((line) => !removedByOurs.has(line) && !removedByTheirs.has(line));
+    const retainedInOurs = o.imports.filter((line) => retainedBase.includes(line));
+    const retainedInTheirs = t.imports.filter((line) => retainedBase.includes(line));
+    if (!sameSeq(retainedInOurs, retainedBase) || !sameSeq(retainedInTheirs, retainedBase)) {
+      return { ok: false, reason: "import-order-conflict", mergedText: null };
     }
-    for (const name of bindings) seenBindings.add(name);
-    seen.add(line);
-    mergedImports.push(line);
+    const addedByOurs = o.imports.filter((line) => !baseSet.has(line));
+    const addedByTheirs = t.imports.filter((line) => !baseSet.has(line));
+    const hasSideEffectChange = [...addedByOurs, ...addedByTheirs, ...removedByOurs, ...removedByTheirs].some(isSideEffectImport);
+    if (hasSideEffectChange) {
+      return { ok: false, reason: "import-order-conflict", mergedText: null };
+    }
+    // 检查任一侧是否在最后一个保留基线 import 之前插入了新 import（非尾部追加可能依赖初始化顺序）
+    const hasNonAppendInsert = (seq) => {
+      let lastBaseIdx = -1;
+      for (let i = 0; i < seq.length; i += 1) {
+        if (baseSet.has(seq[i])) lastBaseIdx = i;
+      }
+      if (lastBaseIdx < 0) return false;
+      for (let i = 0; i < lastBaseIdx; i += 1) {
+        if (!baseSet.has(seq[i])) return true;
+      }
+      return false;
+    };
+    if (hasNonAppendInsert(o.imports) || hasNonAppendInsert(t.imports)) {
+      return { ok: false, reason: "import-order-conflict", mergedText: null };
+    }
+    const seen = new Set();
+    const seenBindings = new Set();
+    for (const line of [...o.imports, ...t.imports]) {
+      if (seen.has(line)) continue;
+      if (removedByOurs.has(line) || removedByTheirs.has(line)) continue;
+      const bindings = extractImportedBindings(line);
+      if (bindings.some((name) => seenBindings.has(name))) {
+        return { ok: false, reason: "duplicate-import-binding", mergedText: null };
+      }
+      for (const name of bindings) seenBindings.add(name);
+      seen.add(line);
+      mergedImports.push(line);
+    }
   }
   const prologuePrefix = mergedPrologue ? mergedPrologue + "\n\n" : "";
   const importPrefix = mergedImports.length ? mergedImports.join("\n") + "\n\n" : "";

@@ -28,7 +28,7 @@ import { serializeFileOp, atomicWriteJson } from "./atomic-json.js";
 import { canonicalJson } from "../common.js";
 
 export const PASSPORT_SCHEMA_VERSION = "dsh-mentor-passport/1.0";
-const MAX_PASSPORT_FILE_BYTES = 4 * 1024 * 1024;
+export const MAX_PASSPORT_FILE_BYTES = 4 * 1024 * 1024;
 const HMAC_KEY_FILE = ".passport-hmac.key";
 
 function sha256Hex(input) {
@@ -136,19 +136,33 @@ export async function exportTaskPassport({
     const snap = await captureWorkspaceSnapshot({ workspaceRoot: root, stateDir, taskId: task.id });
     if (snap.ok) {
       workspaceFingerprint = {
+        ok: true,
         mode: snap.mode,
         id: snap.id,
         treeSha: snap.treeSha ?? null,
         manifestDigest: snap.manifestDigest ?? null,
         baseHead: snap.baseHead ?? null,
         fileCount: snap.fileCount ?? null,
+        incomplete: Boolean(snap.incomplete),
+        truncated: Boolean(snap.truncated),
+        hasUnhashedFiles: Boolean(snap.hasUnhashedFiles),
         at: snap.at,
+      };
+    } else {
+      workspaceFingerprint = {
+        ok: false,
+        id: null,
+        reason: snap.reason || "snapshot-capture-failed",
+        at: Date.now(),
       };
     }
   }
 
-  // 收集各阶段引用过的证据文件并做实时 SHA-256 指纹（兼容 textSha256 与 sha256）
+  // 收集各阶段引用过的证据文件：严格以报告绑定的验收指纹（textSha256/sha256）为准，
+  // 同时单独采样导出时磁盘指纹（exportedEvidenceFingerprints），若验收后、导出前已被修改立即标记预导出漂移。
   const evidenceMap = {};
+  const exportedEvidenceMap = {};
+  const preExportDriftedFiles = [];
   const fileStages = {};
   for (const run of Array.isArray(task.nodeRuns) ? task.nodeRuns : []) {
     if (!run?.stageId) continue;
@@ -160,18 +174,104 @@ export async function exportTaskPassport({
         if (!norm || norm.startsWith("/") || norm.includes("..")) continue;
         if (!fileStages[norm]) fileStages[norm] = [];
         if (!fileStages[norm].includes(run.stageId)) fileStages[norm].push(run.stageId);
-        if (evidenceMap[norm] === undefined) {
-          const liveHash = root ? await hashWorkspaceFileSafe(root, norm) : null;
-          evidenceMap[norm] = liveHash ?? ef.textSha256 ?? ef.sha256 ?? null;
+        const acceptedHash = ef.textSha256 ?? ef.sha256 ?? null;
+        if (acceptedHash) {
+          // 同一文件多次上报时以后续更新报告的绑定指纹为准
+          evidenceMap[norm] = acceptedHash;
+        } else if (evidenceMap[norm] === undefined) {
+          evidenceMap[norm] = null;
         }
       }
     }
   }
+  for (const norm of Object.keys(evidenceMap)) {
+    const liveHash = root ? await hashWorkspaceFileSafe(root, norm) : null;
+    exportedEvidenceMap[norm] = liveHash;
+    const acceptedHash = evidenceMap[norm];
+    if (acceptedHash) {
+      if (liveHash !== acceptedHash) {
+        preExportDriftedFiles.push({
+          file: norm,
+          reason: liveHash === null ? "missing-or-unreadable" : "modified-before-export",
+          acceptedHash: String(acceptedHash).slice(0, 12),
+          exportedHash: liveHash ? liveHash.slice(0, 12) : null,
+          stages: [...(fileStages[norm] ?? [])],
+        });
+      }
+    } else if (liveHash) {
+      evidenceMap[norm] = liveHash;
+    }
+  }
 
-  const sanitizedTask = redactSecrets({
+  const compactSanitizedTask = (obj) => {
+    const copy = structuredClone(obj);
+    if (Array.isArray(copy.nodeRuns)) {
+      copy.nodeRuns = copy.nodeRuns.map((run) => {
+        if (!run || !Array.isArray(run.reports)) return run;
+        const lastIdx = run.reports.length - 1;
+        return {
+          ...run,
+          reports: run.reports.map((rep, idx) => {
+            if (!rep || typeof rep !== "object") return rep;
+            const maxLen = idx === lastIdx ? 4000 : 800;
+            return {
+              ...rep,
+              ...(typeof rep.evidence === "string" && rep.evidence.length > maxLen
+                ? { evidence: `${rep.evidence.slice(0, maxLen)}\n…[passport compacted]` }
+                : {}),
+              ...(typeof rep.summary === "string" && rep.summary.length > maxLen
+                ? { summary: `${rep.summary.slice(0, maxLen)}…[passport compacted]` }
+                : {}),
+            };
+          }),
+        };
+      });
+    }
+    if (Array.isArray(copy.reviews)) {
+      copy.reviews = copy.reviews.map((rev) => {
+        if (!rev || typeof rev !== "object") return rev;
+        return {
+          ...rev,
+          ...(typeof rev.summary === "string" && rev.summary.length > 2000
+            ? { summary: `${rev.summary.slice(0, 2000)}…[passport compacted]` }
+            : {}),
+          ...(Array.isArray(rev.checks)
+            ? {
+                checks: rev.checks.map((c) =>
+                  c && typeof c.evidence === "string" && c.evidence.length > 800
+                    ? { ...c, evidence: `${c.evidence.slice(0, 800)}…[passport compacted]` }
+                    : c),
+              }
+            : {}),
+        };
+      });
+    }
+    if (copy.lastDiffAudits && typeof copy.lastDiffAudits === "object") {
+      for (const audit of Object.values(copy.lastDiffAudits)) {
+        if (audit?.tamperScan && typeof audit.tamperScan.unifiedDiffExcerpt === "string") {
+          audit.tamperScan.unifiedDiffExcerpt = audit.tamperScan.unifiedDiffExcerpt.slice(0, 512);
+        }
+      }
+    }
+    if (copy.lastPrechecks && typeof copy.lastPrechecks === "object") {
+      for (const pre of Object.values(copy.lastPrechecks)) {
+        if (Array.isArray(pre?.results)) {
+          pre.results = pre.results.map((item) =>
+            item && typeof item === "object"
+              ? { ...item, stdoutTail: String(item.stdoutTail ?? "").slice(-200), stderrTail: String(item.stderrTail ?? "").slice(-200) }
+              : item);
+        }
+      }
+    }
+    return copy;
+  };
+
+  let sanitizedTask = redactSecrets({
     id: task.id,
     objective: task.objective,
     phase: task.phase,
+    ...(task.prePausePhase ? { prePausePhase: task.prePausePhase } : {}),
+    ...(task.pauseReason ? { pauseReason: task.pauseReason } : {}),
     enabled: task.enabled !== false,
     planVersion: task.planVersion ?? 0,
     approvedPlanVersion: task.approvedPlanVersion ?? null,
@@ -196,21 +296,41 @@ export async function exportTaskPassport({
     updatedAt: task.updatedAt ?? Date.now(),
   });
 
-  const payload = {
-    schemaVersion: PASSPORT_SCHEMA_VERSION,
-    exportedAt: Date.now(),
-    taskId: task.id,
-    workspaceRoot: root,
-    workspaceFingerprint,
-    evidenceFingerprints: evidenceMap,
-    evidenceStages: fileStages,
-    task: sanitizedTask,
+  const buildSignedPassport = (taskBody, compacted = false) => {
+    const payload = {
+      schemaVersion: PASSPORT_SCHEMA_VERSION,
+      exportedAt: Date.now(),
+      taskId: task.id,
+      workspaceRoot: root,
+      workspaceFingerprint,
+      evidenceFingerprints: evidenceMap,
+      exportedEvidenceFingerprints: exportedEvidenceMap,
+      ...(preExportDriftedFiles.length ? { preExportDriftedFiles } : {}),
+      evidenceStages: fileStages,
+      ...(compacted ? { compactedForSize: true } : {}),
+      task: taskBody,
+    };
+    const canonical = canonicalJson(payload);
+    const integrityDigest = sha256Hex(canonical);
+    return { payload, canonical, integrityDigest };
   };
-  const canonical = canonicalJson(payload);
-  const integrityDigest = sha256Hex(canonical);
+
   const hmacKey = await loadOrCreateLocalHmacKey(stateDir);
-  const localSignature = hmacKey ? createHmac("sha256", hmacKey).update(canonical).digest("hex") : null;
-  const passport = { ...payload, integrityDigest, ...(localSignature ? { localSignature } : {}) };
+  let compacted = false;
+  let built = buildSignedPassport(sanitizedTask, false);
+  let localSignature = hmacKey ? createHmac("sha256", hmacKey).update(built.canonical).digest("hex") : null;
+  let passport = { ...built.payload, integrityDigest: built.integrityDigest, ...(localSignature ? { localSignature } : {}) };
+  let byteSize = Buffer.byteLength(`${JSON.stringify(passport, null, 2)}\n`, "utf8");
+  if (byteSize > MAX_PASSPORT_FILE_BYTES) {
+    sanitizedTask = compactSanitizedTask(sanitizedTask);
+    compacted = true;
+    built = buildSignedPassport(sanitizedTask, true);
+    localSignature = hmacKey ? createHmac("sha256", hmacKey).update(built.canonical).digest("hex") : null;
+    passport = { ...built.payload, integrityDigest: built.integrityDigest, ...(localSignature ? { localSignature } : {}) };
+    byteSize = Buffer.byteLength(`${JSON.stringify(passport, null, 2)}\n`, "utf8");
+  }
+  const overImportLimit = byteSize > MAX_PASSPORT_FILE_BYTES;
+  const integrityDigest = built.integrityDigest;
 
   let file = null;
   if (stateDir) {
@@ -226,6 +346,10 @@ export async function exportTaskPassport({
     signed: Boolean(localSignature),
     workspaceFingerprint,
     evidenceCount: Object.keys(evidenceMap).length,
+    preExportDriftedFiles,
+    byteSize,
+    compacted,
+    overImportLimit,
     passport,
   };
 }
@@ -331,48 +455,78 @@ export async function verifyTaskPassport({
   }
 
   let workspaceDrifted = driftedEvidenceFiles.length > 0;
+  let workspaceUnverifiable = false;
+  let workspaceUnverifiableReason = null;
   let currentWorkspaceFingerprint = null;
-  if (root && passport.workspaceFingerprint?.id) {
-    const snap = await captureWorkspaceSnapshot({ workspaceRoot: root, stateDir, taskId: passport.taskId });
-    if (snap.ok) {
-      currentWorkspaceFingerprint = {
-        mode: snap.mode,
-        id: snap.id,
-        treeSha: snap.treeSha ?? null,
-        manifestDigest: snap.manifestDigest ?? null,
-      };
-      if (passport.workspaceFingerprint.mode === "git" && snap.mode === "git") {
-        if (snap.treeSha !== passport.workspaceFingerprint.treeSha) {
+  if (passport.workspaceFingerprint?.ok === false) {
+    workspaceUnverifiable = true;
+    workspaceUnverifiableReason = passport.workspaceFingerprint.reason || "export-snapshot-failed";
+  } else if (passport.workspaceFingerprint?.id) {
+    if (!root) {
+      workspaceUnverifiable = true;
+      workspaceUnverifiableReason = "workspace-root-missing";
+    } else {
+      const snap = await captureWorkspaceSnapshot({ workspaceRoot: root, stateDir, taskId: passport.taskId });
+      if (!snap.ok) {
+        workspaceUnverifiable = true;
+        workspaceUnverifiableReason = snap.reason || "snapshot-capture-failed";
+      } else {
+        currentWorkspaceFingerprint = {
+          mode: snap.mode,
+          id: snap.id,
+          treeSha: snap.treeSha ?? null,
+          manifestDigest: snap.manifestDigest ?? null,
+        };
+        if (snap.incomplete === true || snap.truncated === true ||
+            passport.workspaceFingerprint.incomplete === true || passport.workspaceFingerprint.truncated === true) {
+          workspaceUnverifiable = true;
+          workspaceUnverifiableReason = "snapshot-incomplete";
+        } else if (snap.hasUnhashedFiles === true || passport.workspaceFingerprint.hasUnhashedFiles === true) {
+          workspaceUnverifiable = true;
+          workspaceUnverifiableReason = "snapshot-has-unhashed-files";
+        }
+        if (passport.workspaceFingerprint.mode === "git" && snap.mode === "git") {
+          if (snap.treeSha !== passport.workspaceFingerprint.treeSha) {
+            workspaceDrifted = true;
+          }
+        } else if (passport.workspaceFingerprint.mode === "manifest" && snap.mode === "manifest") {
+          if (passport.workspaceFingerprint.manifestDigest && snap.manifestDigest &&
+              snap.manifestDigest !== passport.workspaceFingerprint.manifestDigest) {
+            workspaceDrifted = true;
+          }
+        } else if (passport.workspaceFingerprint.mode !== snap.mode) {
           workspaceDrifted = true;
         }
-      } else if (passport.workspaceFingerprint.mode === "manifest" && snap.mode === "manifest") {
-        if (passport.workspaceFingerprint.manifestDigest && snap.manifestDigest &&
-            snap.manifestDigest !== passport.workspaceFingerprint.manifestDigest) {
-          workspaceDrifted = true;
-        }
-      } else if (passport.workspaceFingerprint.mode !== snap.mode) {
-        workspaceDrifted = true;
       }
     }
+  } else if (root && Object.keys(passport.evidenceFingerprints ?? {}).length === 0) {
+    workspaceUnverifiable = true;
+    workspaceUnverifiableReason = "export-snapshot-missing";
   }
 
   const affectedStages = [...affectedStageSet];
+  const verifyStatus = workspaceDrifted ? "drifted" : workspaceUnverifiable ? "unverifiable" : "verified";
   return {
     ok: true,
     integrityOk: true,
     signed: signatureVerified,
+    status: verifyStatus,
     taskId: passport.taskId,
     workspaceRoot: root,
     workspaceDrifted,
+    workspaceUnverifiable,
+    workspaceUnverifiableReason,
     driftedEvidenceFiles,
     affectedStages,
     expectedWorkspaceFingerprint: passport.workspaceFingerprint ?? null,
     currentWorkspaceFingerprint,
-    summary: !workspaceDrifted
-      ? "护照完整性与工作区指纹均一致，可零漂移无缝续跑。"
-      : driftedEvidenceFiles.length > 0
-        ? `护照完整但检测到 ${driftedEvidenceFiles.length} 个已验收证据文件发生漂移（影响阶段：${affectedStages.join("、") || "全局"}）。`
-        : "护照完整，工作区快照较导出时有其他改动，建议核对后再推进。",
+    summary: workspaceDrifted
+      ? (driftedEvidenceFiles.length > 0
+          ? `护照完整但检测到 ${driftedEvidenceFiles.length} 个已验收证据文件发生漂移（影响阶段：${affectedStages.join("、") || "全局"}）。`
+          : "护照完整，工作区快照较导出时有其他改动，建议核对后再推进。")
+      : workspaceUnverifiable
+        ? `⚠ 护照完整但无法核对工作区快照（${workspaceUnverifiableReason}），不能确认工作区零漂移，请人工核对后再推进。`
+        : "护照完整性与工作区指纹均一致，可零漂移无缝续跑。",
   };
 }
 
@@ -386,6 +540,8 @@ export async function importTaskPassport({
   workspaceRoot = null,
   stateDir = "",
   force = false,
+  replaceActive = false,
+  archiveExisting = null,
   cancelExistingRuntime = null,
 } = {}) {
   if (!targetStore || typeof targetStore.set !== "function") {
@@ -419,38 +575,114 @@ export async function importTaskPassport({
     };
   }
 
+  // 防误覆写另一活动任务：目标会话若存在不同 taskId 的未终结任务，未显式传 replaceActive=true 必须拒绝；
+  // 允许替换时先归档留出恢复副本，再取消在途运行时。
+  const existing = targetStore.get();
+  const isDifferentTask = Boolean(existing && existing.id !== srcTask.id);
+  const isExistingActive = Boolean(isDifferentTask && !["archived", "completed"].includes(existing.phase));
+  if (isExistingActive && !replaceActive) {
+    return {
+      ok: false,
+      reason: "active-task-exists",
+      message: `目标会话已有进行中的另一任务（${existing.id}，phase=${existing.phase}），拒绝静默替换；如确需覆盖请显式附加 --replace`,
+      existingTaskId: existing.id,
+      existingPhase: existing.phase,
+    };
+  }
+
+  const affectedSet = new Set(verify.affectedStages);
+  const reopenedStages = [];
+  const interruptedStages = [];
+  const nextRuns = (Array.isArray(srcTask.nodeRuns) ? srcTask.nodeRuns : []).map((run) => {
+    if (!run) return run;
+    if (affectedSet.has(run.stageId) && run.status !== "pending") {
+      reopenedStages.push(run.stageId);
+      return {
+        ...run,
+        status: "rework",
+        attempt: Math.max(1, (run.attempt ?? 0) + 1),
+        batchId: null,
+        workerSessionId: null,
+        workerStatus: null,
+        failedReason: "passport-evidence-drifted",
+      };
+    }
+    // 导入会清空 workers / delegations / reviewJobs / pendingCheckpoint，
+    // 必须将中断的 running / provisional / reported 阶段转为可重派 rework，绝不留下无执行者的孤儿运行态。
+    if (["running", "provisional", "reported"].includes(run.status)) {
+      interruptedStages.push(run.stageId);
+      return {
+        ...run,
+        status: "rework",
+        attempt: Math.max(1, (run.attempt ?? 0) + 1),
+        batchId: null,
+        workerSessionId: null,
+        workerStatus: null,
+        failedReason: run.status === "reported"
+          ? "passport-import-review-interrupted"
+          : "passport-import-interrupted",
+      };
+    }
+    return run;
+  });
+
+  // 若强制导入重开了阶段或清空了在途 reviewing 检查点，区分计划审与执行审：
+  // 未批准计划的 reviewing 必须退回 planning（绝不绕过审批变 active），已批准的退回 active。
+  let adjustedPhase = srcTask.phase;
+  const planApproved = (srcTask.approvedPlanVersion ?? null) === (srcTask.planVersion ?? 0);
+  const reopenedFromCompleted = reopenedStages.length > 0 && adjustedPhase === "completed";
+  if (adjustedPhase === "reviewing") {
+    adjustedPhase = planApproved ? "active" : "planning";
+  } else if (reopenedFromCompleted) {
+    adjustedPhase = "active";
+  }
+
   // 安全防线（v2.0 M0 B2 + Red-Team #5）：若导入护照包含自定义 shell prechecks，覆盖 active/reviewing/paused/archived
   // 全部可恢复阶段强制撤回批准并清零 prePausePhase / preArchive*，杜绝借 paused→resume 或 archived→restore 旁路触发 RCE
   const hasShellPrechecks = (srcTask.stages ?? []).some((s) => Array.isArray(s?.prechecks) && s.prechecks.length > 0) ||
     (srcTask.criteria ?? []).some((c) => typeof c?.verifyCmd === "string" && c.verifyCmd.trim().length > 0);
-  const safePhase = hasShellPrechecks && ["active", "reviewing", "paused", "archived"].includes(srcTask.phase)
+  const safePhase = hasShellPrechecks && ["active", "reviewing", "paused", "archived"].includes(adjustedPhase)
     ? "awaiting-approval"
-    : srcTask.phase;
+    : adjustedPhase;
+  const sanitizedPrePausePhase = safePhase === "paused" && srcTask.prePausePhase === "reviewing"
+    ? (planApproved ? "active" : "planning")
+    : undefined;
   const effectiveRoot = workspaceRoot || srcTask.workspaceRoot || null;
   const loadedPolicy = effectiveRoot ? await loadRepoPolicy(effectiveRoot).catch(() => ({ found: false, policy: null })) : { found: false, policy: null };
   const mergedRepoPolicy = loadedPolicy.found && loadedPolicy.policy
     ? mergeMonotonePolicy(srcTask.repoPolicy ?? null, loadedPolicy.policy)
     : (srcTask.repoPolicy ?? null);
 
-  // 若目标会话已有旧任务，先取消其在途子会话，防止孤儿 reviewer/worker 晚到回写
-  const existing = targetStore.get();
-  if (existing && typeof cancelExistingRuntime === "function") {
-    try { await cancelExistingRuntime(targetStore, existing.id, "passport-replaced"); } catch {}
-  }
-
-  const affectedSet = new Set(verify.affectedStages);
-  const nextRuns = (Array.isArray(srcTask.nodeRuns) ? srcTask.nodeRuns : []).map((run) => {
-    if (!run || !affectedSet.has(run.stageId) || run.status === "pending") return run;
+  // await loadRepoPolicy 之后复核目标会话当前任务，消除异步窗口 TOCTOU；
+  // 替换活动任务时归档失败必须 fail-closed 终止覆盖，绝不静默吞错丢弃原任务。
+  const existingNow = targetStore.get();
+  const isDifferentNow = Boolean(existingNow && existingNow.id !== srcTask.id);
+  const isActiveNow = Boolean(isDifferentNow && !["archived", "completed"].includes(existingNow.phase));
+  if (isActiveNow && !replaceActive) {
     return {
-      ...run,
-      status: "rework",
-      attempt: Math.max(1, (run.attempt ?? 0) + 1),
-      batchId: null,
-      workerSessionId: null,
-      workerStatus: null,
-      failedReason: "passport-evidence-drifted",
+      ok: false,
+      reason: "active-task-exists",
+      message: `目标会话已有进行中的另一任务（${existingNow.id}，phase=${existingNow.phase}），拒绝静默替换；如确需覆盖请显式附加 --replace`,
+      existingTaskId: existingNow.id,
+      existingPhase: existingNow.phase,
     };
-  });
+  }
+  if (isDifferentNow && typeof archiveExisting === "function") {
+    try {
+      await archiveExisting(targetStore);
+    } catch (archErr) {
+      if (isActiveNow) {
+        return {
+          ok: false,
+          reason: "archive-existing-failed",
+          message: `替换活动任务 ${existingNow.id} 前归档原任务失败，已中止覆盖：${String(archErr?.message ?? archErr)}`,
+        };
+      }
+    }
+  }
+  if (existingNow && typeof cancelExistingRuntime === "function") {
+    try { await cancelExistingRuntime(targetStore, existingNow.id, "passport-replaced"); } catch {}
+  }
 
   const nextGeneration = (Number.isInteger(srcTask.ownershipGeneration) ? srcTask.ownershipGeneration : 1) + 1;
   const now = Date.now();
@@ -462,6 +694,8 @@ export async function importTaskPassport({
   const importedTask = {
     ...srcTask,
     phase: safePhase,
+    ...(sanitizedPrePausePhase ? { prePausePhase: sanitizedPrePausePhase } : {}),
+    ...(reopenedFromCompleted ? { completedAt: null, completionEvidence: null } : {}),
     ...(hasShellPrechecks ? {
       prePausePhase: null,
       pauseReason: null,
@@ -498,6 +732,7 @@ export async function importTaskPassport({
     requireApprovalForPrechecks: hasShellPrechecks,
     ownershipGeneration: nextGeneration,
     reopenedStages: verify.affectedStages,
+    interruptedStages,
     verify,
   };
 }

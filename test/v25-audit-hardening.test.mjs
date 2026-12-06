@@ -953,9 +953,9 @@ test("AH-19: captureWorktreeDiff fails closed on git query errors, /mentor rollb
   assert.equal(calls[0].params.dryRun, true);
   assert.match(res.text, /快照已截断/u);
 
-  // 3) Built lib/client.js rollback preview handles truncated, missingBackups, and externalCheckWarning
+  // 3) Built lib/client.js rollback preview handles truncated, incomplete, siblingConflicts, oversizedBackups, missingBackups, and externalCheckWarning
   const clientSrc = fs.readFileSync(new URL("../lib/client.js", import.meta.url), "utf8");
-  assert.match(clientSrc, /rbHardBlocked\s*=\s*Boolean\(rollbackPreview\.truncated\s*\|\|\s*rollbackPreview\.missingBackups\?\.length\)/u);
+  assert.match(clientSrc, /rbHardBlocked\s*=\s*Boolean\([^)]*rollbackPreview\.truncated[^)]*rollbackPreview\.missingBackups\?\.length[^)]*\)/u);
   assert.match(clientSrc, /rbNeedsForce\s*=\s*Boolean\(rollbackPreview\.externalConflicts\?\.length\s*\|\|\s*rollbackPreview\.externalCheckWarning\)/u);
   assert.match(clientSrc, /不可自动回滚/u);
 });

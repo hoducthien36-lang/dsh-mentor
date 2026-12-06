@@ -648,7 +648,9 @@ async function detectNearestPackageType(absFilePath, workspaceRoot, dirCache) {
     try {
       const raw = await readFile(path.join(dir, "package.json"), "utf8");
       const parsed = JSON.parse(raw);
-      const t = parsed?.type === "module" ? "module" : "commonjs";
+      const t = parsed?.type === "module"
+        ? "module"
+        : (parsed?.type === "commonjs" ? "commonjs" : "unspecified");
       for (const v of visited) dirCache.set(v, t);
       return t;
     } catch {}
@@ -656,8 +658,8 @@ async function detectNearestPackageType(absFilePath, workspaceRoot, dirCache) {
     if (dirKey === stopKey || parent === dir) break;
     dir = parent;
   }
-  for (const v of visited) dirCache.set(v, "commonjs");
-  return "commonjs";
+  for (const v of visited) dirCache.set(v, "unspecified");
+  return "unspecified";
 }
 
 /**
@@ -958,15 +960,15 @@ export async function runAutoSyntaxPrechecks({
     }
 
     // 4) JS / MJS / CJS：默认执行器下先读源码计算内容哈希 + 最近 package.json type，命中 CAS 缓存直接 <1ms 返回；
-    // 命中 ESM 语法直接单次异步 --input-type=module --check，省掉旧版两次 spawn 与阻塞 spawnSync。
+    // 严格遵守已确认的模块类型（显式 type="commonjs" 不得按 ESM 放行，type="module" 必须按 ESM 解析）。
     let rawJs = null;
     let syntaxCacheKey = null;
+    const moduleType = ext === ".mjs"
+      ? "module"
+      : ext === ".cjs"
+        ? "commonjs"
+        : await detectNearestPackageType(absCheck.cwd, workspaceRoot, pkgTypeCache);
     if (binaryRunner === runDirectBinary) {
-      const moduleType = ext === ".mjs"
-        ? "module"
-        : ext === ".cjs"
-          ? "commonjs"
-          : await detectNearestPackageType(absCheck.cwd, workspaceRoot, pkgTypeCache);
       const hit = await trySyntaxCacheLookup(absCheck.cwd, ext || ".js", moduleType, process.version);
       rawJs = hit.raw;
       syntaxCacheKey = hit.cacheKey;
@@ -986,7 +988,9 @@ export async function runAutoSyntaxPrechecks({
 
     let out;
     const lowRel = rel.toLowerCase();
-    if (binaryRunner === runDirectBinary && rawJs !== null && (lowRel.endsWith(".mjs") || (!lowRel.endsWith(".cjs") && ESM_SYNTAX_HINT_RE.test(rawJs)))) {
+    const shouldCheckAsEsm = lowRel.endsWith(".mjs") ||
+      (!lowRel.endsWith(".cjs") && (moduleType === "module" || (moduleType !== "commonjs" && ESM_SYNTAX_HINT_RE.test(rawJs ?? ""))));
+    if (binaryRunner === runDirectBinary && rawJs !== null && shouldCheckAsEsm) {
       const esmCheck = await checkEsmSyntaxAsync(rawJs, perFileTimeout);
       out = {
         ok: esmCheck.ok,
@@ -1046,6 +1050,105 @@ export async function runAutoSyntaxPrechecks({
     cacheHits,
     cacheSavedMs,
     results,
+    auto: true,
+    truncated,
+  };
+}
+
+/**
+ * 全量分批多语言只读安全语法检查：供主会话上报、worktree 局部校验与批尾集成校验共用，
+ * 彻底消除 20 文件硬截断导致的第 21+ 个文件语法错误漏检；单批异常或意外截断均 fail-closed。
+ */
+export async function runAutoSyntaxPrechecksAll({
+  workspaceRoot,
+  changedFiles = [],
+  timeoutMs = AUTO_SYNTAX_TIMEOUT_MS,
+  binaryRunner = runDirectBinary,
+  toolDetector = defaultSyntaxToolDetector,
+  useCache = true,
+  chunkSize = MAX_AUTO_SYNTAX_FILES,
+  checkBatch = runAutoSyntaxPrechecks,
+} = {}) {
+  const deduped = [];
+  const seen = new Set();
+  for (const item of Array.isArray(changedFiles) ? changedFiles : []) {
+    const obj = typeof item === "string" ? { path: item, status: "modified" } : item;
+    if (!obj || obj.status === "deleted" || typeof obj.path !== "string" || !obj.path.trim()) continue;
+    const norm = obj.path.replace(/\\/gu, "/");
+    if (!isSupportedAutoSyntaxPath(norm)) continue;
+    const key = process.platform === "win32" ? norm.toLowerCase() : norm;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    deduped.push({ ...obj, path: norm });
+  }
+  if (!deduped.length) {
+    return { ok: true, total: 0, passed: 0, failed: 0, durationMs: 0, cacheHits: 0, cacheSavedMs: 0, results: [], auto: true, truncated: false };
+  }
+  const step = Math.max(1, Math.min(MAX_AUTO_SYNTAX_FILES, Number(chunkSize) || MAX_AUTO_SYNTAX_FILES));
+  const allResults = [];
+  let total = 0;
+  let passed = 0;
+  let failed = 0;
+  let durationMs = 0;
+  let cacheHits = 0;
+  let cacheSavedMs = 0;
+  let truncated = false;
+  let ok = true;
+
+  for (let offset = 0; offset < deduped.length; offset += step) {
+    const chunk = deduped.slice(offset, offset + step);
+    const res = await checkBatch({
+      workspaceRoot,
+      changedFiles: chunk,
+      timeoutMs,
+      binaryRunner,
+      toolDetector,
+      useCache,
+    });
+    if (!res || typeof res.ok !== "boolean") {
+      ok = false;
+      failed += 1;
+      total += 1;
+      allResults.push({
+        id: `auto_chunk_invalid_${offset}`,
+        label: "auto-syntax: invalid batch result",
+        command: "",
+        ok: false,
+        exitCode: 1,
+        timedOut: false,
+        durationMs: 0,
+        stdoutTail: "",
+        stderrTail: "auto-syntax batch returned invalid result",
+        auto: true,
+      });
+      break;
+    }
+    if (Array.isArray(res.results)) allResults.push(...res.results);
+    total += Number(res.total) || 0;
+    passed += Number(res.passed) || 0;
+    failed += Number(res.failed) || 0;
+    durationMs += Number(res.durationMs) || 0;
+    cacheHits += Number(res.cacheHits) || 0;
+    cacheSavedMs += Number(res.cacheSavedMs) || 0;
+    if (res.truncated === true) {
+      truncated = true;
+      ok = false;
+      break;
+    }
+    if (res.ok === false) {
+      ok = false;
+      break;
+    }
+  }
+  return {
+    ok: ok && failed === 0 && !truncated,
+    total,
+    passed,
+    failed,
+    durationMs,
+    cacheHits,
+    cacheSavedMs,
+    results: allResults,
     auto: true,
     truncated,
   };

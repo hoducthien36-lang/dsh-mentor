@@ -24,23 +24,34 @@ export const STARTUP_ERROR_FILE = "mentor-startup-error.json";
  * @param {object|null} initial 从盘上恢复的 task
  * @param {object|null} startupError 启动期 readState 的错误，合并进下一个 task
  */
-export function createPersistentStore(stateDir, initial, startupError) {
+export function createPersistentStore(stateDir, initial, startupError, initialDiskFingerprint = null) {
   const file = path.join(stateDir, STATE_FILE_NAME);
   const mem = createMemoryStore(initial);
   let chain = Promise.resolve();
   let lastWriteError = null;
   let pendingStartupError = startupError ?? null;
+  let knownDiskSha256 = typeof initialDiskFingerprint === "string" ? initialDiskFingerprint : null;
+  let takeoverFreezeReason = null;
   const quarantineFailed = startupError?.kind === "quarantine-failed";
+  const readBlocked = startupError?.kind === "read-failed";
 
   return {
     quarantineFailed,
+    readBlocked,
     lastStateError: startupError ?? null,
+    setTakeoverFreeze: (reason) => {
+      takeoverFreezeReason = reason ? String(reason) : null;
+    },
     get: () => mem.get(),
     // 2026-11-09：meta 必须透传到内存 store —— phase-writer 的授权标记就在这里，
     // 少传一层，setPhase 会被 store 判成旁路（E_PHASE_WRITE_BYPASS）。
     set: (next, meta) => {
       if (quarantineFailed) throw new MentorError(ERR.STATE_CORRUPT,
         "损坏状态文件隔离失败，禁止覆盖原文件", startupError);
+      if (readBlocked) throw new MentorError(ERR.STATE_CORRUPT,
+        "启动期读取已有状态文件失败，恢复读取或手动处理前禁止覆盖原文件", startupError);
+      if (takeoverFreezeReason) throw new MentorError(ERR.STALE_PLAN,
+        `任务正在跨会话交接中（${takeoverFreezeReason}），源会话已冻结写入，请在新会话重试`);
       // 启动期错误只挂到第一个写入的 task 上，之后不再重复
       let merged = next;
       if (pendingStartupError && next && typeof next === "object") {
@@ -48,8 +59,15 @@ export function createPersistentStore(stateDir, initial, startupError) {
         pendingStartupError = null;
       }
       mem.set(merged, meta);
+      // 落盘前移除上次失败遗留的 lastPersistError，确保成功写入磁盘的 JSON 不残留过期失败标记
+      const toPersist = merged && typeof merged === "object" && Object.prototype.hasOwnProperty.call(merged, "lastPersistError")
+        ? (() => { const { lastPersistError: _staleErr, ...clean } = merged; return clean; })()
+        : merged;
       chain = chain.then(() =>
-        writeState(file, merged).then(
+        writeState(file, toPersist, {
+          expectedFingerprint: knownDiskSha256,
+          onFingerprint: (sha) => { knownDiskSha256 = sha; },
+        }).then(
           () => {
             lastWriteError = null;
             const cur = mem.get();
@@ -82,11 +100,16 @@ export function createPersistentStore(stateDir, initial, startupError) {
     removePersisted: async () => {
       mem.clear();
       chain = chain.then(() =>
-        unlink(file).catch((err) => {
-          if (err?.code !== "ENOENT") {
+        unlink(file).then(
+          () => { knownDiskSha256 = null; },
+          (err) => {
+            if (err?.code === "ENOENT") {
+              knownDiskSha256 = null;
+              return;
+            }
             process.stderr.write(`[dsh-mentor] 清理源会话状态文件失败: ${String(err?.message ?? err)}\n`);
-          }
-        }),
+          },
+        ),
       );
       await chain;
     },
@@ -153,6 +176,7 @@ export async function createStore(stateDir) {
   if (!stateDir) return withReviewerTracking({ ...createMemoryStore(), async drain() {} });
   const stateFile = path.join(stateDir, STATE_FILE_NAME);
   let restored = null;
+  let restoredSha256 = null;
   let startupError = null;
 
   try {
@@ -171,6 +195,7 @@ export async function createStore(stateDir) {
       };
     } else {
       restored = r.state;
+      restoredSha256 = r.fingerprint?.sha256 ?? null;
     }
   } catch (err) {
     startupError = {
@@ -202,5 +227,5 @@ export async function createStore(stateDir) {
       `[dsh-mentor] restored task ${restored.id} (phase ${restored.phase}, revision ${restored.revision})\n`,
     );
   }
-  return withReviewerTracking(createPersistentStore(stateDir, restored, startupError));
+  return withReviewerTracking(createPersistentStore(stateDir, restored, startupError, restoredSha256));
 }

@@ -1132,6 +1132,9 @@ export function applyBoundReview(store, args, sessionId) {
       patch.completedAt = Date.now();
       patch.completionEvidence = task.pendingCheckpoint.evidence;
       if (task.team?.issue) patch.team = { ...task.team, issue: null };
+    } else if (!isOptimisticPlan && job.kind === "completion" && args.verdict === "revise" && task.team?.completionRequestedVersion != null) {
+      // 终审退回 active 时清除已申请终审版本标记，避免阻断项解决后同一 planVersion 无法再次自动送终审
+      patch.team = { ...task.team, completionRequestedVersion: null };
     }
     const next = isOptimisticPlan
       ? (store.set({ ...task, ...patch }), store.get())

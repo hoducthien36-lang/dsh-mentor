@@ -14,6 +14,7 @@ import { ERR, MentorError } from "../errors.js";
 import { readyNodes } from "../plan/dag.js";
 import { computeNextStep } from "../state/guard.js";
 import { PHASES } from "../state/machine.js";
+import { PHASE_WRITE_FLAG } from "./phase-writer.js";
 
 const HANDOFF_MD_CAP = 3200;
 const takeoverLocks = new WeakMap();
@@ -190,25 +191,6 @@ export async function takeoverTaskSession({
     // 锁内再次确认目标会话没有被并发占用
     const existingTargetTask = assertTargetAvailable();
 
-    const now = Date.now();
-    const generation = latestGeneration + 1;
-    const fromSessionId = latest.mainSessionId ?? null;
-    const historyEntry = {
-      fromSessionId,
-      toSessionId: targetSid,
-      at: now,
-      reason: String(reason || "shift-handoff").slice(0, 200),
-      generation,
-    };
-    const migrated = {
-      ...latest,
-      mainSessionId: targetSid,
-      ownershipGeneration: generation,
-      revision: (latest.revision ?? 0) + 1,
-      updatedAt: now,
-      sessionHistory: [...(latest.sessionHistory ?? []), historyEntry].slice(-20),
-    };
-
     const targetStore = await registry.forSession(targetSid);
     const targetCurrent = targetStore.get?.();
     if (targetCurrent && targetCurrent.id !== task.id &&
@@ -219,40 +201,135 @@ export async function takeoverTaskSession({
         { targetSessionId: targetSid, existingTaskId: targetCurrent.id, existingPhase: targetCurrent.phase },
       );
     }
-    if (existingTargetTask && existingTargetTask.id !== task.id && typeof registry.archiveBeforeReplace === "function") {
+    const targetToArchive = targetCurrent ?? existingTargetTask;
+    if (targetToArchive && targetToArchive.id !== task.id && typeof registry.archiveBeforeReplace === "function") {
       await registry.archiveBeforeReplace(targetStore);
     }
 
-    // 必须先确认目标端落盘成功，再撤销源端所有权与磁盘文件（杜绝双主脑裂或写入失败丢任务）；
-    // 若落盘抛错，立即把目标端内存还原至接班前状态，防止进程内出现两个会话同时持有同一任务。
-    const prevTargetMemory = targetStore.get?.() ?? null;
-    try {
-      targetStore.set(migrated);
-      if (typeof targetStore.flushStrict === "function") {
-        await targetStore.flushStrict();
-      } else {
-        await targetStore.flush?.();
+    // 冻结源端写入并按最新源状态构建迁移快照；若目标落盘期间源端仍被并发改写（例如自定义内存 store），
+    // 回滚目标端并重试（最多 3 次），彻底避免接班窗口内旧会话的暂停/回应等新操作静默丢失。
+    let migrated = null;
+    let fromSessionId = null;
+    let generation = latestGeneration + 1;
+    let committed = false;
+
+    for (let commitAttempt = 0; commitAttempt < 3; commitAttempt += 1) {
+      const snap = sourceStore.get();
+      const snapGen = Number.isInteger(snap?.ownershipGeneration) ? snap.ownershipGeneration : 0;
+      if (!snap || snap.id !== task.id || snapGen !== initialGeneration ||
+          snap.phase === PHASES.ARCHIVED || snap.phase === PHASES.COMPLETED) {
+        throw new MentorError(ERR.STALE_PLAN, "等待旧会话停止期间任务已变化，请刷新后重试");
       }
-    } catch (persistErr) {
+      const snapRevision = snap.revision ?? 0;
+      const snapUpdatedAt = snap.updatedAt ?? 0;
+      const now = Date.now();
+      generation = snapGen + 1;
+      fromSessionId = snap.mainSessionId ?? null;
+      const historyEntry = {
+        fromSessionId,
+        toSessionId: targetSid,
+        at: now,
+        reason: String(reason || "shift-handoff").slice(0, 200),
+        generation,
+      };
+      migrated = {
+        ...snap,
+        mainSessionId: targetSid,
+        ownershipGeneration: generation,
+        revision: snapRevision + 1,
+        updatedAt: now,
+        sessionHistory: [...(snap.sessionHistory ?? []), historyEntry].slice(-20),
+      };
+
+      const prevTargetMemory = targetStore.get?.() ?? null;
+      const rollbackTarget = async () => {
+        try {
+          if (prevTargetMemory == null) {
+            if (typeof targetStore.restoreMemory === "function") targetStore.restoreMemory(null);
+            else targetStore.clear?.();
+            if (sourceStore !== targetStore && typeof targetStore.removePersisted === "function") {
+              await targetStore.removePersisted();
+            }
+          } else if (sourceStore !== targetStore) {
+            // 目标端先前持有终态任务且已落盘 migrated 时，必须将磁盘同步回滚为 prevTargetMemory（失败则移除持久化副本），
+            // 防止重启时按更高 ownershipGeneration 复活已中止的 migrated 导致脑裂并丢弃源端新改动。
+            let diskRestored = false;
+            try {
+              targetStore.set?.(prevTargetMemory, PHASE_WRITE_FLAG);
+              if (typeof targetStore.flushStrict === "function") await targetStore.flushStrict();
+              else await targetStore.flush?.();
+              diskRestored = true;
+            } catch {}
+            if (!diskRestored) {
+              if (typeof targetStore.removePersisted === "function") {
+                try { await targetStore.removePersisted(); } catch {}
+              }
+              if (typeof targetStore.restoreMemory === "function") targetStore.restoreMemory(prevTargetMemory);
+            }
+          } else {
+            if (typeof targetStore.restoreMemory === "function") targetStore.restoreMemory(prevTargetMemory);
+            else targetStore.set?.(prevTargetMemory, PHASE_WRITE_FLAG);
+          }
+        } catch {}
+      };
+
+      let sourceFrozen = false;
       try {
-        if (typeof targetStore.restoreMemory === "function") {
-          targetStore.restoreMemory(prevTargetMemory);
-        } else if (prevTargetMemory == null) {
-          targetStore.clear?.();
-        } else {
-          targetStore.set?.(prevTargetMemory);
+        if (sourceStore !== targetStore && typeof sourceStore.setTakeoverFreeze === "function") {
+          sourceStore.setTakeoverFreeze(`takeover->${targetSid}`);
+          sourceFrozen = true;
         }
-      } catch {}
-      throw persistErr;
+        // 冻结后若源端刚完成一次写入，立即放弃本次快照并进入下轮以最新状态提交
+        const afterFreeze = sourceStore.get();
+        if (afterFreeze !== snap || (afterFreeze?.revision ?? 0) !== snapRevision || (afterFreeze?.updatedAt ?? 0) !== snapUpdatedAt) {
+          if (sourceFrozen) {
+            sourceStore.setTakeoverFreeze(null);
+            sourceFrozen = false;
+          }
+          continue;
+        }
+
+        targetStore.set(migrated);
+        if (typeof targetStore.flushStrict === "function") {
+          await targetStore.flushStrict();
+        } else {
+          await targetStore.flush?.();
+        }
+
+        // 提交点二次核验：对于不支持写入冻结的自定义/内存 store，检测落盘期间源端是否发生并发写入
+        const postFlushSource = sourceStore.get();
+        if (sourceStore !== targetStore &&
+            (postFlushSource !== snap || (postFlushSource?.revision ?? 0) !== snapRevision || (postFlushSource?.updatedAt ?? 0) !== snapUpdatedAt)) {
+          await rollbackTarget();
+          if (sourceFrozen) {
+            sourceStore.setTakeoverFreeze(null);
+            sourceFrozen = false;
+          }
+          continue;
+        }
+
+        if (sourceStore !== targetStore) {
+          if (typeof sourceStore.removePersisted === "function") {
+            await sourceStore.removePersisted();
+          } else {
+            sourceStore.clear?.();
+            await sourceStore.flush?.();
+          }
+        }
+        committed = true;
+        break;
+      } catch (persistErr) {
+        await rollbackTarget();
+        throw persistErr;
+      } finally {
+        if (sourceFrozen) {
+          try { sourceStore.setTakeoverFreeze(null); } catch {}
+        }
+      }
     }
 
-    if (sourceStore !== targetStore) {
-      if (typeof sourceStore.removePersisted === "function") {
-        await sourceStore.removePersisted();
-      } else {
-        sourceStore.clear?.();
-        await sourceStore.flush?.();
-      }
+    if (!committed || !migrated) {
+      throw new MentorError(ERR.STALE_PLAN, "接班窗口内源会话持续发生并发写入，为防丢失操作已中止接班，请重试");
     }
 
     return {

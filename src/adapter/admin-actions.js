@@ -146,6 +146,53 @@ async function handleStageRollback({ args, store, task, human }) {
     }
   }
 
+  // 收集并行兄弟阶段（不属于本次回滚目标、下游后继或上游祖先）的已交付/声明文件，防止单阶段回滚误删并行兄弟产物；
+  // 上游祖先阶段（s1 -> s2 回滚 s2 时 s1 是祖先）必须排除，避免串行任务回滚自身阶段被误判为兄弟冲突。
+  const collectAncestors = (stagesList, startId) => {
+    const byId = new Map((stagesList ?? []).filter((s) => s?.id).map((s) => [s.id, s]));
+    const ancestors = new Set();
+    const queue = [...(byId.get(startId)?.dependsOn ?? [])];
+    while (queue.length > 0) {
+      const id = queue.shift();
+      if (!id || ancestors.has(id)) continue;
+      ancestors.add(id);
+      const st = byId.get(id);
+      if (Array.isArray(st?.dependsOn)) {
+        for (const dep of st.dependsOn) {
+          if (dep && !ancestors.has(dep)) queue.push(dep);
+        }
+      }
+    }
+    return ancestors;
+  };
+  const preAffected = stageId === "__task__"
+    ? new Set((task.stages ?? []).map((s) => s?.id).filter(Boolean))
+    : new Set([stageId, ...collectDependents(task.stages ?? [], stageId)]);
+  const ancestors = stageId === "__task__" ? new Set() : collectAncestors(task.stages ?? [], stageId);
+  const protectedSiblingFiles = [];
+  const unboundedSiblingStages = [];
+  if (stageId !== "__task__") {
+    const runByStage = new Map((task.nodeRuns ?? []).map((r) => [r?.stageId, r]));
+    for (const s of task.stages ?? []) {
+      if (!s?.id || preAffected.has(s.id) || ancestors.has(s.id)) continue;
+      const r = runByStage.get(s.id);
+      if (!r || r.status === "pending") continue;
+      const audit = task.lastDiffAudits?.[s.id];
+      const hasWritePaths = Array.isArray(s.writePaths) && s.writePaths.some((wp) => typeof wp === "string" && wp.trim());
+      // 若并行兄弟阶段的差异审计被前 50 文件截断，或缺少审计且未声明 writePaths，无法穷举其产物范围，按 fail-closed 标记未封顶兄弟阶段
+      if (audit?.truncatedFiles === true || (!audit && !hasWritePaths)) {
+        unboundedSiblingStages.push(s.id);
+      }
+      for (const f of audit?.changedFiles ?? []) {
+        const p = typeof f === "string" ? f : f?.path;
+        if (p) protectedSiblingFiles.push(p);
+      }
+      for (const wp of Array.isArray(s.writePaths) ? s.writePaths : []) {
+        if (typeof wp === "string" && wp.trim()) protectedSiblingFiles.push(wp.trim());
+      }
+    }
+  }
+
   const currentSnapshot = stageId !== "__task__" ? (task.lastDiffAudits?.[stageId]?.currentSnapshot ?? null) : null;
   const rb = await rollbackToSnapshot({
     workspaceRoot: task.workspaceRoot,
@@ -155,8 +202,15 @@ async function handleStageRollback({ args, store, task, human }) {
     currentSnapshot,
     dryRun: isDryRun,
     force: args.force === true,
+    expectedPreviewToken: typeof args.previewToken === "string" ? args.previewToken : null,
+    protectedSiblingFiles,
+    unboundedSiblingStages,
+    allowSiblingOverwrite: args.allowSiblingOverwrite === true,
   });
-  if (!rb.ok) return { ok: false, code: "E_ROLLBACK_BLOCKED", message: rb.message || "回滚受阻", details: rb };
+  const hasPartialMutation = Boolean(!rb.ok && !isDryRun && (rb.partialMutation || rb.restoredFiles?.length || rb.deletedFiles?.length));
+  if (!rb.ok && !hasPartialMutation) {
+    return { ok: false, code: "E_ROLLBACK_BLOCKED", message: rb.message || "回滚受阻", details: rb };
+  }
 
   if (!rb.dryRun) {
     const cur = store.get();
@@ -164,9 +218,18 @@ async function handleStageRollback({ args, store, task, human }) {
       const affected = stageId === "__task__"
         ? new Set((cur.nodeRuns ?? []).map((r) => r?.stageId).filter(Boolean))
         : new Set([stageId, ...collectDependents(cur.stages ?? [], stageId)]);
+      const partialNote = hasPartialMutation ? `partial-rollback-incomplete: ${rb.message || rb.reason}` : null;
       const nextRuns = (cur.nodeRuns ?? []).map((r) => {
         if (!r || !affected.has(r.stageId) || r.status === "pending") return r;
-        const nextRun = { ...r, status: "rework", attempt: Math.max(1, (r.attempt ?? 0) + 1), batchId: null, workerSessionId: null, workerStatus: null, failedReason: null };
+        const nextRun = {
+          ...r,
+          status: "rework",
+          attempt: Math.max(1, (r.attempt ?? 0) + 1),
+          batchId: null,
+          workerSessionId: null,
+          workerStatus: null,
+          failedReason: partialNote,
+        };
         delete nextRun.lastDiffAudit;
         return nextRun;
       });
@@ -190,8 +253,11 @@ async function handleStageRollback({ args, store, task, human }) {
           stageId,
           affectedStages: [...affected],
           targetSnapshotId: rb.targetSnapshotId,
-          restoredFiles: rb.restoredFiles,
-          deletedFiles: rb.deletedFiles,
+          partial: hasPartialMutation,
+          restoredFiles: rb.restoredFiles ?? [],
+          failedRestores: rb.failedRestores ?? [],
+          deletedFiles: rb.deletedFiles ?? [],
+          failedDeletes: rb.failedDeletes ?? [],
           skippedFiles: rb.skippedFiles ?? [],
         },
       ].slice(-20);
@@ -201,6 +267,7 @@ async function handleStageRollback({ args, store, task, human }) {
         stageCheckpoints: nextCheckpoints,
         airlockPatches: nextAirlocks,
         waveTreeSha: null,
+        ...(cur.team?.completionRequestedVersion != null ? { team: { ...cur.team, completionRequestedVersion: null } } : {}),
         ...(clearCheckpoint ? { pendingCheckpoint: null } : {}),
         ...(clearContinuation ? { continuation: null } : {}),
         rollbackHistory: rollbacks,
@@ -210,6 +277,9 @@ async function handleStageRollback({ args, store, task, human }) {
       if (clearCheckpoint && cur.phase === PHASES.REVIEWING) setPhase(store, PHASES.ACTIVE, patch);
       else store.set({ ...cur, ...patch });
     }
+  }
+  if (hasPartialMutation) {
+    return { ok: false, code: "E_ROLLBACK_PARTIAL", message: rb.message || "回滚部分失败，受影响阶段已置为 rework", details: rb };
   }
   return { ok: true, value: { taskId: task.id, stageId, ...rb } };
 }

@@ -24,12 +24,13 @@ const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
  * @param {string} filePath 目标文件绝对路径
  * @param {unknown} data
  */
-export async function atomicWriteJson(filePath, data) {
+async function atomicWriteJsonWithSha(filePath, data) {
   const dir = path.dirname(filePath);
   await fs.mkdir(dir, { recursive: true });
 
   const tmp = `${filePath}.${process.pid}.${Date.now()}.${randomUUID().slice(0, 8)}.tmp`;
   const text = `${JSON.stringify(data, null, 2)}\n`;
+  const sha256 = fingerprintOf(text).sha256;
 
   let handle;
   try {
@@ -57,7 +58,7 @@ export async function atomicWriteJson(filePath, data) {
   for (let attempt = 0; attempt <= RENAME_BACKOFF_MS.length; attempt += 1) {
     try {
       await fs.rename(tmp, filePath);
-      return;
+      return sha256;
     } catch (err) {
       lastErr = err;
       if (retryOnWin && attempt < RENAME_BACKOFF_MS.length && WIN_RETRYABLE_RENAME_CODES.has(err?.code)) {
@@ -70,6 +71,10 @@ export async function atomicWriteJson(filePath, data) {
   // rename 失败要清掉临时文件，避免堆积
   await fs.rm(tmp, { force: true }).catch(() => {});
   throw lastErr;
+}
+
+export async function atomicWriteJson(filePath, data) {
+  await atomicWriteJsonWithSha(filePath, data);
 }
 
 /**
@@ -143,6 +148,8 @@ async function quarantineFile(filePath, quarantineDir) {
  * @param {{expectedRevision?:number}} [options]
  */
 const writeStateChains = new Map();
+const STATE_LOCK_STALE_MS = 10_000;
+const STATE_LOCK_RETRY_MS = [10, 20, 40, 80, 120, 200, 300, 400];
 
 function serializeStateWrite(filePath, fn) {
   const abs = path.resolve(filePath);
@@ -157,6 +164,62 @@ function serializeStateWrite(filePath, fn) {
   return next;
 }
 
+/**
+ * 跨进程文件级写锁（O_CREAT | O_EXCL 原子建锁 + 陈旧死锁自动回收），
+ * 防止共用同一 stateDir 的两个宿主实例并发写盘互相覆盖。
+ */
+async function withStateFileLock(filePath, fn) {
+  const dir = path.dirname(filePath);
+  await fs.mkdir(dir, { recursive: true });
+  const lockPath = `${filePath}.lock`;
+  const token = `${process.pid}:${Date.now()}:${randomUUID().slice(0, 8)}`;
+  let acquired = false;
+  for (let attempt = 0; attempt <= STATE_LOCK_RETRY_MS.length; attempt += 1) {
+    try {
+      const fh = await fs.open(lockPath, "wx");
+      try {
+        await fh.writeFile(JSON.stringify({ pid: process.pid, token, at: Date.now() }), "utf8");
+      } finally {
+        await fh.close();
+      }
+      acquired = true;
+      break;
+    } catch (err) {
+      if (err?.code !== "EEXIST") throw err;
+      try {
+        const st = await fs.stat(lockPath);
+        if (Date.now() - st.mtimeMs > STATE_LOCK_STALE_MS) {
+          await fs.rm(lockPath, { force: true }).catch(() => {});
+          continue;
+        }
+      } catch (statErr) {
+        if (statErr?.code === "ENOENT") continue;
+      }
+      if (attempt < STATE_LOCK_RETRY_MS.length) {
+        await sleepMs(STATE_LOCK_RETRY_MS[attempt]);
+      }
+    }
+  }
+  if (!acquired) {
+    throw new MentorError(
+      ERR.REVISION_CONFLICT,
+      "状态文件正被另一宿主进程写入（跨进程写锁超时），已拒绝覆盖",
+      { filePath, lockPath },
+    );
+  }
+  try {
+    return await fn();
+  } finally {
+    try {
+      const raw = await fs.readFile(lockPath, "utf8").catch(() => "");
+      // 仅在锁文件明确包含本进程 token 时才释放，绝不误删另一进程刚 open("wx") 尚未写入的 0 字节新锁
+      if (raw && raw.includes(token)) {
+        await fs.rm(lockPath, { force: true }).catch(() => {});
+      }
+    } catch {}
+  }
+}
+
 export async function writeState(filePath, state, options = {}) {
   if (!state || !Number.isSafeInteger(state.revision) || state.revision < 0) {
     throw new MentorError(
@@ -165,37 +228,59 @@ export async function writeState(filePath, state, options = {}) {
     );
   }
 
-  return serializeStateWrite(filePath, async () => {
-    const { expectedRevision } = options;
-    if (expectedRevision !== undefined) {
-      const current = await readState(filePath);
-      if (current.corrupt) {
-        throw new MentorError(
-          ERR.STATE_CORRUPT,
-          `目标状态文件已损坏，拒绝在未隔离前静默覆写：${current.reason ?? "corrupt JSON"}`,
-          { filePath, reason: current.reason ?? null },
-        );
+  return serializeStateWrite(filePath, () =>
+    withStateFileLock(filePath, async () => {
+      const { expectedRevision, expectedFingerprint, onFingerprint } = options;
+      if (expectedRevision !== undefined || expectedFingerprint !== undefined) {
+        const current = await readState(filePath);
+        if (current.corrupt) {
+          throw new MentorError(
+            ERR.STATE_CORRUPT,
+            `目标状态文件已损坏，拒绝在未隔离前静默覆写：${current.reason ?? "corrupt JSON"}`,
+            { filePath, reason: current.reason ?? null },
+          );
+        }
+        if (current.state && !Number.isSafeInteger(current.state.revision)) {
+          throw new MentorError(
+            ERR.STATE_CORRUPT,
+            "目标状态文件缺少合法数字 revision，拒绝静默覆写",
+            { filePath },
+          );
+        }
+        if (expectedRevision !== undefined) {
+          const currentRevision = current.state ? current.state.revision : 0;
+          if (currentRevision !== expectedRevision) {
+            throw new MentorError(
+              ERR.REVISION_CONFLICT,
+              `revision 冲突：期望 ${expectedRevision}，实际 ${currentRevision}`,
+              { expectedRevision, currentRevision },
+            );
+          }
+        }
+        if (expectedFingerprint !== undefined) {
+          const currentSha = current.state ? (current.fingerprint?.sha256 ?? null) : null;
+          if (currentSha !== expectedFingerprint) {
+            throw new MentorError(
+              ERR.REVISION_CONFLICT,
+              `状态文件已被其他宿主进程修改（磁盘指纹冲突：期望 ${expectedFingerprint ? expectedFingerprint.slice(0, 12) : "empty"}，实际 ${currentSha ? currentSha.slice(0, 12) : "empty"}），已拒绝覆盖`,
+              {
+                expectedFingerprint,
+                actualFingerprint: currentSha,
+                diskRevision: current.state?.revision ?? null,
+                diskTaskId: current.state?.id ?? null,
+              },
+            );
+          }
+        }
       }
-      if (current.state && !Number.isSafeInteger(current.state.revision)) {
-        throw new MentorError(
-          ERR.STATE_CORRUPT,
-          "目标状态文件缺少合法数字 revision，拒绝静默覆写",
-          { filePath },
-        );
-      }
-      const currentRevision = current.state ? current.state.revision : 0;
-      if (currentRevision !== expectedRevision) {
-        throw new MentorError(
-          ERR.REVISION_CONFLICT,
-          `revision 冲突：期望 ${expectedRevision}，实际 ${currentRevision}`,
-          { expectedRevision, currentRevision },
-        );
-      }
-    }
 
-    await atomicWriteJson(filePath, state);
-    return state;
-  });
+      const writtenSha = await atomicWriteJsonWithSha(filePath, state);
+      if (typeof onFingerprint === "function") {
+        onFingerprint(writtenSha);
+      }
+      return state;
+    }),
+  );
 }
 
 /** 内容指纹：字节数与 sha256（用于"改前/改后"可比对） */

@@ -22,7 +22,8 @@ import { requestCheckpoint } from "../runtime/checkpoints.js";
 import { failure, recoverInterrupted } from "./action-guidance.js";
 import { S, TOOLS } from "./config-and-tools.js";
 import { loadCreateUserMessage } from "../runtime/host-message.js";
-import { runStagePrechecks, runAutoSyntaxPrechecks } from "../runtime/prechecks.js";
+import { runStagePrechecks, runAutoSyntaxPrechecks, runAutoSyntaxPrechecksAll } from "../runtime/prechecks.js";
+import { runStagePreGate, collectStagePrechecks } from "./stage-pipeline.js";
 import { summarizeModelRoute } from "../runtime/model-routing.js";
 import { applyEvidenceDirection, noteRecipients, recordTeamNote, teamContext } from "../runtime/team.js";
 import { scheduleTeam, requireWorkerAttempt } from "../runtime/team-runtime.js";
@@ -255,6 +256,7 @@ export function updateRuntimeReview(store, taskId, binding, patch) {
 export function recordRuntimeWorker(store, taskId, batchId, stageId, attempt, patch) {
   const task = store.get();
   if (task?.id !== taskId) return;
+  if (patch?.planVersion !== undefined && task.planVersion !== patch.planVersion) return;
   const workers = task.workers ?? [];
   const key = batchId + "/" + stageId + "/" + attempt;
   const prior = workers.find((worker) => worker.key === key);
@@ -499,8 +501,43 @@ export function createWorkerOrchestrator({
 } = {}) {
   function startTeam(ctx, store, agent) {
     return scheduleTeam(ctx, store, agent, {
-      delegate: HANDLERS.mentor_delegate_nodes, checkpoint: requestCheckpoint,
-      report: stageReportGated, run: runDelegation, spawn: spawnReviewer, continue: continueMain,
+      delegate: HANDLERS.mentor_delegate_nodes,
+      checkpoint: requestCheckpoint,
+      // 团队自动上报与主会话 mentor_stage_report 共用完整前置门禁（Diff 审计 / 防篡改 / stagePrechecks / criterion.verifyCmd / 全量语法检查）
+      report: async (st, reportArgs, deps) => {
+        const curTask = st.get();
+        let stagePre = null;
+        try {
+          stagePre = await runStagePreGate({
+            store: st,
+            task: curTask,
+            args: reportArgs,
+            human: false,
+            cfg: st.settings ?? {},
+          });
+        } catch (err) {
+          return failure(err, st);
+        }
+        const res = stageReportGated(st, reportArgs, deps);
+        if (!res?.ok) return res;
+        if (stagePre?.hostDiffResult?.ok) {
+          const latestAfter = st.get();
+          if (latestAfter?.id === curTask?.id && latestAfter.planVersion === curTask?.planVersion && !st.shuttingDown) {
+            const auditEntry = {
+              ...stagePre.hostDiffResult.audit,
+              currentSnapshot: stagePre.hostDiffResult.currentSnapshot,
+            };
+            st.set({
+              ...latestAfter,
+              lastDiffAudits: { ...(latestAfter.lastDiffAudits ?? {}), [reportArgs.stageId]: auditEntry },
+            });
+          }
+        }
+        return res;
+      },
+      run: runDelegation,
+      spawn: spawnReviewer,
+      continue: continueMain,
       canTryFastFinalize: (s) => canPrecheckFastFinalize(s, s.settings),
       tryFastFinalize: (_ctx, s, _exec, check) => tryFastFinalizeCompletion(s, s.settings, { evidence: check?.evidence ?? "" }),
     });
@@ -874,7 +911,7 @@ export function createWorkerOrchestrator({
                 return;
               }
               recordRuntimeWorker(store, task.id, value.batchId, item.stageId, attempt,
-                { status: "failed", error: "worker-stuck:" + verdict.pattern });
+                { planVersion, status: "failed", error: "worker-stuck:" + verdict.pattern });
               owner.controller.abort(new Error("worker-stuck:" + verdict.pattern));
             },
           } : {}),
@@ -932,23 +969,22 @@ export function createWorkerOrchestrator({
             throw new Error(worktreeDiff.reason + ":" + (worktreeDiff.detail ?? ""));
           }
           // v2.1 Gap 4：在隔离 worktree 合并前执行局部语法/批准前置校验，坏代码零污染主工作区
-          // worktreeDiff.changedFiles 为仓库根相对路径，局部语法校验必须以 activeWorktree.worktreePath 为根并按 20 文件分批
+          // worktreeDiff.changedFiles 为仓库根相对路径，局部语法校验必须以 activeWorktree.worktreePath 为根并全量分批覆盖
           if (worktreeDiff.hasChanges && store.settings?.enableWorkerLocalPrecheck !== false) {
             const localFiles = [...new Set(worktreeDiff.changedFiles ?? [])];
-            for (let offset = 0; offset < localFiles.length; offset += 20) {
-              const localSyntax = await runAutoSyntaxPrechecks({
-                workspaceRoot: activeWorktree.worktreePath,
-                changedFiles: localFiles.slice(offset, offset + 20),
-              });
-              if (localSyntax && (localSyntax.ok === false || localSyntax.truncated === true)) {
-                const failedLabels = (localSyntax.results ?? []).filter((r) => !r?.ok).map((r) => r.label || r.command).slice(0, 4).join("、");
-                throw new Error(`worker-local-syntax-failed: ${failedLabels || "worktree 局部语法校验失败"}`);
-              }
+            const localSyntax = await runAutoSyntaxPrechecksAll({
+              workspaceRoot: activeWorktree.worktreePath,
+              changedFiles: localFiles,
+            });
+            if (localSyntax && (localSyntax.ok === false || localSyntax.truncated === true)) {
+              const failedLabels = (localSyntax.results ?? []).filter((r) => !r?.ok).map((r) => r.label || r.command).slice(0, 4).join("、");
+              throw new Error(`worker-local-syntax-failed: ${failedLabels || "worktree 局部语法校验失败"}`);
             }
-            if (Array.isArray(stage?.prechecks) && stage.prechecks.length > 0 && store.settings?.enablePrechecks !== false) {
+            const localStagePrechecks = collectStagePrechecks(task, stage, store.settings);
+            if (localStagePrechecks.length > 0 && store.settings?.enablePrechecks !== false) {
               const localPre = await runStagePrechecks({
                 workspaceRoot: workerRoot,
-                prechecks: stage.prechecks,
+                prechecks: localStagePrechecks,
                 timeoutMs: store.settings?.precheckTimeoutMs,
                 runner: store.settings?.precheckRunner,
                 repoPolicy: task.repoPolicy ?? null,
@@ -1034,7 +1070,7 @@ export function createWorkerOrchestrator({
                 ...airlockPatch,
               });
               recordRuntimeWorker(store, task.id, value.batchId, item.stageId, attempt,
-                { sessionId: output.sessionId, status: "completed", error: null, worktree: output.worktree });
+                { sessionId: output.sessionId, planVersion, status: "completed", error: null, worktree: output.worktree });
             }
             // 多阶段批次若开启批尾集成语法门禁，先保留隔离分支并暂缓对外广播成功，
             // 避免批尾语法失败触发回滚后出现“分支已删 + 已通知主会话成功”的假绿状态。
@@ -1064,7 +1100,7 @@ export function createWorkerOrchestrator({
             output.reason = `worktree-${r0.status}: ${r0.detail || r0.branch}`;
             output.worktree = { ...(output.worktree ?? {}), branch: r0.branch, status: r0.status, ...(r0.detail ? { detail: r0.detail } : {}) };
             recordRuntimeWorker(store, task.id, value.batchId, item.stageId, attempt,
-              { sessionId: output.sessionId, status: "failed", error: output.reason, worktree: output.worktree });
+              { sessionId: output.sessionId, planVersion, status: "failed", error: output.reason, worktree: output.worktree });
           }
         }
       } else if (outstanding && output.ok && !activeWorktree) {
@@ -1144,7 +1180,7 @@ export function createWorkerOrchestrator({
           }
         }
         recordRuntimeWorker(store, task.id, value.batchId, item.stageId, item.attempt,
-          { sessionId: item.sessionId, status: item.ok ? "completed" : "failed", error: item.reason, worktree: item.worktree });
+          { sessionId: item.sessionId, planVersion, status: item.ok ? "completed" : "failed", error: item.reason, worktree: item.worktree });
       }
       const {
         postWaveIntegrationFailed,
@@ -1166,6 +1202,7 @@ export function createWorkerOrchestrator({
         onRecordWorker: (item, status) => {
           recordRuntimeWorker(store, task.id, value.batchId, item.stageId, item.attempt, {
             sessionId: item.sessionId,
+            planVersion,
             status,
             error: item.reason,
             worktree: item.worktree,
@@ -1173,7 +1210,13 @@ export function createWorkerOrchestrator({
         },
       });
       const curAfterWave = store.get();
-      if (curAfterWave?.id === task.id) {
+      const batchStillCurrent = Boolean(
+        curAfterWave?.id === task.id &&
+        curAfterWave.planVersion === planVersion &&
+        !store.shuttingDown &&
+        curAfterWave.delegations?.some((b) => b.batchId === value.batchId && b.status === "running"),
+      );
+      if (batchStillCurrent) {
         const mergedAirlocks = { ...(curAfterWave.airlockPatches ?? {}), ...newAirlocks };
         for (const key of revertedAirlockKeys) delete mergedAirlocks[key];
         store.set({
@@ -1189,10 +1232,13 @@ export function createWorkerOrchestrator({
 
     results.push(...settled);
     const completed = await finish();
-    if (store.get()?.id === task.id) recordDelegation(store, {
-      ok: settled.every((item) => item.ok), batchId: value.batchId, planVersion,
-      stageIds: value.stageIds, workers: settled.map(({ stageId, attempt, ok, sessionId, reason }) => ({ stageId, attempt, ok, sessionId, reason })),
-    });
+    const curFinal = store.get();
+    if (curFinal?.id === task.id && curFinal.planVersion === planVersion && !store.shuttingDown) {
+      recordDelegation(store, {
+        ok: settled.every((item) => item.ok), batchId: value.batchId, planVersion,
+        stageIds: value.stageIds, workers: settled.map(({ stageId, attempt, ok, sessionId, reason }) => ({ stageId, attempt, ok, sessionId, reason })),
+      });
+    }
     return { dispatched: settled.filter((item) => item.started).length, workers: settled,
       delegationResult: completed?.ok === true ? completed.value : completed };
   }

@@ -16,14 +16,17 @@
  *   4. 体积守恒：持久化到 task JSON 的 `diffAudit` 严格 < 2KB，全文统一 Diff 按需重建。
  */
 
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
+import { createReadStream } from "node:fs";
 import {
+  chmod,
   lstat,
   mkdir,
   readdir,
   readFile,
   realpath,
+  rename,
   unlink,
   writeFile,
 } from "node:fs/promises";
@@ -32,12 +35,16 @@ import path from "node:path";
 import { isSensitivePath } from "../review/evidence-reader.js";
 import { atomicWriteJson } from "./atomic-json.js";
 import { pathsOverlap } from "../tools/parallel.js";
+import { globMatchesPath } from "../common.js";
 
 const GIT_TIMEOUT_MS = 12_000;
 const GIT_MAX_BUFFER = 8 * 1024 * 1024;
+const MAX_GIT_RESTORE_BLOB_BYTES = 64 * 1024 * 1024;
 const MAX_SCAN_FILES = 6_000;
 const MAX_BLOB_BYTES = 512 * 1024;
+const MAX_HASH_LARGE_FILE_BYTES = 64 * 1024 * 1024;
 const MAX_TASK_BACKUP_BYTES = 20 * 1024 * 1024;
+const MAX_MEMORY_SNAPSHOTS_PER_TASK = 32;
 const MAX_DIFF_FILES_REPORTED = 50;
 const MAX_UNIFIED_DIFF_CHARS = 96_000;
 
@@ -248,11 +255,34 @@ function safeTaskSlug(taskId) {
   return createHash("sha256").update(String(taskId || "default")).digest("hex").slice(0, 24);
 }
 
+async function writeFileAtomicBytes(filePath, buf) {
+  const dir = path.dirname(filePath);
+  await mkdir(dir, { recursive: true });
+  const tmpFile = path.join(dir, `.${path.basename(filePath)}.mentor-tmp-${process.pid}-${randomBytes(4).toString("hex")}`);
+  try {
+    await writeFile(tmpFile, buf);
+    await rename(tmpFile, filePath);
+  } catch (err) {
+    await safeUnlinkRetry(tmpFile);
+    throw err;
+  }
+}
+
+async function sha256FileStreaming(absPath) {
+  return new Promise((resolve, reject) => {
+    const hash = createHash("sha256");
+    const stream = createReadStream(absPath);
+    stream.on("data", (chunk) => hash.update(chunk));
+    stream.on("error", reject);
+    stream.on("end", () => resolve(hash.digest("hex")));
+  });
+}
+
 function getMemBucket(taskId) {
   const key = safeTaskSlug(taskId);
   let bucket = memorySnapshots.get(key);
   if (!bucket) {
-    bucket = { snapshots: new Map(), blobs: new Map(), totalBytes: 0 };
+    bucket = { snapshots: new Map(), filesByDigest: new Map(), pinnedIds: new Set(), blobs: new Map(), totalBytes: 0 };
     memorySnapshots.set(key, bucket);
     // 最多保留最近 16 个内存任务，防长驻内存泄漏
     if (memorySnapshots.size > 16) {
@@ -276,30 +306,61 @@ async function saveManifestBlob({ stateDir, taskId, hash, buf }) {
   const blobDir = path.join(stateDir, "snapshots", safeTaskSlug(taskId), "blobs");
   const blobFile = path.join(blobDir, hash);
   try {
-    await lstat(blobFile);
-    return true;
+    const existing = await readFile(blobFile);
+    if (sha256Buf(existing) === hash) return true;
   } catch {}
-  await mkdir(blobDir, { recursive: true });
-  await writeFile(blobFile, buf);
+  await writeFileAtomicBytes(blobFile, buf);
   return true;
 }
 
 async function readManifestBlob({ stateDir, taskId, hash }) {
   if (!hash) return null;
   if (!stateDir) {
-    return getMemBucket(taskId).blobs.get(hash) ?? null;
+    const buf = getMemBucket(taskId).blobs.get(hash) ?? null;
+    if (!buf) return null;
+    return sha256Buf(buf) === hash ? buf : null;
   }
   const blobFile = path.join(stateDir, "snapshots", safeTaskSlug(taskId), "blobs", hash);
   try {
-    return await readFile(blobFile);
+    const buf = await readFile(blobFile);
+    // 恢复前必须核验内容哈希，防止中途崩溃或损坏的备份覆盖原文件
+    return sha256Buf(buf) === hash ? buf : null;
   } catch {
     return null;
   }
 }
 
-async function saveManifestSnapshot({ stateDir, taskId, snapId, manifest }) {
+async function saveManifestSnapshot({ stateDir, taskId, snapId, manifest, pin = false }) {
   if (!stateDir) {
-    getMemBucket(taskId).snapshots.set(snapId, manifest);
+    const bucket = getMemBucket(taskId);
+    // 同内容快照共享 files 映射，减少纯内存模式下重复清单的内存占用
+    const digest = manifest?.manifestDigest;
+    let stored = manifest;
+    if (digest && manifest?.files) {
+      const sharedFiles = bucket.filesByDigest.get(digest);
+      if (sharedFiles) {
+        stored = { ...manifest, files: sharedFiles };
+      } else {
+        bucket.filesByDigest.set(digest, manifest.files);
+      }
+    }
+    if (bucket.snapshots.size === 0 || pin === true) bucket.pinnedIds.add(snapId);
+    bucket.snapshots.set(snapId, stored);
+    // 限制单任务内存清单数量，优先保留最早基线与最新快照，并清理无引用的 digest 缓存
+    while (bucket.snapshots.size > MAX_MEMORY_SNAPSHOTS_PER_TASK) {
+      let victim = null;
+      for (const k of bucket.snapshots.keys()) {
+        if (!bucket.pinnedIds.has(k)) { victim = k; break; }
+      }
+      if (!victim) break;
+      bucket.snapshots.delete(victim);
+    }
+    if (bucket.filesByDigest.size > MAX_MEMORY_SNAPSHOTS_PER_TASK * 2) {
+      const liveDigests = new Set([...bucket.snapshots.values()].map((m) => m?.manifestDigest).filter(Boolean));
+      for (const d of bucket.filesByDigest.keys()) {
+        if (!liveDigests.has(d)) bucket.filesByDigest.delete(d);
+      }
+    }
     return;
   }
   const dir = path.join(stateDir, "snapshots", safeTaskSlug(taskId));
@@ -435,6 +496,8 @@ async function captureGitSnapshot({ workspaceRoot, gitProbe }) {
     const perFileFallback = [];
     let skippedSensitive = 0;
     let skippedToolCache = 0;
+    let unreadableCount = 0;
+    const unreadablePaths = [];
     let truncated = false;
 
     for (const item of dirty) {
@@ -456,13 +519,25 @@ async function captureGitSnapshot({ workspaceRoot, gitProbe }) {
 
       const absPath = path.resolve(repoRoot, gitRel);
       let st = null;
+      let lstatErr = null;
       try {
         st = await lstat(absPath);
-      } catch {
+      } catch (err) {
+        lstatErr = err;
         st = null;
       }
 
-      if (!st || item.xy.includes("D")) {
+      if (!st) {
+        // 严格区分“确实不存在（ENOENT）”与“权限/IO 读取失败”，禁止把暂时不可读文件误当成已删除
+        if (lstatErr && lstatErr.code !== "ENOENT" && !item.xy.includes("D")) {
+          unreadableCount += 1;
+          if (unreadablePaths.length < 20) unreadablePaths.push(wsRel || gitRel);
+          continue;
+        }
+        indexRecords.push(`0 0000000000000000000000000000000000000000\t${gitRel}`);
+        continue;
+      }
+      if (item.xy.includes("D")) {
         indexRecords.push(`0 0000000000000000000000000000000000000000\t${gitRel}`);
         continue;
       }
@@ -472,9 +547,9 @@ async function captureGitSnapshot({ workspaceRoot, gitProbe }) {
       // v2.1 M1：把 N 个串行 `git hash-object` 子进程合并为 1 次 `--stdin-paths` 批处理（Windows 提速 ~5-10×），
       // 依然强制 `--no-filters` 彻底阻断 .gitattributes clean filter RCE；含换行/引号路径走单文件兜底。
       if (!/[\r\n"]/u.test(gitRel)) {
-        batchCandidates.push({ gitRel, absPath, mode });
+        batchCandidates.push({ gitRel, wsRel, absPath, mode });
       } else {
-        perFileFallback.push({ gitRel, absPath, mode });
+        perFileFallback.push({ gitRel, wsRel, absPath, mode });
       }
     }
 
@@ -498,7 +573,11 @@ async function captureGitSnapshot({ workspaceRoot, gitProbe }) {
 
     for (const c of perFileFallback) {
       const hashRes = await runGitExec(repoRoot, ["hash-object", "-w", "--no-filters", "--", c.absPath], { env });
-      if (!hashRes.ok || !hashRes.stdout.trim()) continue;
+      if (!hashRes.ok || !hashRes.stdout.trim()) {
+        unreadableCount += 1;
+        if (unreadablePaths.length < 20) unreadablePaths.push(c.wsRel || c.gitRel);
+        continue;
+      }
       indexRecords.push(`${c.mode} ${hashRes.stdout.trim()}\t${c.gitRel}`);
     }
 
@@ -530,7 +609,10 @@ async function captureGitSnapshot({ workspaceRoot, gitProbe }) {
       dirtyCount: dirty.length,
       skippedSensitive,
       skippedToolCache,
+      unreadableCount,
+      ...(unreadablePaths.length ? { unreadablePaths } : {}),
       truncated,
+      incomplete: Boolean(truncated || unreadableCount > 0),
       at: Date.now(),
     };
   } finally {
@@ -543,7 +625,7 @@ async function captureGitSnapshot({ workspaceRoot, gitProbe }) {
  * 2. 非 Git 目录模式安全快照（lstat 防环路 + SHA-256 清单 + 轻量备份）
  * ------------------------------------------------------------------ */
 
-async function scanWorkspaceManifest({ workspaceRoot, stateDir, taskId, saveBlobs = true }) {
+async function scanWorkspaceManifest({ workspaceRoot, stateDir, taskId, saveBlobs = true, pin = false }) {
   const rootReal = await realpath(workspaceRoot);
   let stateReal = null;
   if (stateDir) {
@@ -556,6 +638,9 @@ async function scanWorkspaceManifest({ workspaceRoot, stateDir, taskId, saveBlob
   let fileCount = 0;
   let skippedSensitive = 0;
   let skippedToolCache = 0;
+  let unreadableCount = 0;
+  const unreadablePaths = [];
+  let unhashedLargeFiles = 0;
   let truncated = false;
 
   async function walk(currentDir, relPrefix) {
@@ -567,6 +652,8 @@ async function scanWorkspaceManifest({ workspaceRoot, stateDir, taskId, saveBlob
     try {
       entries = await readdir(currentDir, { withFileTypes: true });
     } catch {
+      unreadableCount += 1;
+      if (unreadablePaths.length < 20) unreadablePaths.push(relPrefix || ".");
       return;
     }
     for (const entry of entries) {
@@ -591,7 +678,11 @@ async function scanWorkspaceManifest({ workspaceRoot, stateDir, taskId, saveBlob
       let st;
       try {
         st = await lstat(abs);
-      } catch {
+      } catch (err) {
+        if (err?.code !== "ENOENT") {
+          unreadableCount += 1;
+          if (unreadablePaths.length < 20) unreadablePaths.push(rel);
+        }
         continue;
       }
       // 严禁跟随符号链接/Windows Junction，防目录环路与越界读盘
@@ -600,7 +691,11 @@ async function scanWorkspaceManifest({ workspaceRoot, stateDir, taskId, saveBlob
         let dirReal;
         try {
           dirReal = await realpath(abs);
-        } catch {
+        } catch (err) {
+          if (err?.code !== "ENOENT") {
+            unreadableCount += 1;
+            if (unreadablePaths.length < 20) unreadablePaths.push(rel);
+          }
           continue;
         }
         const key = process.platform === "win32" ? dirReal.toLowerCase() : dirReal;
@@ -619,13 +714,24 @@ async function scanWorkspaceManifest({ workspaceRoot, stateDir, taskId, saveBlob
             const buf = await readFile(abs);
             const hash = sha256Buf(buf);
             const backedUp = saveBlobs ? await saveManifestBlob({ stateDir, taskId, hash, buf }) : false;
-            files[rel] = { sha256: hash, size: st.size, mtimeMs: Math.trunc(st.mtimeMs), backedUp };
+            files[rel] = { sha256: hash, size: st.size, mtimeMs: Math.trunc(st.mtimeMs), backedUp, contentHashed: true };
           } catch {
-            /* skip unreadable */
+            unreadableCount += 1;
+            if (unreadablePaths.length < 20) unreadablePaths.push(rel);
+          }
+        } else if (st.size <= MAX_HASH_LARGE_FILE_BYTES) {
+          // 大文件（512 KiB ~ 64 MiB）流式计算真实 SHA-256（O(1) 内存），防止同大小同时间戳内容替换逃逸零增量审计
+          try {
+            const hash = await sha256FileStreaming(abs);
+            files[rel] = { sha256: hash, size: st.size, mtimeMs: Math.trunc(st.mtimeMs), backedUp: false, contentHashed: true };
+          } catch {
+            unreadableCount += 1;
+            if (unreadablePaths.length < 20) unreadablePaths.push(rel);
           }
         } else {
-          // 大文件只记元信息指纹，不读入内存
-          files[rel] = { sha256: `large:${st.size}:${Math.trunc(st.mtimeMs)}`, size: st.size, mtimeMs: Math.trunc(st.mtimeMs), backedUp: false };
+          // 超大文件（>64 MiB）不读全量内容，显式标记 contentHashed:false 供零增量认证识别
+          unhashedLargeFiles += 1;
+          files[rel] = { sha256: `large:${st.size}:${Math.trunc(st.mtimeMs)}`, size: st.size, mtimeMs: Math.trunc(st.mtimeMs), backedUp: false, contentHashed: false };
         }
       }
     }
@@ -636,8 +742,24 @@ async function scanWorkspaceManifest({ workspaceRoot, stateDir, taskId, saveBlob
   const manifestDigest = createHash("sha256")
     .update(Object.keys(files).sort().map((k) => `${k}:${files[k].sha256}`).join("\n"), "utf8")
     .digest("hex");
-  const manifest = { id: snapId, workspaceRoot: rootReal, manifestDigest, at: Date.now(), files, fileCount, skippedSensitive, skippedToolCache, truncated };
-  await saveManifestSnapshot({ stateDir, taskId, snapId, manifest });
+  const incomplete = Boolean(truncated || unreadableCount > 0);
+  const manifest = {
+    id: snapId,
+    workspaceRoot: rootReal,
+    manifestDigest,
+    at: Date.now(),
+    files,
+    fileCount,
+    skippedSensitive,
+    skippedToolCache,
+    unreadableCount,
+    ...(unreadablePaths.length ? { unreadablePaths } : {}),
+    unhashedLargeFiles,
+    hasUnhashedFiles: unhashedLargeFiles > 0,
+    truncated,
+    incomplete,
+  };
+  await saveManifestSnapshot({ stateDir, taskId, snapId, manifest, pin });
   return {
     ok: true,
     mode: "manifest",
@@ -647,7 +769,12 @@ async function scanWorkspaceManifest({ workspaceRoot, stateDir, taskId, saveBlob
     fileCount,
     skippedSensitive,
     skippedToolCache,
+    unreadableCount,
+    ...(unreadablePaths.length ? { unreadablePaths } : {}),
+    unhashedLargeFiles,
+    hasUnhashedFiles: unhashedLargeFiles > 0,
     truncated,
+    incomplete,
     at: manifest.at,
   };
 }
@@ -664,7 +791,7 @@ async function probeGitRepoFast(workspaceRoot) {
 }
 
 /** 捕获当前工作区快照（自动选择 Git 无侵入 plumbing 或非 Git 安全清单）。 */
-export async function captureWorkspaceSnapshot({ workspaceRoot, stateDir = "", taskId = "default" } = {}) {
+export async function captureWorkspaceSnapshot({ workspaceRoot, stateDir = "", taskId = "default", pin = false } = {}) {
   if (!workspaceRoot || typeof workspaceRoot !== "string") {
     return { ok: false, reason: "workspace-root-missing" };
   }
@@ -674,7 +801,7 @@ export async function captureWorkspaceSnapshot({ workspaceRoot, stateDir = "", t
       const gitSnap = await captureGitSnapshot({ workspaceRoot, gitProbe });
       if (gitSnap.ok) return gitSnap;
     }
-    return await scanWorkspaceManifest({ workspaceRoot, stateDir, taskId, saveBlobs: true });
+    return await scanWorkspaceManifest({ workspaceRoot, stateDir, taskId, saveBlobs: true, pin });
   } catch (err) {
     return { ok: false, reason: "snapshot-failed", detail: String(err?.message ?? err) };
   }
@@ -1042,6 +1169,8 @@ export async function computeStageDiffAudit({
     currentSnapshot: latest,
     unifiedDiff: rawDiff.unifiedDiff,
     truncated: Boolean(baseline?.truncated || latest?.truncated),
+    incomplete: Boolean(baseline?.incomplete || latest?.incomplete || baseline?.truncated || latest?.truncated),
+    hasUnhashedFiles: Boolean(baseline?.hasUnhashedFiles || latest?.hasUnhashedFiles),
   };
 }
 
@@ -1058,20 +1187,77 @@ export async function readFileDiffExcerpt({
   if (!res.ok) return res;
   let text = res.unifiedDiff || "";
   if (file) {
-    const norm = toPosix(file).replace(/^\.\//u, "");
-    const sections = text.split(/(?=^diff --git )/mu);
-    const matched = sections.filter((sec) => {
-      const firstLine = sec.split(/\r?\n/u, 1)[0] ?? "";
-      const m = firstLine.match(/^diff --git "?a\/(.+?)"? "?b\/(.+?)"?$/u);
-      if (m) return toPosix(m[1]) === norm || toPosix(m[2]) === norm;
-      return firstLine === `diff --git a/${norm} b/${norm}`;
-    });
-    text = matched.join("");
+    const rawStr = String(file).trim();
+    let norm = toPosix(rawStr).replace(/^\.\//u, "");
+    if (workspaceRoot && path.isAbsolute(rawStr)) {
+      const rel = path.relative(path.resolve(workspaceRoot), path.resolve(rawStr));
+      if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) {
+        norm = toPosix(rel).replace(/^\.\//u, "");
+      }
+    }
+    // 指定单文件时直接按该路径重建差异，不受前 50 文件或总 diff 体积截断限制
+    const latest = res.currentSnapshot;
+    if (baseline?.mode === "git" && latest?.mode === "git") {
+      const repoRoot = baseline.repoRoot;
+      const relSubdir = baseline.relSubdir || "";
+      const gitRel = relSubdir ? `${relSubdir}/${norm}` : norm;
+      const noFilterFlags = await collectFilterDisableFlags(repoRoot);
+      const patchRes = await runGitExec(repoRoot, [
+        "--literal-pathspecs",
+        ...noFilterFlags,
+        "-c", "core.quotepath=false",
+        "diff-tree", "-p", "-U3", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames",
+        ...(relSubdir ? [`--relative=${relSubdir}`] : []),
+        baseline.treeSha, latest.treeSha, "--", gitRel,
+      ]);
+      text = patchRes.ok ? patchRes.stdout : "";
+    } else if (baseline?.mode === "manifest" && latest?.mode === "manifest") {
+      const baseM = await loadManifestSnapshot({ stateDir, taskId, snapId: baseline.id });
+      const currM = await loadManifestSnapshot({ stateDir, taskId, snapId: latest.id });
+      const findEntry = (filesObj) => {
+        if (!filesObj || typeof filesObj !== "object") return { key: norm, entry: null };
+        if (Object.prototype.hasOwnProperty.call(filesObj, norm)) return { key: norm, entry: filesObj[norm] };
+        const want = pathKey(norm);
+        for (const k of Object.keys(filesObj)) {
+          if (pathKey(k) === want) return { key: k, entry: filesObj[k] };
+        }
+        return { key: norm, entry: null };
+      };
+      const beforeMatch = findEntry(baseM?.files);
+      const afterMatch = findEntry(currM?.files);
+      const before = beforeMatch.entry;
+      const after = afterMatch.entry;
+      const displayPath = afterMatch.entry ? afterMatch.key : beforeMatch.key;
+      if (before || after) {
+        if (before && after && before.sha256 === after.sha256) {
+          text = "";
+        } else {
+          const beforeBuf = before?.backedUp ? await readManifestBlob({ stateDir, taskId, hash: before.sha256 }) : null;
+          const afterBuf = after?.backedUp ? await readManifestBlob({ stateDir, taskId, hash: after.sha256 }) : null;
+          const oldText = !before ? null : (beforeBuf && !isProbablyBinary(beforeBuf) ? beforeBuf.toString("utf8") : null);
+          const newText = !after ? null : (afterBuf && !isProbablyBinary(afterBuf) ? afterBuf.toString("utf8") : null);
+          text = (oldText !== null || newText !== null) ? buildSimpleUnifiedDiff(displayPath, oldText, newText).text : "";
+        }
+      } else {
+        text = "";
+      }
+    } else {
+      const sections = text.split(/(?=^diff --git )/mu);
+      const matched = sections.filter((sec) => {
+        const firstLine = sec.split(/\r?\n/u, 1)[0] ?? "";
+        const m = firstLine.match(/^diff --git "?a\/(.+?)"? "?b\/(.+?)"?$/u);
+        if (m) return pathKey(toPosix(m[1])) === pathKey(norm) || pathKey(toPosix(m[2])) === pathKey(norm);
+        return firstLine === `diff --git a/${norm} b/${norm}`;
+      });
+      text = matched.join("");
+    }
   }
   return {
     ok: true,
     mode: res.audit.mode,
     changedFiles: res.audit.changedFiles,
+    totalChangedFiles: res.audit.totalChangedFiles,
+    truncatedFiles: res.audit.truncatedFiles,
     undeclaredFiles: res.audit.undeclaredFiles,
     diff: text.slice(0, 24_000),
     truncated: text.length > 24_000,
@@ -1082,16 +1268,90 @@ export async function readFileDiffExcerpt({
  * 5. 按差异文件精准回滚（零全量 checkout，绝不刷无关文件 mtime）
  * ------------------------------------------------------------------ */
 
-async function readFileFromGitTree(repoRoot, treeSha, gitRel) {
-  const res = await runGitExec(repoRoot, ["cat-file", "-p", `${treeSha}:${gitRel}`], { encoding: "buffer" });
-  return res.ok ? res.stdout : null;
+async function readGitBlobAndMode(repoRoot, treeSha, gitRel) {
+  const lsRes = await runGitExec(repoRoot, ["--literal-pathspecs", "-c", "core.quotepath=false", "ls-tree", "-z", treeSha, "--", gitRel]);
+  if (!lsRes.ok || !lsRes.stdout) return { ok: false, reason: "missing" };
+  const firstRec = lsRes.stdout.split("\0")[0] ?? "";
+  const m = firstRec.match(/^(\d{6})\s+blob\s+([0-9a-f]{40,64})\t/u);
+  if (!m) return { ok: false, reason: "missing" };
+  const mode = m[1];
+  const oid = m[2];
+  const sizeRes = await runGitExec(repoRoot, ["cat-file", "-s", oid]);
+  if (!sizeRes.ok) return { ok: false, reason: "missing" };
+  const byteSize = Number.parseInt(sizeRes.stdout.trim(), 10);
+  if (!Number.isFinite(byteSize) || byteSize < 0) return { ok: false, reason: "missing" };
+  if (byteSize > MAX_GIT_RESTORE_BLOB_BYTES) {
+    return { ok: false, reason: "oversized", byteSize, mode };
+  }
+  // 使用 spawn 流式读取，突破 execFile 8 MiB stdout 上限（支持恢复 8~64 MiB 正常 Git 对象）
+  return new Promise((resolve) => {
+    const child = spawn("git", ["cat-file", "blob", oid], {
+      cwd: repoRoot,
+      env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0" },
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const chunks = [];
+    let total = 0;
+    let settled = false;
+    const done = (val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(val);
+    };
+    const timer = setTimeout(() => {
+      try { child.kill(); } catch {}
+      done({ ok: false, reason: "timeout" });
+    }, GIT_TIMEOUT_MS * 2);
+    timer.unref?.();
+    child.stdout.on("data", (chunk) => {
+      total += chunk.length;
+      if (total > MAX_GIT_RESTORE_BLOB_BYTES) {
+        try { child.kill(); } catch {}
+        done({ ok: false, reason: "oversized", byteSize: total, mode });
+        return;
+      }
+      chunks.push(chunk);
+    });
+    child.on("error", () => done({ ok: false, reason: "missing" }));
+    child.on("close", (code) => {
+      if (code === 0) done({ ok: true, bytes: Buffer.concat(chunks), mode, byteSize: total });
+      else done({ ok: false, reason: "missing" });
+    });
+  });
+}
+
+function computeRollbackPreviewToken({ targetSnapshotId, currentSnapshotId, toRestore, toDelete }) {
+  const payload = JSON.stringify({
+    targetSnapshotId: String(targetSnapshotId ?? ""),
+    currentSnapshotId: String(currentSnapshotId ?? ""),
+    toRestore: [...toRestore].sort(),
+    toDelete: [...toDelete].sort(),
+  });
+  return createHash("sha256").update(payload, "utf8").digest("hex").slice(0, 24);
+}
+
+function matchesProtectedSibling(rel, protectedSiblingFiles) {
+  if (!Array.isArray(protectedSiblingFiles) || protectedSiblingFiles.length === 0) return false;
+  const norm = toPosix(rel).replace(/^\.\//u, "");
+  for (const pat of protectedSiblingFiles) {
+    const p = toPosix(pat).replace(/^\.\//u, "");
+    if (!p) continue;
+    if (p.includes("*") || p.includes("?")) {
+      if (globMatchesPath(p, norm)) return true;
+    } else if (pathKey(norm) === pathKey(p) || pathKey(norm).startsWith(`${pathKey(p)}/`)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
  * 将工作区精准回滚到 `targetSnapshot`（仅还原 target..current 之间发生变更的文件）。
  *
  * 保护守则：
- *   1. `dryRun: true` 只返回将丢弃/恢复的文件清单（供 Calm UI 5 秒预览），不写磁盘；
+ *   1. `dryRun: true` 只返回将丢弃/恢复的文件清单与 `previewToken`（供 UI 绑定确认），不写磁盘；
  *   2. 默认检查磁盘现状是否与 `currentSnapshot` 一致，若已被人工或外部进程修改且 `force !== true`，
  *      拒绝覆盖并返回 `externalConflicts`，防止误删用户手动改动；
  *   3. 绝不碰 target..current 未变动的文件，完全保留其他文件的 mtime 与任务前未提交改动。
@@ -1104,6 +1364,10 @@ export async function rollbackToSnapshot({
   currentSnapshot = null,
   dryRun = false,
   force = false,
+  expectedPreviewToken = null,
+  protectedSiblingFiles = [],
+  unboundedSiblingStages = [],
+  allowSiblingOverwrite = false,
 } = {}) {
   if (!workspaceRoot || !targetSnapshot?.ok) {
     return { ok: false, reason: "target-snapshot-missing", message: "缺少可回滚的阶段快照" };
@@ -1135,10 +1399,10 @@ export async function rollbackToSnapshot({
         reason: "external-check-snapshot-missing",
         message: "缺少可比对的阶段结束快照，无法核对外部人工修改，已中止回滚；确认覆盖请加 force",
       };
-    } else if (currentSnapshot.truncated === true || nowSnap.truncated === true) {
+    } else if (currentSnapshot.truncated === true || currentSnapshot.incomplete === true || nowSnap.truncated === true || nowSnap.incomplete === true) {
       externalCheckBlocked = {
         reason: "external-check-snapshot-truncated",
-        message: "阶段结束或当前工作区快照已截断，无法可靠核对外部人工修改，已中止回滚；确认覆盖请加 force",
+        message: "阶段结束或当前工作区快照不完整/已截断，无法可靠核对外部人工修改，已中止回滚；确认覆盖请加 force",
       };
     } else {
       const drift = await computeStageDiffAudit({
@@ -1148,10 +1412,10 @@ export async function rollbackToSnapshot({
         baseline: currentSnapshot,
         current: nowSnap,
       });
-      if (!drift.ok || drift.truncated === true) {
+      if (!drift.ok || drift.truncated === true || drift.incomplete === true) {
         externalCheckBlocked = {
           reason: "external-check-failed",
-          message: "无法完成外部修改核对（差异计算失败或快照截断），已中止回滚；确认覆盖请加 force",
+          message: "无法完成外部修改核对（差异计算失败或快照不完整），已中止回滚；确认覆盖请加 force",
         };
       } else if (drift.allChangedFiles.length > 0) {
         for (const f of drift.allChangedFiles) externalConflicts.push(f.path);
@@ -1170,23 +1434,45 @@ export async function rollbackToSnapshot({
     return { ok: false, reason: delta.reason || "diff-failed", message: "无法计算回滚差异" };
   }
   const snapshotTruncated = Boolean(targetSnapshot.truncated || nowSnap.truncated || delta.truncated);
+  const snapshotIncomplete = Boolean(snapshotTruncated || targetSnapshot.incomplete || nowSnap.incomplete || delta.incomplete);
 
   // 使用全量未截断 allChangedFiles，彻底杜绝 >50 文件时的静默半回滚
   const fullChanges = delta.allChangedFiles;
   const toRestore = fullChanges.filter((f) => f.status === "modified" || f.status === "deleted").map((f) => f.path);
   const toDelete = fullChanges.filter((f) => f.status === "added").map((f) => f.path);
+  const previewToken = computeRollbackPreviewToken({
+    targetSnapshotId: targetSnapshot.id,
+    currentSnapshotId: nowSnap.mode === "git" ? nowSnap.treeSha : nowSnap.manifestDigest,
+    toRestore,
+    toDelete,
+  });
 
-  // 预检所有待恢复文件的快照内容完整性（非 Git 模式下 >512 KiB 文件或丢失 blob 绝不能静默跳过后报 ok:true）
+  // 并行阶段隔离保护：检测待恢复/删除文件是否归属于其他未受影响的并行兄弟阶段；
+  // 若存在审计被截断或缺少产物边界的并行兄弟阶段，待改动非空时走 fail-closed 纳入冲突集合。
+  const siblingConflicts = [...new Set([...toRestore, ...toDelete])].filter((rel) =>
+    matchesProtectedSibling(rel, protectedSiblingFiles),
+  );
+  const unboundedSiblings = Array.isArray(unboundedSiblingStages) ? unboundedSiblingStages.filter(Boolean) : [];
+  if (unboundedSiblings.length > 0 && (toRestore.length > 0 || toDelete.length > 0) && siblingConflicts.length === 0) {
+    siblingConflicts.push(...unboundedSiblings.map((sid) => `[并行阶段 ${sid} 产物清单不完整]`));
+  }
+
+  // 预检所有待恢复文件的快照内容完整性（区分对象缺失、损坏与超大对象）
   const restorePayloads = new Map();
   const missingBackups = [];
+  const oversizedBackups = [];
   if (targetSnapshot.mode === "git") {
     const repoRoot = targetSnapshot.repoRoot;
     const relSubdir = targetSnapshot.relSubdir || "";
     for (const rel of toRestore) {
       const gitRel = relSubdir ? `${relSubdir}/${rel}` : rel;
-      const bytes = await readFileFromGitTree(repoRoot, targetSnapshot.treeSha, gitRel);
-      if (bytes === null) missingBackups.push(rel);
-      else if (!dryRun) restorePayloads.set(rel, bytes);
+      const obj = await readGitBlobAndMode(repoRoot, targetSnapshot.treeSha, gitRel);
+      if (!obj.ok) {
+        if (obj.reason === "oversized") oversizedBackups.push({ path: rel, byteSize: obj.byteSize });
+        else missingBackups.push(rel);
+      } else if (!dryRun) {
+        restorePayloads.set(rel, { bytes: obj.bytes, mode: obj.mode });
+      }
     }
   } else {
     const targetManifest = await loadManifestSnapshot({ stateDir, taskId, snapId: targetSnapshot.id });
@@ -1197,7 +1483,7 @@ export async function rollbackToSnapshot({
       const entry = targetManifest.files?.[rel];
       const bytes = entry?.backedUp ? await readManifestBlob({ stateDir, taskId, hash: entry.sha256 }) : null;
       if (bytes === null) missingBackups.push(rel);
-      else if (!dryRun) restorePayloads.set(rel, bytes);
+      else if (!dryRun) restorePayloads.set(rel, { bytes, mode: null });
     }
   }
 
@@ -1207,23 +1493,55 @@ export async function rollbackToSnapshot({
       dryRun: true,
       mode: targetSnapshot.mode,
       targetSnapshotId: targetSnapshot.id,
+      previewToken,
       toRestore,
       toDelete,
       externalConflicts,
+      siblingConflicts,
       missingBackups,
+      oversizedBackups,
       truncated: snapshotTruncated,
+      incomplete: snapshotIncomplete,
       ...(externalCheckBlocked ? { externalCheckWarning: externalCheckBlocked.message } : {}),
       totalAffected: toRestore.length + toDelete.length,
     };
   }
 
-  // 任一快照被截断时清单不完整，不能据此判定文件“新增”并删除，写盘前无条件中止自动回滚
-  if (snapshotTruncated) {
+  // 若调用方绑定了预览令牌（如 UI 确认回滚），预览后工作区发生任何变动（包括新增文件）都必须拒绝并要求重新预览
+  if (typeof expectedPreviewToken === "string" && expectedPreviewToken.trim() && expectedPreviewToken.trim() !== previewToken) {
     return {
       ok: false,
-      reason: "rollback-snapshot-truncated",
-      message: "目标或当前非 Git 快照因超过文件数上限被截断，清单不完整无法安全判定新增/删除文件，已中止自动回滚且未改动磁盘",
-      truncated: true,
+      reason: "rollback-preview-stale",
+      message: "预览后工作区状态或回滚文件清单已发生变化（例如新增/修改了文件），已中止回滚，请重新预览确认",
+      expectedPreviewToken,
+      actualPreviewToken: previewToken,
+      toRestore,
+      toDelete,
+    };
+  }
+
+  // 任一快照被截断或存在不可读目录/文件时清单不完整，不能据此判定文件“新增”并删除，写盘前无条件中止自动回滚
+  if (snapshotIncomplete) {
+    return {
+      ok: false,
+      reason: snapshotTruncated ? "rollback-snapshot-truncated" : "rollback-snapshot-incomplete",
+      message: snapshotTruncated
+        ? "目标或当前非 Git 快照因超过文件数上限被截断，清单不完整无法安全判定新增/删除文件，已中止自动回滚且未改动磁盘"
+        : "目标或当前工作区快照存在无法读取的目录或文件，清单不完整无法安全判定新增/删除文件，已中止自动回滚且未改动磁盘",
+      truncated: snapshotTruncated,
+      incomplete: true,
+      toRestore,
+      toDelete,
+    };
+  }
+
+  // 并行兄弟阶段产物冲突保护：单阶段回滚绝不静默删除/覆写并行已交付兄弟阶段的文件
+  if (siblingConflicts.length > 0 && !allowSiblingOverwrite) {
+    return {
+      ok: false,
+      reason: "sibling-stage-conflict",
+      message: `以下 ${siblingConflicts.length} 个文件属于其他并行阶段产物（${siblingConflicts.slice(0, 5).join("、")}），单阶段回滚已中止以防误删兄弟阶段成果；如需整体回退请显式指定 __task__`,
+      siblingConflicts,
       toRestore,
       toDelete,
     };
@@ -1251,22 +1569,6 @@ export async function rollbackToSnapshot({
     };
   }
 
-  if (missingBackups.length > 0) {
-    return {
-      ok: false,
-      reason: "rollback-incomplete-backup",
-      message: `以下 ${missingBackups.length} 个待恢复文件缺少可读快照内容（例如非 Git 工作区中超过 512 KiB 的未备份文件），已中止回滚且未改动磁盘：${missingBackups.slice(0, 5).join("、")}`,
-      missingBackups,
-      skippedFiles: missingBackups,
-      toRestore,
-      toDelete,
-    };
-  }
-
-  const restoredFiles = [];
-  const deletedFiles = [];
-  const skippedFiles = [];
-
   // 回滚前全量路径安全预检：发现任何穿越路径、绝对路径或符号链接/联接点立即整体中止，不落半截改动
   const unsafePaths = [];
   const safeTargets = new Map();
@@ -1285,12 +1587,53 @@ export async function rollbackToSnapshot({
     };
   }
 
+  if (oversizedBackups.length > 0) {
+    return {
+      ok: false,
+      reason: "rollback-blob-too-large",
+      message: `以下 ${oversizedBackups.length} 个 Git 历史对象超过单文件自动恢复上限（64 MiB）：${oversizedBackups.slice(0, 5).map((x) => x.path).join("、")}，已中止回滚且未改动磁盘`,
+      oversizedBackups,
+      missingBackups,
+      toRestore,
+      toDelete,
+    };
+  }
+
+  if (missingBackups.length > 0) {
+    return {
+      ok: false,
+      reason: "rollback-incomplete-backup",
+      message: `以下 ${missingBackups.length} 个待恢复文件缺少可读或校验通过的快照内容（例如非 Git 工作区超过 512 KiB 或备份损坏），已中止回滚且未改动磁盘：${missingBackups.slice(0, 5).join("、")}`,
+      missingBackups,
+      skippedFiles: missingBackups,
+      toRestore,
+      toDelete,
+    };
+  }
+
+  const restoredFiles = [];
+  const failedRestores = [];
+  const deletedFiles = [];
+  const skippedFiles = [];
+
   for (const rel of toRestore) {
     const abs = safeTargets.get(rel);
-    const bytes = restorePayloads.get(rel);
-    await mkdir(path.dirname(abs), { recursive: true });
-    await writeFile(abs, bytes);
-    restoredFiles.push(rel);
+    const payload = restorePayloads.get(rel);
+    try {
+      await writeFileAtomicBytes(abs, payload.bytes);
+      if (process.platform !== "win32" && payload.mode) {
+        const wantExec = payload.mode === "100755";
+        await chmod(abs, wantExec ? 0o755 : 0o644);
+        const stAfter = await lstat(abs);
+        const hasExec = Boolean(stAfter.mode & 0o111);
+        if (hasExec !== wantExec) {
+          throw new Error(`mode mismatch after chmod (expected ${payload.mode})`);
+        }
+      }
+      restoredFiles.push(rel);
+    } catch (err) {
+      failedRestores.push({ path: rel, error: String(err?.message ?? err), code: err?.code ?? null });
+    }
   }
   const failedDeletes = [];
   for (const rel of toDelete) {
@@ -1299,15 +1642,19 @@ export async function rollbackToSnapshot({
     if (delRes.ok) deletedFiles.push(rel);
     else failedDeletes.push({ path: rel, error: delRes.error, code: delRes.code });
   }
-  if (failedDeletes.length > 0) {
+  if (failedRestores.length > 0 || failedDeletes.length > 0) {
+    const partialMutation = restoredFiles.length > 0 || deletedFiles.length > 0;
+    const reason = failedRestores.length > 0 ? "rollback-partial-failure" : "rollback-delete-failed";
     return {
       ok: false,
       dryRun: false,
       mode: targetSnapshot.mode,
       targetSnapshotId: targetSnapshot.id,
-      reason: "rollback-delete-failed",
-      message: `回滚未能删除 ${failedDeletes.length} 个新建文件（${failedDeletes.slice(0, 5).map((d) => d.path).join("、")}），磁盘仍残留部分文件`,
+      reason,
+      partialMutation,
+      message: `回滚未完全完成：恢复失败 ${failedRestores.length} 项、删除失败 ${failedDeletes.length} 项（已完成恢复 ${restoredFiles.length} / 删除 ${deletedFiles.length}）`,
       restoredFiles,
+      failedRestores,
       deletedFiles,
       failedDeletes,
       skippedFiles,

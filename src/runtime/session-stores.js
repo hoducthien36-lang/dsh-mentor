@@ -90,7 +90,10 @@ export async function createSessionStores(factory, config) {
       const found = findSession(safe.sessionId);
       if (found) return found;
       const key = createHash("sha256").update(safe.sessionId).digest("hex").slice(0, 32);
-      return stores.get(key) ?? selected;
+      const byKey = stores.get(key);
+      if (byKey) return byKey;
+      // 显式按 sessionId 查询未知会话时返回空只读视图，绝不回退到其他会话的全局 selected 误导归属
+      return { get: () => null, settings: config };
     }
     return selected;
   };
@@ -106,7 +109,12 @@ export async function createSessionStores(factory, config) {
     };
     const root = rootKey(current.workspaceRoot);
 
-    const candidates = all().map(store => store.get());
+    const MAX_PROJECT_HISTORY = 30;
+    const MAX_ARCHIVE_SCAN = 500;
+    const candidates = all().map(store => store.get()).filter(
+      (t) => t && typeof t.workspaceRoot === "string" && t.workspaceRoot.trim() && rootKey(t.workspaceRoot) === root,
+    );
+    const seenIds = new Set([current.id, ...candidates.map((t) => t.id)]);
     if (config.stateDir) {
       const dir = path.join(config.stateDir, "history");
       try {
@@ -117,17 +125,30 @@ export async function createSessionStores(factory, config) {
           try { return { file, time: (await stat(file)).mtimeMs }; }
           catch { return null; }
         }));
-        for (const item of files.filter(Boolean).sort((a, b) => b.time - a.time).slice(0, 30)) {
-          try { candidates.push(JSON.parse(await readFile(item.file, "utf8"))); } catch {}
+        const sortedFiles = files.filter(Boolean).sort((a, b) => b.time - a.time).slice(0, MAX_ARCHIVE_SCAN);
+        let matchedArchiveCount = 0;
+        // 先按项目过滤，再截断至 30 条本项目历史，避免其他项目的归档把本项目样本全部挤掉
+        for (const item of sortedFiles) {
+          if (matchedArchiveCount >= MAX_PROJECT_HISTORY) break;
+          try {
+            const parsed = JSON.parse(await readFile(item.file, "utf8"));
+            if (!parsed || typeof parsed.workspaceRoot !== "string" || !parsed.workspaceRoot.trim()) continue;
+            if (rootKey(parsed.workspaceRoot) !== root) continue;
+            if (seenIds.has(parsed.id)) continue;
+            seenIds.add(parsed.id);
+            candidates.push(parsed);
+            matchedArchiveCount += 1;
+          } catch {}
         }
       } catch (error) { if (error?.code !== "ENOENT") throw error; }
     }
     const history = [];
     const seen = new Set([current.id]);
-    for (const task of candidates.filter(Boolean).sort((a, b) => b.updatedAt - a.updatedAt)) {
+    for (const task of candidates.filter(Boolean).sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))) {
       if (seen.has(task.id) || typeof task.workspaceRoot !== "string" || !task.workspaceRoot.trim() || rootKey(task.workspaceRoot) !== root) continue;
       seen.add(task.id);
       history.push(task);
+      if (history.length >= MAX_PROJECT_HISTORY) break;
     }
     return history;
   }
@@ -208,6 +229,7 @@ export async function createSessionStores(factory, config) {
       for (const store of all()) store.shuttingDown = true;
     },
     lessons,
+    projectHistory,
     projectLessons,
     async calibration(current, workClass, stageCount) {
       return workClass ? calibrateWork(await projectHistory(current),workClass,stageCount) : null;

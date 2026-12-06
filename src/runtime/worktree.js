@@ -13,7 +13,7 @@
 
 import { execFile } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { appendFile, lstat, mkdir, readFile, realpath, unlink, writeFile } from "node:fs/promises";
+import { appendFile, lstat, mkdir, readFile, realpath, rename, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { collectFilterDisableFlags, isBenignExternalCachePath } from "./workspace-diff.js";
@@ -393,6 +393,57 @@ function sha256Text(text) {
   return createHash("sha256").update(String(text ?? ""), "utf8").digest("hex");
 }
 
+async function writeFileAtomicText(targetAbs, text) {
+  const dir = path.dirname(targetAbs);
+  const tmpPath = path.join(dir, `.${path.basename(targetAbs)}.mentor-tmp-${process.pid}-${randomBytes(4).toString("hex")}`);
+  try {
+    await writeFile(tmpPath, text, "utf8");
+    await rename(tmpPath, targetAbs);
+  } catch (err) {
+    await unlinkSilent(tmpPath);
+    throw err;
+  }
+}
+
+async function applyAtomicTextBatch(items, getContent, getRollbackContent) {
+  const applied = [];
+  for (const item of items) {
+    try {
+      await writeFileAtomicText(item.safeAbs, getContent(item));
+      applied.push(item);
+    } catch (err) {
+      const failedFile = item.rel;
+      const error = String(err?.message ?? err);
+      const compensatedFiles = [];
+      const compensationFailures = [];
+      for (const prev of [...applied].reverse()) {
+        try {
+          await writeFileAtomicText(prev.safeAbs, getRollbackContent(prev));
+          compensatedFiles.push(prev.rel);
+        } catch (compErr) {
+          compensationFailures.push({ rel: prev.rel, error: String(compErr?.message ?? compErr) });
+        }
+      }
+      return {
+        ok: false,
+        appliedFiles: applied.map((x) => x.rel),
+        failedFile,
+        error,
+        compensatedFiles,
+        compensationFailures,
+      };
+    }
+  }
+  return {
+    ok: true,
+    appliedFiles: applied.map((x) => x.rel),
+    failedFile: null,
+    error: null,
+    compensatedFiles: [],
+    compensationFailures: [],
+  };
+}
+
 export async function revertStructuralMerge({ repoRoot, snapshots = [], stageId = "unknown" }) {
   if (!repoRoot || !Array.isArray(snapshots) || snapshots.length === 0) {
     return { ok: false, reason: "missing-structural-snapshots" };
@@ -434,20 +485,23 @@ export async function revertStructuralMerge({ repoRoot, snapshots = [], stageId 
         conflictedFiles,
       };
     }
-    const written = [];
-    try {
-      for (const item of validated) {
-        await writeFile(item.safeAbs, item.prevText, "utf8");
-        written.push(item);
-      }
-      return { ok: true, stageId, restoredFiles: written.map((w) => w.rel) };
-    } catch (err) {
-      // 中途写盘失败时尽力逆序恢复已改写的文件回 liveText，避免半回滚状态
-      for (const w of [...written].reverse()) {
-        try { await writeFile(w.safeAbs, w.liveText, "utf8"); } catch {}
-      }
-      return { ok: false, reason: "structural-revert-write-failed", detail: String(err?.message ?? err), restoredFiles: [] };
+    const batch = await applyAtomicTextBatch(
+      validated,
+      (item) => item.prevText,
+      (item) => item.liveText,
+    );
+    if (!batch.ok) {
+      return {
+        ok: false,
+        reason: "structural-revert-write-failed",
+        detail: `原子撤销 ${batch.failedFile} 失败：${batch.error}`,
+        failedFile: batch.failedFile,
+        compensatedFiles: batch.compensatedFiles,
+        compensationFailures: batch.compensationFailures,
+        restoredFiles: [],
+      };
     }
+    return { ok: true, stageId, restoredFiles: batch.appliedFiles };
   });
 }
 
@@ -619,20 +673,12 @@ export async function mergeWorktreeSequential({
                 results.push({ stageId: item.stageId, branch: item.branch, status: "aborted", keepBranch: true, detail: "任务已取消/修订或批次失效，终止结构化合入" });
                 continue;
               }
-              const written = [];
-              let writeErr = null;
-              try {
-                for (const w of resolvedWrites) {
-                  await writeFile(w.safeAbs, w.mergedText, "utf8");
-                  written.push(w);
-                }
-              } catch (err) {
-                writeErr = err;
-                for (const w of written.reverse()) {
-                  try { await writeFile(w.safeAbs, w.prevText, "utf8"); } catch {}
-                }
-              }
-              if (!writeErr) {
+              const batch = await applyAtomicTextBatch(
+                resolvedWrites,
+                (w) => w.mergedText,
+                (w) => w.prevText,
+              );
+              if (batch.ok) {
                 structuralMerged = true;
                 results.push({
                   stageId: item.stageId,
@@ -653,6 +699,20 @@ export async function mergeWorktreeSequential({
                     })),
                   },
                 });
+              } else {
+                halted = true;
+                haltReason = "structural-merge-write-failed";
+                results.push({
+                  stageId: item.stageId,
+                  branch: item.branch,
+                  status: "structural-write-failed",
+                  keepBranch: true,
+                  detail: `结构化三路合并写入 ${batch.failedFile} 失败：${batch.error}`,
+                  failedFile: batch.failedFile,
+                  compensatedFiles: batch.compensatedFiles,
+                  compensationFailures: batch.compensationFailures,
+                });
+                continue;
               }
             }
           }

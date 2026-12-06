@@ -24,17 +24,28 @@ export function buildReviewCoverageLedger(task, job, events = []) {
   }
 
   const scopeMap = new Map();
+  let denominatorTruncated = false;
+  let truncatedOmittedCount = 0;
   const addScope = (raw) => {
     const rel = normRel(raw);
     if (!rel) return;
     const key = pathKey(rel);
     if (!scopeMap.has(key)) scopeMap.set(key, rel);
   };
-  if (job.kind === "stage" && job.stageId) {
-    const audit = task.lastDiffAudits?.[job.stageId];
-    for (const f of Array.isArray(audit?.changedFiles) ? audit.changedFiles : []) {
+  const collectAuditScope = (audit) => {
+    const listed = Array.isArray(audit?.changedFiles) ? audit.changedFiles : [];
+    for (const f of listed) {
       addScope(typeof f === "string" ? f : f?.path);
     }
+    const reportedTotal = Number.isFinite(audit?.totalChangedFiles) ? Math.max(0, Math.trunc(audit.totalChangedFiles)) : listed.length;
+    if (audit?.truncatedFiles === true || reportedTotal > listed.length) {
+      denominatorTruncated = true;
+      truncatedOmittedCount += Math.max(0, reportedTotal - listed.length);
+    }
+  };
+  if (job.kind === "stage" && job.stageId) {
+    const audit = task.lastDiffAudits?.[job.stageId];
+    collectAuditScope(audit);
     if (scopeMap.size === 0) {
       const stage = (task.stages ?? []).find((s) => s && s.id === job.stageId);
       for (const wp of Array.isArray(stage?.writePaths) ? stage.writePaths : []) {
@@ -43,9 +54,7 @@ export function buildReviewCoverageLedger(task, job, events = []) {
     }
   } else if (job.kind === "completion") {
     for (const audit of Object.values(task.lastDiffAudits ?? {})) {
-      for (const f of Array.isArray(audit?.changedFiles) ? audit.changedFiles : []) {
-        addScope(typeof f === "string" ? f : f?.path);
-      }
+      collectAuditScope(audit);
     }
   }
 
@@ -207,13 +216,20 @@ export function buildReviewCoverageLedger(task, job, events = []) {
   const scopeFiles = scopeEntries.map(([, display]) => display);
   const inspectedFiles = scopeEntries.filter(([k]) => inspectedKeys.has(k)).map(([, display]) => display);
   const uninspectedFiles = scopeEntries.filter(([k]) => !inspectedKeys.has(k)).map(([, display]) => display);
-  const coveragePct = scopeFiles.length > 0 ? Math.round((inspectedFiles.length / scopeFiles.length) * 100) : 100;
+  const totalScopeFiles = scopeFiles.length + (denominatorTruncated ? truncatedOmittedCount : 0);
+  const effectiveDenominator = denominatorTruncated
+    ? Math.max(totalScopeFiles, scopeFiles.length + (truncatedOmittedCount > 0 ? 0 : 1))
+    : scopeFiles.length;
+  const rawPct = effectiveDenominator > 0 ? Math.round((inspectedFiles.length / effectiveDenominator) * 100) : 100;
+  // 分母被截断时绝不虚报 100% 覆盖率，同时明确标示 denominatorTruncated + coverageUnknown
+  const coveragePct = denominatorTruncated ? Math.min(rawPct, 99) : rawPct;
 
   return {
     scopeFiles,
     inspectedFiles,
     uninspectedFiles,
     coveragePct,
+    ...(denominatorTruncated ? { denominatorTruncated: true, totalScopeFiles, coverageUnknown: true } : {}),
     ...(unknownCoverageCalls > 0 ? { coverageUnknown: true, unknownCoverageCalls } : {}),
   };
 }

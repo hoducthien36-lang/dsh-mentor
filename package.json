@@ -1,6 +1,6 @@
 {
   "name": "dsh-mentor",
-  "version": "2.5.0",
+  "version": "2.5.1",
   "description": "Clean-room DSH v2.5 Self-Driving Verification & ARBITER plugin: Fast-First Triage + Conformal Escalation, Optimistic Async Plan Audit, ARBITER Zero-FS Counterexample Probe Sandbox, Never-Again Declarative Rule Compiler, Review-ROI Governor & Compute Budget, Coverage Ledger & Denial Resampling, 1-Turn Blind-First Review, 5ms Negative-Space Hazards, 20-Module Cold-Start Isolation, Human-Attention Inbox & Live Reviewer X-Ray.",
   "icon": "./icon.svg",
   "author": "hoducthien36-lang",

@@ -7,6 +7,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import os from "node:os";
 import path from "node:path";
+import { createHash } from "node:crypto";
 import { mkdtemp, mkdir, writeFile, readFile, rm } from "node:fs/promises";
 
 import { apply } from "../lib/index.js";
@@ -194,7 +195,7 @@ test("V10-ADV-3: task-passport 验签防伪造、非 Git manifest 漂移检出�
       workspaceRoot: ws,
       stages: [{ id: "s1", title: "一", criterionIds: ["c1"], writePaths: ["a.js"], prechecks: ["echo hi"] }],
       criteria: [{ id: "c1", text: "a.js ok" }],
-      nodeRuns: [{ stageId: "s1", attempt: 1, status: "accepted", reports: [{ id: "r1", evidenceFiles: [{ file: "a.js", textSha256: "abc" }] }] }],
+      nodeRuns: [{ stageId: "s1", attempt: 1, status: "accepted", reports: [{ id: "r1", evidenceFiles: [{ file: "a.js", textSha256: createHash("sha256").update("export const a = 1;\n").digest("hex") }] }] }],
       reviews: [],
       findings: [],
       revision: 2,

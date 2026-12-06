@@ -59,8 +59,13 @@ export function scheduleTeam(ctx, store, main, helpers) {
     });
   }
   const latest = current();
+  const hasActiveCompletionReview = Boolean(
+    latest?.pendingCheckpoint?.kind === "completion" ||
+    (latest?.reviewJobs ?? []).some((j) =>
+      j && j.kind === "completion" && j.planVersion === latest.planVersion && ["queued", "running", "retrying"].includes(j.status)),
+  );
   if (!latest || inFlight.size || computeNextStep(latest).code !== "READY_TO_COMPLETE" ||
-      latest.team.completionRequestedVersion === latest.planVersion) return started;
+      hasActiveCompletionReview || latest.team.completionRequestedVersion === latest.planVersion) return started;
 
   const reports = latest.nodeRuns.filter(run => run.status === "accepted").map(run => {
     const report = run.reports?.at(-1);
@@ -133,7 +138,7 @@ export function scheduleTeam(ctx, store, main, helpers) {
         updateTeam(store, { issue: attentionReason });
         return;
       }
-      const report = helpers.report(store, { ...worker.delivery, taskId: task.id, stageId, attempt, planVersion: task.planVersion,
+      const report = await helpers.report(store, { ...worker.delivery, taskId: task.id, stageId, attempt, planVersion: task.planVersion,
         integrationEvidence: "运行时已核对所属阶段、执行尝试和报告引用；实际交付结果由独立审查确认。" },
       { allowRuntimeEvidence: !(currentTask.stages.find(stage => stage.id === stageId)?.writePaths?.length) });
       if (!report.ok) {
