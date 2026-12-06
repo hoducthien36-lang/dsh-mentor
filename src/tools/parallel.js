@@ -9,7 +9,7 @@
  * （起会话在 s3 接线层，用 ctx.agents.create）。
  */
 
-import { globMatchesPath } from "../runtime/lessons.js";
+import { globMatchesPath, staticGlobPrefix } from "../common.js";
 
 /** 上限硬边界：配置只能落在 [1,16]，1..16 之外一律拒收 */
 export const MIN_PARALLEL = 1;
@@ -70,16 +70,6 @@ export function normalizeMaxParallel(value) {
     );
   }
   return value;
-}
-
-function staticGlobPrefix(pat) {
-  const segs = String(pat ?? "").split("/");
-  const out = [];
-  for (const s of segs) {
-    if (!s || s.includes("*") || s.includes("?")) break;
-    out.push(s);
-  }
-  return out.join("/");
 }
 
 /** 判断两个相对路径是否互相覆盖（相等、目录前缀、或含 * / ? 通配符的写域重叠） */

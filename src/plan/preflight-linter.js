@@ -22,9 +22,9 @@
 import fs from "node:fs";
 import path from "node:path";
 import { isSensitivePath } from "../review/evidence-reader.js";
-import { globMatchesPath } from "../runtime/lessons.js";
 import { computeParallelism } from "./parallelism.js";
 import { pathsOverlap } from "../tools/parallel.js";
+import { globMatchesPath, staticGlobPrefix } from "../common.js";
 import { extractHighRiskAssumptions } from "../runtime/verification-intel.js";
 
 const COMMAND_OBSERVE_RE = /(?:实测|运行测试|执行命令|退出码|exit\s*code|stdout|stderr|node\s+--test|npm\s+test|pytest|cargo\s+test|go\s+test)/iu;
@@ -80,16 +80,6 @@ function isSymlinkOutsideRoot(workspaceRoot, relPosix) {
     }
   } catch {}
   return false;
-}
-
-function staticGlobPrefix(pat) {
-  const segs = String(pat ?? "").split("/");
-  const out = [];
-  for (const s of segs) {
-    if (!s || s.includes("*") || s.includes("?")) break;
-    out.push(s);
-  }
-  return out.join("/");
 }
 
 function matchesProtectedPattern(relPath, pattern) {

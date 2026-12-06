@@ -11,15 +11,11 @@ import { ERR, MentorError } from "../errors.js";
 import { recordReviewRead } from "../runtime/checkpoints.js";
 import { runtimePayload, aggregateTaskTokenMetrics } from "../runtime/activity.js";
 import { computeNextStep } from "../state/guard.js";
-import { buildShiftHandoff, takeoverTaskSession } from "../runtime/handoff-shift.js";
 import { setLessonStatus } from "../runtime/lessons.js";
 import { captureWorkspaceSnapshot, rollbackToSnapshot } from "../runtime/workspace-diff.js";
 import { evaluatePlanRigor, normalizeRigor, RIGOR_TIERS } from "../runtime/rigor.js";
 import { VALID_EFFICIENCY_PROFILES, PROFILE_PRESETS } from "../runtime/efficiency-profile.js";
 import { analyzePlanAmbiguity } from "../plan/ambiguity-gate.js";
-import { buildVerificationReceipt } from "../review/receipt.js";
-import { buildAtifTrace, exportAtifTrace } from "../runtime/atif-trace.js";
-import { exportTaskPassport } from "../runtime/task-passport.js";
 import { setPhase } from "../runtime/phase-writer.js";
 import { PHASES } from "../state/machine.js";
 import { changeDirection, recordTeamNote, recommendWork, teamAttention, teamContext, updateTeam } from "../runtime/team.js";
@@ -31,9 +27,9 @@ import { recoverInterrupted } from "./action-guidance.js";
 async function handleTaskStatus({ args, store, task, sid, ctx, registry, human, VERSION }) {
   if (args.handoff === true) {
     const t = store.get();
-    return t
-      ? { ok: true, value: { taskId: t.id, handoffOnly: true, handoff: buildShiftHandoff(t) } }
-      : { ok: true, value: { task: null, handoffOnly: true, handoff: null } };
+    if (!t) return { ok: true, value: { task: null, handoffOnly: true, handoff: null } };
+    const { buildShiftHandoff } = await import("../runtime/handoff-shift.js");
+    return { ok: true, value: { taskId: t.id, handoffOnly: true, handoff: buildShiftHandoff(t) } };
   }
   if (args.receipt === true) {
     if (!human && task && sid && sid !== task.mainSessionId) {
@@ -41,6 +37,7 @@ async function handleTaskStatus({ args, store, task, sid, ctx, registry, human, 
     }
     const t = store.get();
     if (!t) return { ok: true, value: { task: null, receiptOnly: true, receipt: null } };
+    const { buildVerificationReceipt } = await import("../review/receipt.js");
     const rec = buildVerificationReceipt(t);
     if (!human && rec.markdown.length > 16000) rec.markdown = rec.markdown.slice(0, 16000) + "\n…(truncated)";
     return { ok: true, value: { taskId: t.id, receiptOnly: true, receipt: rec } };
@@ -49,6 +46,7 @@ async function handleTaskStatus({ args, store, task, sid, ctx, registry, human, 
     if (!human) throw new MentorError(ERR.HUMAN_REQUIRED, "导出任务护照只能由人工执行 /mentor passport export 或在面板操作");
     const t = store.get();
     if (!t) return { ok: true, value: { task: null, passportOnly: true, passport: null } };
+    const { exportTaskPassport } = await import("../runtime/task-passport.js");
     const exported = await exportTaskPassport({ task: t, stateDir: store.settings?.stateDir ?? "" });
     return { ok: true, value: { taskId: t.id, passportOnly: true, ...exported } };
   }
@@ -56,6 +54,7 @@ async function handleTaskStatus({ args, store, task, sid, ctx, registry, human, 
     if (!human) throw new MentorError(ERR.HUMAN_REQUIRED, "导出 ATIF 轨迹只能由人工执行 /mentor trace 或在面板操作");
     const t = store.get();
     if (!t) return { ok: true, value: { task: null, traceOnly: true, trace: null } };
+    const { buildAtifTrace } = await import("../runtime/atif-trace.js");
     const trace = buildAtifTrace(t, {
       pluginVersion: VERSION,
       defaultRigor: store.settings?.defaultRigor,
@@ -300,7 +299,7 @@ export function createAdminActions({ VERSION, startTeam, deliverTeamNote, contin
         }
         source = matched;
       }
-      return takeoverTaskSession({
+      return import("../runtime/handoff-shift.js").then(({ takeoverTaskSession }) => takeoverTaskSession({
         registry,
         sourceStore: source,
         targetSessionId: args.targetSessionId || sid,
@@ -309,7 +308,7 @@ export function createAdminActions({ VERSION, startTeam, deliverTeamNote, contin
           await cancelMentorRuntime(srcStore, tid, reason);
           recoverInterrupted(srcStore, "任务已交接至新会话");
         },
-      });
+      }));
     }
     if (args.taskId && args.taskId !== task?.id) {
       throw new MentorError(ERR.TASK_MISMATCH, `任务与当前会话不匹配：请求 ${args.taskId}，当前 ${task?.id ?? "（无任务）"}`, {
@@ -376,21 +375,25 @@ export function createAdminActions({ VERSION, startTeam, deliverTeamNote, contin
     }
     if (name === "mentor_receipt_build") {
       if (!task) throw new MentorError(ERR.NO_TASK, "当前没有任务");
-      return { ok: true, value: buildVerificationReceipt(task) };
+      return import("../review/receipt.js").then(({ buildVerificationReceipt }) => ({ ok: true, value: buildVerificationReceipt(task) }));
     }
     if (name === "mentor_passport_export") {
       if (!human) throw new MentorError(ERR.HUMAN_REQUIRED, "导出任务护照只能由人工触发");
       if (!task) throw new MentorError(ERR.NO_TASK, "当前没有任务");
-      return exportTaskPassport({ task, stateDir: store.settings?.stateDir ?? "" }).then((exported) =>
-        exported.ok ? { ok: true, value: exported } : { ok: false, code: "E_PASSPORT_EXPORT", message: exported.message || "导出护照失败", details: exported });
+      return import("../runtime/task-passport.js")
+        .then(({ exportTaskPassport }) => exportTaskPassport({ task, stateDir: store.settings?.stateDir ?? "" }))
+        .then((exported) =>
+          exported.ok ? { ok: true, value: exported } : { ok: false, code: "E_PASSPORT_EXPORT", message: exported.message || "导出护照失败", details: exported });
     }
     if (name === "mentor_trace_export") {
       if (!human) throw new MentorError(ERR.HUMAN_REQUIRED, "导出 ATIF 轨迹只能由人工触发");
       if (!task) throw new MentorError(ERR.NO_TASK, "当前没有任务");
-      return exportAtifTrace(store.settings?.stateDir ?? "", task, { pluginVersion: VERSION, defaultRigor: store.settings?.defaultRigor }).then((exported) => ({
-        ok: true,
-        value: { taskId: task.id, persisted: exported.persisted, file: exported.file, metrics: exported.trace.final_metrics, schemaVersion: exported.trace.schema_version },
-      }));
+      return import("../runtime/atif-trace.js")
+        .then(({ exportAtifTrace }) => exportAtifTrace(store.settings?.stateDir ?? "", task, { pluginVersion: VERSION, defaultRigor: store.settings?.defaultRigor }))
+        .then((exported) => ({
+          ok: true,
+          value: { taskId: task.id, persisted: exported.persisted, file: exported.file, metrics: exported.trace.final_metrics, schemaVersion: exported.trace.schema_version },
+        }));
     }
     if (name === "mentor_rigor_set") {
       if (!human) throw new MentorError(ERR.HUMAN_REQUIRED, "调整严格度只能由人工执行 /mentor rigor <express|standard|strict> 或在面板操作");

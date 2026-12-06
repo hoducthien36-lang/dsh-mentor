@@ -25,19 +25,11 @@ import { isPhase } from "../state/machine.js";
 import { PHASE_WRITE_FLAG } from "./phase-writer.js";
 import { loadRepoPolicy, mergeMonotonePolicy } from "./policy-cascade.js";
 import { serializeFileOp, atomicWriteJson } from "./atomic-json.js";
+import { canonicalJson } from "../common.js";
 
 export const PASSPORT_SCHEMA_VERSION = "dsh-mentor-passport/1.0";
 const MAX_PASSPORT_FILE_BYTES = 4 * 1024 * 1024;
 const HMAC_KEY_FILE = ".passport-hmac.key";
-
-function canonicalJson(value) {
-  if (value === null || value === undefined) return "null";
-  if (typeof value !== "object") return JSON.stringify(value);
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
-  // 与 JSON.stringify 严格对齐：对象中值为 undefined 的属性必须省略，防止落盘回读后摘要/HMAC 失配
-  const keys = Object.keys(value).filter((k) => value[k] !== undefined).sort();
-  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(value[k])}`).join(",")}}`;
-}
 
 function sha256Hex(input) {
   return createHash("sha256").update(input).digest("hex");

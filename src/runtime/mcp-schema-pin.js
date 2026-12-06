@@ -14,6 +14,7 @@
 
 import path from "node:path";
 import { createHash } from "node:crypto";
+import { canonicalJson } from "../common.js";
 import { readFile } from "node:fs/promises";
 import { serializeFileOp, atomicWriteJson } from "./atomic-json.js";
 
@@ -36,14 +37,6 @@ function mcpBatchDigest(list) {
 
 function pinFilePath(stateDir) {
   return path.join(stateDir, PINS_FILE_NAME);
-}
-
-function canonicalJson(value) {
-  if (value === null || value === undefined) return "null";
-  if (typeof value !== "object") return JSON.stringify(value);
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
-  const keys = Object.keys(value).filter((k) => value[k] !== undefined).sort();
-  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(value[k])}`).join(",")}}`;
 }
 
 /** 计算单个工具描述符（name + description + parameters）的规范化 SHA-256 指纹。 */

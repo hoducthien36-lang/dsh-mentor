@@ -9,8 +9,7 @@
  * 缺 encoding、缺 timeout、SQL 拼接、禁用 lint 等）与 Anthropic/Meta RADAR 负空间审查研究。
  */
 
-import { globMatchesPath } from "../runtime/lessons.js";
-import { isSafeRegexPattern } from "./rule-compiler.js";
+import { globMatchesPath, isSafeRegexPattern } from "../common.js";
 
 const MAX_HAZARDS_RETURNED = 6;
 const MAX_DIFF_LINES_SCAN = 4000;

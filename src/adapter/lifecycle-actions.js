@@ -25,11 +25,9 @@ import { PHASES } from "../state/machine.js";
 import { teamAttention } from "../runtime/team.js";
 import { observationFamily } from "../runtime/work-history.js";
 import { loadRepoPolicy, mergeMonotonePolicy } from "../runtime/policy-cascade.js";
-import { analyzeDecomposability } from "../runtime/blast-radius.js";
 import { reviewDispatchReceipt, wakeMain } from "./review-queue.js";
 import { mentorRuntimeOwners, cancelMentorRuntime, updateRuntimeReview } from "./worker-runtime.js";
 import { recoverInterrupted } from "./action-guidance.js";
-import { verifyFindingCounterexamples } from "../review/probe-sandbox.js";
 import { isWeakFastTriageRevise } from "../review/coverage-ledger.js";
 import { readEvidenceText } from "../review/evidence-reader.js";
 import { loadCreateUserMessage } from "../runtime/host-message.js";
@@ -184,14 +182,16 @@ export async function afterPlanSubmitOrAmend({
     const planSnapKey = name === "mentor_plan_submit" && (latestPlan.planVersion ?? 0) <= 1 && !hasStageActivity
       ? (effectiveCheckpoints?.__task__?.treeSha || effectiveCheckpoints?.__task__?.manifestDigest || null)
       : null;
-    const decomposability = latestPlan.workspaceRoot && (latestPlan.stages?.length ?? 0) >= 2
-      ? analyzeDecomposability({
-          workspaceRoot: latestPlan.workspaceRoot,
-          stages: latestPlan.stages,
-          maxParallel: store.settings?.maxParallelNodes ?? DEFAULT_MAX_PARALLEL,
-          workspaceStateKey: planSnapKey,
-        })
-      : null;
+    let decomposability = null;
+    if (latestPlan.workspaceRoot && (latestPlan.stages?.length ?? 0) >= 2) {
+      const { analyzeDecomposability } = await import("../runtime/blast-radius.js");
+      decomposability = analyzeDecomposability({
+        workspaceRoot: latestPlan.workspaceRoot,
+        stages: latestPlan.stages,
+        maxParallel: store.settings?.maxParallelNodes ?? DEFAULT_MAX_PARALLEL,
+        workspaceStateKey: planSnapKey,
+      });
+    }
     const preflightLint = lintPlanPreflight({
       objective: latestPlan.objective ?? "",
       criteria: latestPlan.criteria ?? [],
@@ -361,8 +361,9 @@ export async function handleReviewApply({ store, task, sid, args, exec, ctx, cfg
       return escalateFastTriageJob({ store, task, job, reason, exec, ctx, spawnReviewer });
     }
 
-    // v2.4 ARBITER 零文件系统反例探针验证（仅在 revise 附带 counterexample 时触发，零拖慢 pass）
+    // v2.4 ARBITER 零文件系统反例探针验证（仅在 revise 附带 counterexample 时按需懒加载触发，零拖慢 pass）
     if (args.verdict === "revise" && Array.isArray(args.findings) && args.findings.some((f) => f && typeof f === "object" && f.counterexample)) {
+      const { verifyFindingCounterexamples } = await import("../review/probe-sandbox.js");
       const probeCheck = verifyFindingCounterexamples(args.findings, {
         readFileContent: task.workspaceRoot
           ? (rel) => { try { return readEvidenceText(task.workspaceRoot, rel); } catch { return null; } }

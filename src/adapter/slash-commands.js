@@ -10,7 +10,6 @@ import { parseMentorCommand, helpText, formatStatus } from "../commands/channel.
 import { isSensitivePath } from "../review/evidence-reader.js";
 import { detectSuggestedPrechecks } from "../runtime/prechecks.js";
 import { getVerifyCacheStats } from "../runtime/verify-cache.js";
-import { buildShiftHandoff } from "../runtime/handoff-shift.js";
 import { computeStageDiffAudit } from "../runtime/workspace-diff.js";
 import { readTrustBattery } from "../runtime/trust-battery.js";
 import {
@@ -19,27 +18,7 @@ import {
   computeEfficiencyMetrics,
 } from "../runtime/efficiency-profile.js";
 import { analyzePlanAmbiguity, formatClarificationMarkdown } from "../plan/ambiguity-gate.js";
-import { buildVerificationReceipt } from "../review/receipt.js";
-import { exportAtifTrace, replayTraceDirectory } from "../runtime/atif-trace.js";
-import { exportTaskPassport, verifyTaskPassport, importTaskPassport, readPassportFile } from "../runtime/task-passport.js";
-import { runDiffScopedMutationTest, verifyFailToPass } from "../runtime/diff-mutation.js";
-import { trustMcpToolPin, listMcpSchemaPins } from "../runtime/mcp-schema-pin.js";
-import { evaluateTaskHealth } from "../runtime/task-health.js";
-import { computeBlastRadius } from "../runtime/blast-radius.js";
 import { attributeStageFailure } from "../runtime/verification-intel.js";
-import { appendWalEntry, executeCounterfactualRewind } from "../runtime/saga-wal.js";
-import { signVerificationReceiptDsse, verifyDsseReceiptEnvelope, loadTrustedPublicKeyPem } from "../review/provenance-dsse.js";
-import { exportTaskToSarif, importSarifFindings, mergeImportedSarifIntoTask } from "../review/sarif.js";
-import { exportTaskToOtelSpans, calibrateFromAtifTraces } from "../runtime/otel-export.js";
-import { discoverAgentsMdRules } from "../runtime/fitness-import.js";
-import { loadReviewRoiSummary, computeVerificationBudget } from "../runtime/review-roi.js";
-import {
-  compileFindingToGuardRule,
-  loadCompiledGuardRules,
-  saveCompiledGuardRule,
-  compileClosedFindingsFromTask,
-  clearCompiledGuardRules,
-} from "../review/rule-compiler.js";
 import { cancelMentorRuntime } from "./worker-runtime.js";
 import { recoverInterrupted } from "./action-guidance.js";
 
@@ -121,6 +100,7 @@ export function createSlashCommandHandler({ store, ctx, cfg, VERSION, runAction 
      if (["archived", "completed"].includes(cur.phase)) {
        return { kind: "error", text: `当前任务已处于终态（${cur.phase}），无需跨会话接班。` };
      }
+     const { buildShiftHandoff } = await import("../runtime/handoff-shift.js");
      const brief = buildShiftHandoff(cur);
      return { kind: "success", text: brief.markdown, data: brief };
    }
@@ -218,6 +198,7 @@ export function createSlashCommandHandler({ store, ctx, cfg, VERSION, runAction 
      const scoped = await store.forAgent(agent);
      const cur = scoped.get();
      if (!cur) return { kind: "error", text: "当前会话没有活跃任务，无法生成 PR 验证收据。" };
+     const { buildVerificationReceipt } = await import("../review/receipt.js");
      const rec = buildVerificationReceipt(cur);
      return { kind: "success", text: rec.markdown, data: rec };
    }
@@ -243,6 +224,7 @@ export function createSlashCommandHandler({ store, ctx, cfg, VERSION, runAction 
      const scoped = await store.forAgent(agent);
      const cur = scoped.get();
      if (!cur) return { kind: "error", text: "当前会话没有可导出的任务轨迹。" };
+     const { exportAtifTrace } = await import("../runtime/atif-trace.js");
      const exported = await exportAtifTrace(cfg.stateDir ?? "", cur, { pluginVersion: VERSION, defaultRigor: cfg.defaultRigor });
      const m = exported.trace.final_metrics;
      return {
@@ -265,6 +247,7 @@ export function createSlashCommandHandler({ store, ctx, cfg, VERSION, runAction 
        if (!checked.ok) return { kind: "error", text: `ATIF 回放安全拦截：${checked.error}` };
        resolvedTarget = checked.realPath;
      }
+     const { replayTraceDirectory } = await import("../runtime/atif-trace.js");
      const rep = await replayTraceDirectory(cfg.stateDir ?? "", resolvedTarget, { allowedRoots: wsRoot ? [wsRoot] : [] });
      const text = rep.totalTraces === 0
        ? "暂无已保存的历史 ATIF 轨迹可供回放（任务完成或执行 /mentor trace 后会生成）。"
@@ -275,6 +258,7 @@ export function createSlashCommandHandler({ store, ctx, cfg, VERSION, runAction 
    if (lowVerb === "passport") {
      const scoped = await store.forAgent(agent);
      const sub = (verbRest[0] || "export").toLowerCase();
+     const { exportTaskPassport, verifyTaskPassport, importTaskPassport } = await import("../runtime/task-passport.js");
      if (sub === "export") {
        const cur = scoped.get();
        if (!cur) return { kind: "error", text: "当前会话没有可导出护照的任务。" };
@@ -332,6 +316,7 @@ export function createSlashCommandHandler({ store, ctx, cfg, VERSION, runAction 
        ? validateCliTestSpec(verbRest[1], verbRest.slice(2))
        : { ok: true, spec: { file: "node", args: ["--test"] } };
      if (!validated.ok) return { kind: "error", text: validated.error };
+     const { runDiffScopedMutationTest } = await import("../runtime/diff-mutation.js");
      const mutRes = await runDiffScopedMutationTest({ workspaceRoot: cur.workspaceRoot, unifiedDiff: diffRes.unifiedDiff, testSpec: validated.spec });
      if (mutRes.ok && stageId && !store.shuttingDown && scoped.get()?.id === cur.id) {
        const latest = scoped.get();
@@ -352,6 +337,7 @@ export function createSlashCommandHandler({ store, ctx, cfg, VERSION, runAction 
        ? validateCliTestSpec(verbRest[1], verbRest.slice(2))
        : { ok: true, spec: { file: "node", args: ["--test"] } };
      if (!validated.ok) return { kind: "error", text: validated.error };
+     const { verifyFailToPass } = await import("../runtime/diff-mutation.js");
      const f2p = await verifyFailToPass({
        workspaceRoot: cur.workspaceRoot,
        baselineSnapshot: baseline,
@@ -365,6 +351,7 @@ export function createSlashCommandHandler({ store, ctx, cfg, VERSION, runAction 
    if (lowVerb === "health") {
      const scoped = await store.forAgent(agent);
      const cur = scoped.get();
+     const { evaluateTaskHealth } = await import("../runtime/task-health.js");
      const report = evaluateTaskHealth(cur);
      return { kind: report.ok ? "success" : "error", text: report.markdown, data: report };
    }
@@ -375,6 +362,7 @@ export function createSlashCommandHandler({ store, ctx, cfg, VERSION, runAction 
      if (!root) return { kind: "error", text: "未定位到工作区路径，无法分析影响面。" };
      const stageId = verbRest[0] || cur?.nodeRuns?.findLast?.((r) => r?.status !== "pending")?.stageId;
      const changed = (stageId ? cur?.lastDiffAudits?.[stageId]?.changedFiles : null) ?? verbRest.slice(0).map((p) => ({ path: p }));
+     const { computeBlastRadius } = await import("../runtime/blast-radius.js");
      const br = computeBlastRadius({ workspaceRoot: root, changedFiles: changed });
      return { kind: br.ok ? "success" : "error", text: br.summary || "影响面分析完成", data: br };
    }
@@ -396,6 +384,7 @@ export function createSlashCommandHandler({ store, ctx, cfg, VERSION, runAction 
      // 仅从 --postmortem 之前的参数段解析模式，避免复盘正文包含 --code/--context 劫持模式
      const mode = headTokens.includes("--context") ? "context-only" : headTokens.includes("--code") ? "code-only" : "both";
      const stageId = headTokens.find((t) => !t.startsWith("--")) || cur.nodeRuns?.findLast?.((r) => r?.status !== "pending")?.stageId || "__task__";
+     const { appendWalEntry, executeCounterfactualRewind } = await import("../runtime/saga-wal.js");
      const rw = await executeCounterfactualRewind({
        task: cur,
        checkpointId: stageId,
@@ -421,6 +410,7 @@ export function createSlashCommandHandler({ store, ctx, cfg, VERSION, runAction 
      const scoped = await store.forAgent(agent);
      const cur = scoped.get();
      const sub = (verbRest[0] || "sign").toLowerCase();
+     const { signVerificationReceiptDsse, verifyDsseReceiptEnvelope, loadTrustedPublicKeyPem } = await import("../review/provenance-dsse.js");
      if (sub === "verify") {
        const allowSelfSigned = verbRest.slice(1).includes("--allow-self-signed");
        const fileArg = verbRest.slice(1).filter((t) => t !== "--allow-self-signed").join(" ").trim();
@@ -464,6 +454,7 @@ export function createSlashCommandHandler({ store, ctx, cfg, VERSION, runAction 
      const scoped = await store.forAgent(agent);
      const cur = scoped.get();
      const sub = (verbRest[0] || "export").toLowerCase();
+     const { exportTaskToSarif, importSarifFindings, mergeImportedSarifIntoTask } = await import("../review/sarif.js");
      if (sub === "import") {
        const tokens = verbRest.slice(1);
        const dryRun = tokens.includes("--dry-run");
@@ -509,6 +500,7 @@ export function createSlashCommandHandler({ store, ctx, cfg, VERSION, runAction 
            });
            if (cfg.stateDir) {
              try {
+               const { appendWalEntry } = await import("../runtime/saga-wal.js");
                await appendWalEntry(cfg.stateDir, latest.id, {
                  type: "sarif/import",
                  payload: { added: merged.added, blockingAdded: merged.blockingAdded, skippedDuplicates: merged.skippedDuplicates, stageBreakdown: merged.stageBreakdown },
@@ -550,6 +542,7 @@ export function createSlashCommandHandler({ store, ctx, cfg, VERSION, runAction 
      const scoped = await store.forAgent(agent);
      const cur = scoped.get();
      const root = cur?.workspaceRoot || agent?.session?.header?.cwd || "";
+     const { loadReviewRoiSummary, computeVerificationBudget } = await import("../runtime/review-roi.js");
      const summary = cfg.stateDir ? await loadReviewRoiSummary(cfg.stateDir, { workspaceRoot: root }) : { totalJobs: 0, byRoute: [], advice: "未配置持久化 stateDir，仅展示当前任务预算。" };
      const budget = cur ? computeVerificationBudget(cur) : null;
      const lines = [
@@ -567,6 +560,13 @@ export function createSlashCommandHandler({ store, ctx, cfg, VERSION, runAction 
      const cur = scoped.get();
      const root = cur?.workspaceRoot || agent?.session?.header?.cwd || "";
      const sub = (verbRest[0] || "list").toLowerCase();
+     const {
+       compileFindingToGuardRule,
+       loadCompiledGuardRules,
+       saveCompiledGuardRule,
+       compileClosedFindingsFromTask,
+       clearCompiledGuardRules,
+     } = await import("../review/rule-compiler.js");
      if (sub === "add") {
        // 按独立 token "--" 分割，避免正则本身包含 --（如 --no-verify / i-- / <!--）被截断
        const sepTokenIdx = verbRest.indexOf("--", 1);
@@ -607,11 +607,16 @@ export function createSlashCommandHandler({ store, ctx, cfg, VERSION, runAction 
      const cur = scoped.get();
      if (!cur) return { kind: "error", text: "当前会话没有活跃任务，无法导出 OTel GenAI 轨迹。" };
      const tokenMetrics = cur.mainSessionId ? store.readTokenUsage?.(cur.mainSessionId) : null;
+     const { exportTaskToOtelSpans } = await import("../runtime/otel-export.js");
      const otel = exportTaskToOtelSpans(cur, { pluginVersion: VERSION, tokenMetrics });
      const spanCount = otel.resourceSpans?.[0]?.scopeSpans?.[0]?.spans?.length ?? 0;
      return { kind: "success", text: `已导出 OTel GenAI Semantic Conventions 追踪（共 ${spanCount} 个 Span）。`, data: otel };
    }
    if (lowVerb === "calibrate") {
+     const [{ replayTraceDirectory }, { calibrateFromAtifTraces }] = await Promise.all([
+       import("../runtime/atif-trace.js"),
+       import("../runtime/otel-export.js"),
+     ]);
      const rep = cfg.stateDir ? await replayTraceDirectory(cfg.stateDir, null) : { results: [] };
      const traces = (rep.results ?? []).map((x) => x.trace).filter(Boolean);
      const cal = calibrateFromAtifTraces(traces);
@@ -620,6 +625,7 @@ export function createSlashCommandHandler({ store, ctx, cfg, VERSION, runAction 
    if (lowVerb === "agents-md") {
      const scoped = await store.forAgent(agent);
      const root = scoped.get()?.workspaceRoot || agent?.session?.header?.cwd;
+     const { discoverAgentsMdRules } = await import("../runtime/fitness-import.js");
      const discovered = await discoverAgentsMdRules(root);
      return discovered.found
        ? { kind: "success", text: `已发现 ${discovered.file}（${discovered.bytes} bytes）：提取 ${discovered.commands.length} 条命令、${discovered.rules.length} 条约束。`, data: discovered }
@@ -627,6 +633,7 @@ export function createSlashCommandHandler({ store, ctx, cfg, VERSION, runAction 
    }
    if (lowVerb === "pins") {
      const sub = (verbRest[0] || "list").toLowerCase();
+     const { trustMcpToolPin, listMcpSchemaPins } = await import("../runtime/mcp-schema-pin.js");
      if (sub === "trust") {
        const toolName = verbRest[1];
        if (!toolName) return { kind: "error", text: "用法：/mentor pins trust <mcp__tool_name>" };

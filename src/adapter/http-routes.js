@@ -10,7 +10,6 @@ import path from "node:path";
 import { createStateHandler } from "../rpc/state.js";
 import { COMMAND_ACTIONS, dispatchCommand } from "../rpc/command.js";
 import { atomicWriteJson } from "../persist/store.js";
-import { runMentorCommand } from "../commands/channel.js";
 import { setPhase } from "../runtime/phase-writer.js";
 import { PHASES } from "../state/machine.js";
 import { loadCreateUserMessage } from "../runtime/host-message.js";

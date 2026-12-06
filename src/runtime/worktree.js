@@ -16,7 +16,6 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { appendFile, lstat, mkdir, readFile, realpath, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { detectVcsCapabilities, structuralThreeWayMerge } from "./structural-merge.js";
 import { collectFilterDisableFlags } from "./workspace-diff.js";
 
 const GIT_TIMEOUT_MS = 30_000;
@@ -210,6 +209,7 @@ export async function probeGitWorktree(workspaceRoot) {
   const dirtyFiles = status.ok
     ? status.stdout.split(/\r?\n/u).filter((l) => l.trim().length > 0).map((l) => l.slice(3).trim())
     : [];
+  const { detectVcsCapabilities } = await import("./structural-merge.js");
   const vcs = detectVcsCapabilities(repoRoot);
   return {
     available: true,
@@ -481,6 +481,7 @@ export async function mergeWorktreeSequential({
               let oursText = null;
               try { oursText = await readFile(safeAbs, "utf8"); } catch { oursText = null; }
               if (!baseBlob.ok || !theirsBlob.ok || oursText === null) { allClean = false; break; }
+              const { structuralThreeWayMerge } = await import("./structural-merge.js");
               const sm = structuralThreeWayMerge({
                 filePath: rel,
                 baseText: baseBlob.stdout,

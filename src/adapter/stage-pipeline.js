@@ -14,20 +14,16 @@ import {
   DEFAULT_PRECHECK_TIMEOUT_MS,
 } from "../runtime/prechecks.js";
 import { extractDiffHazards } from "../review/hazard-extractor.js";
-import { loadCompiledGuardRules } from "../review/rule-compiler.js";
 import { loadSuppressionMatcher } from "../runtime/lessons.js";
 import { computeStageDiffAudit } from "../runtime/workspace-diff.js";
 import { scanDiffForTampering } from "../runtime/tamper-scan.js";
 import { escalateRigorOnReport, classifyChangeRisk, RIGOR_TIERS, RISK_TIERS } from "../runtime/rigor.js";
 import { readTrustBattery, recordQualityOutcome, evaluateSpeculationGuard, checkCoalescedWatermark } from "../runtime/trust-battery.js";
-import { runDiffScopedMutationTest } from "../runtime/diff-mutation.js";
 import { verifyAndPinMcpTools } from "../runtime/mcp-schema-pin.js";
 import { setPhase } from "../runtime/phase-writer.js";
 import { PHASES } from "../state/machine.js";
 import { updateTeam } from "../runtime/team.js";
 import { evaluateArchitectureFitness } from "../runtime/policy-cascade.js";
-import { computeBlastRadius } from "../runtime/blast-radius.js";
-import { detectDiffCopyPasteSlop } from "../runtime/slop-detector.js";
 import { checkZeroDeltaSubmission, computeDiffFingerprint, inferBehavioralContractsAndMetamorphicHints } from "../runtime/verification-intel.js";
 
 const JS_TS_CODE_EXT_RE = /\.(?:[cm]?[jt]sx?)$/iu;
@@ -114,6 +110,7 @@ export async function runStagePreGate({ store, task, args, human, cfg }) {
 
           if (task.repoPolicy?.forbidCircularImports && store.settings?.enableBlastRadius !== false && task.workspaceRoot && changedAll.length > 0) {
             const snapStateKey = diffRes.currentSnapshot?.treeSha || diffRes.currentSnapshot?.manifestDigest || null;
+            const { computeBlastRadius } = await import("../runtime/blast-radius.js");
             result.preBlastRadius = computeBlastRadius({ workspaceRoot: task.workspaceRoot, changedFiles: changedAll, workspaceStateKey: snapStateKey });
             if (result.preBlastRadius?.ok && result.preBlastRadius.circularImports?.length > 0) {
               const cycleMsg = result.preBlastRadius.circularImports.slice(0, 3).map((c) => c.join(" -> ")).join("；");
@@ -314,12 +311,14 @@ export async function enrichAndDispatchStage({ store, ctx, cfg, exec, args, r, p
     let blastRadius = preBlastRadius;
     if (!blastRadius && hasJsTsChange && store.settings?.enableBlastRadius !== false && current?.workspaceRoot) {
       try {
+        const { computeBlastRadius } = await import("../runtime/blast-radius.js");
         blastRadius = computeBlastRadius({ workspaceRoot: current.workspaceRoot, changedFiles: changedAll, workspaceStateKey: snapStateKey });
       } catch {}
     }
     let slopScan = null;
     if (hasAnyCodeChange && (hostDiffResult.audit?.totalDiffLines ?? 0) >= 15 && store.settings?.enableSlopDetector !== false && current?.workspaceRoot && hostDiffResult.unifiedDiff) {
       try {
+        const { detectDiffCopyPasteSlop } = await import("../runtime/slop-detector.js");
         slopScan = detectDiffCopyPasteSlop({ workspaceRoot: current.workspaceRoot, unifiedDiff: hostDiffResult.unifiedDiff });
       } catch {}
     }
@@ -333,7 +332,9 @@ export async function enrichAndDispatchStage({ store, ctx, cfg, exec, args, r, p
     let diffHazards = null;
     if (store.settings?.enableHazardExtractor !== false && hostDiffResult.unifiedDiff) {
       const [extraRules, isSuppressed] = await Promise.all([
-        loadCompiledGuardRules({ stateDir: cfg?.stateDir ?? store.settings?.stateDir ?? "", workspaceRoot: current?.workspaceRoot ?? "" }).catch(() => []),
+        import("../review/rule-compiler.js")
+          .then(({ loadCompiledGuardRules }) => loadCompiledGuardRules({ stateDir: cfg?.stateDir ?? store.settings?.stateDir ?? "", workspaceRoot: current?.workspaceRoot ?? "" }))
+          .catch(() => []),
         loadSuppressionMatcher(cfg?.stateDir ?? store.settings?.stateDir ?? "", { workspaceRoot: current?.workspaceRoot ?? "" }).catch(() => null),
       ]);
       diffHazards = extractDiffHazards(hostDiffResult.unifiedDiff, changedAll, { extraRules, isSuppressed });
@@ -363,7 +364,9 @@ export async function enrichAndDispatchStage({ store, ctx, cfg, exec, args, r, p
     const [mutRes, mcpPinRes] = await Promise.all([
       (store.settings?.enableDiffMutation === true && rigorFinal.tier === RIGOR_TIERS.STRICT &&
         store.settings?.mutationTestSpec && current?.workspaceRoot && hostDiffResult.unifiedDiff)
-        ? runDiffScopedMutationTest({ workspaceRoot: current.workspaceRoot, unifiedDiff: hostDiffResult.unifiedDiff, testSpec: store.settings.mutationTestSpec }).catch(() => null)
+        ? import("../runtime/diff-mutation.js")
+            .then(({ runDiffScopedMutationTest }) => runDiffScopedMutationTest({ workspaceRoot: current.workspaceRoot, unifiedDiff: hostDiffResult.unifiedDiff, testSpec: store.settings.mutationTestSpec }))
+            .catch(() => null)
         : Promise.resolve(null),
       (store.settings?.enableMcpSchemaPin !== false && typeof ctx?.tools?.list === "function")
         ? Promise.resolve(ctx.tools.list()).then((tools) => verifyAndPinMcpTools({ stateDir: store.settings?.stateDir ?? "", tools })).catch(() => null)

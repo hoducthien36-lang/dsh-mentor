@@ -9,7 +9,7 @@ import { defineTool } from "@deepseek-ai/dsh-tools";
 
 import { WORKER_DENIAL } from "../review/worker-denials.js";
 import { isWriteToolName, extractWriteTargetPaths } from "../runtime/policy-cascade.js";
-import { globMatchesPath } from "../runtime/lessons.js";
+import { globMatchesPath } from "../common.js";
 import { captureReceipts } from "../review/criterion-evidence.js";
 import { startWorkerWatchdog } from "../review/worker-policy.js";
 import { HANDLERS, publishWorkerSuccess, stageReportGated } from "../tools/handlers.js";
@@ -23,21 +23,10 @@ import { failure, recoverInterrupted } from "./action-guidance.js";
 import { S, TOOLS } from "./config-and-tools.js";
 import { loadCreateUserMessage } from "../runtime/host-message.js";
 import { runStagePrechecks, runAutoSyntaxPrechecks } from "../runtime/prechecks.js";
-import {
-  probeGitWorktree,
-  captureWaveBaseCommit,
-  createWorkerWorktree,
-  captureWorktreeDiff,
-  hasWorktreeChanges,
-  mergeWorktreeSequential,
-  revertAirlockPatch,
-  cleanupWorktree,
-  pruneOrphanedWorktrees,
-} from "../runtime/worktree.js";
 import { summarizeModelRoute } from "../runtime/model-routing.js";
 import { applyEvidenceDirection, noteRecipients, changeDirection, recordTeamNote, teamContext } from "../runtime/team.js";
 import { scheduleTeam, requireWorkerAttempt } from "../runtime/team-runtime.js";
-import { sanitizeDsmlArtifacts } from "../runtime/otel-export.js";
+import { sanitizeDsmlArtifacts } from "../common.js";
 import { redactSensitiveOutput } from "../runtime/taint-guard.js";
 import {
   REVIEW_FOLLOWUP_TIMEOUT_MS,
@@ -430,11 +419,12 @@ async function runDelegation(ctx, store, exec, value, onSuccess) {
   const byId = new Map((task.stages ?? []).map((stage) => [stage.id, stage]));
   // v0.4/v2.1 M2：可选 Git worktree 物理隔离（H1.1 影子树快照支持多波次并发，彻底解决 Wave 2 脏工作区崩溃）
   const useWorktree = store.settings?.workerIsolation === "worktree" && Boolean(task.workspaceRoot);
-  const gitProbe = useWorktree ? await probeGitWorktree(task.workspaceRoot) : null;
+  const wt = useWorktree ? await import("../runtime/worktree.js") : null;
+  const gitProbe = wt ? await wt.probeGitWorktree(task.workspaceRoot) : null;
   let waveBase = null;
-  if (useWorktree && gitProbe?.available) {
+  if (wt && gitProbe?.available) {
     if (Array.isArray(task.orphanedWorktrees) && task.orphanedWorktrees.length > 0) {
-      const pruned = await pruneOrphanedWorktrees(gitProbe.repoRoot, task.orphanedWorktrees);
+      const pruned = await wt.pruneOrphanedWorktrees(gitProbe.repoRoot, task.orphanedWorktrees);
       const curAfterPrune = store.get();
       if (curAfterPrune?.id === task.id) {
         store.set({ ...curAfterPrune, orphanedWorktrees: pruned.remaining });
@@ -442,7 +432,7 @@ async function runDelegation(ctx, store, exec, value, onSuccess) {
     }
     const allowWaveShadow = store.settings?.allowDirtyWaveBase !== false;
     if (allowWaveShadow || !(gitProbe.dirtyFiles?.length > 0)) {
-      const captured = await captureWaveBaseCommit({ repoRoot: gitProbe.repoRoot, baseHead: gitProbe.baseHead });
+      const captured = await wt.captureWaveBaseCommit({ repoRoot: gitProbe.repoRoot, baseHead: gitProbe.baseHead });
       if (captured.ok) waveBase = captured;
     }
   }
@@ -493,7 +483,7 @@ async function runDelegation(ctx, store, exec, value, onSuccess) {
         if (gitProbe.dirtyFiles?.length > 0 && !waveBase?.ok) {
           throw new Error("worktree-dirty-workspace: 主工作区存在未提交改动（" + gitProbe.dirtyFiles.slice(0, 5).join(", ") + "），请先提交或暂存后再使用 worktree 隔离");
         }
-        const createdWt = await createWorkerWorktree({
+        const createdWt = await wt.createWorkerWorktree({
           repoRoot: gitProbe.repoRoot,
           batchId: value.batchId,
           stageId: item.stageId,
@@ -715,7 +705,7 @@ async function runDelegation(ctx, store, exec, value, onSuccess) {
         reportMissing = true;
       }
       if (activeWorktree) {
-        worktreeDiff = await captureWorktreeDiff({ worktreePath: activeWorktree.worktreePath, stageId: item.stageId, attempt });
+        worktreeDiff = await wt.captureWorktreeDiff({ worktreePath: activeWorktree.worktreePath, stageId: item.stageId, attempt });
         if (!worktreeDiff.ok) throw new Error(worktreeDiff.reason + ":" + (worktreeDiff.detail ?? ""));
         // v2.1 Gap 4：在隔离 worktree 合并前执行局部语法/批准前置校验，坏代码零污染主工作区
         if (worktreeDiff.hasChanges && store.settings?.enableWorkerLocalPrecheck !== false) {
@@ -768,7 +758,7 @@ async function runDelegation(ctx, store, exec, value, onSuccess) {
           const batch = cur.delegations?.find((b) => b.batchId === value.batchId);
           return batch?.status === "running";
         };
-        const sm = await mergeWorktreeSequential({
+        const sm = await wt.mergeWorktreeSequential({
           repoRoot: gitProbe.repoRoot,
           baseHead: gitProbe.baseHead,
           expectedTreeSha: waveBase?.waveTreeSha ?? null,
@@ -796,7 +786,7 @@ async function runDelegation(ctx, store, exec, value, onSuccess) {
             recordRuntimeWorker(store, task.id, value.batchId, item.stageId, attempt,
               { sessionId: output.sessionId, status: "completed", error: null, worktree: output.worktree });
           }
-          const cl = await cleanupWorktree({ repoRoot: gitProbe.repoRoot, worktreePath: rec.worktreePath, branch: rec.branch, keepBranch: false });
+          const cl = await wt.cleanupWorktree({ repoRoot: gitProbe.repoRoot, worktreePath: rec.worktreePath, branch: rec.branch, keepBranch: false });
           if (!cl.ok && cl.orphanedPath) {
             const curAfterClean = store.get();
             if (curAfterClean?.id === task.id) {
@@ -830,7 +820,7 @@ async function runDelegation(ctx, store, exec, value, onSuccess) {
       if (item.ok && rec && !rec.streamMerged) toMerge.push(rec);
     }
     const mergeOutcome = toMerge.length
-      ? await mergeWorktreeSequential({
+      ? await wt.mergeWorktreeSequential({
           repoRoot: gitProbe.repoRoot,
           baseHead: gitProbe.baseHead,
           expectedTreeSha: waveBase?.waveTreeSha ?? null,
@@ -889,7 +879,7 @@ async function runDelegation(ctx, store, exec, value, onSuccess) {
         if (postWaveSyntax && postWaveSyntax.ok === false) {
           postWaveIntegrationFailed = true;
           for (const revItem of [...mergedAirlockOrder].reverse()) {
-            try { await revertAirlockPatch({ repoRoot: gitProbe.repoRoot, patch: revItem.patch, stageId: revItem.stageId }); } catch {}
+            try { await wt.revertAirlockPatch({ repoRoot: gitProbe.repoRoot, patch: revItem.patch, stageId: revItem.stageId }); } catch {}
             delete newAirlocks[revItem.stageId];
           }
           for (const item of settled) {
@@ -912,20 +902,20 @@ async function runDelegation(ctx, store, exec, value, onSuccess) {
       if (rec.streamMerged) continue;
       const m = mergeByStage.get(stageId);
       if (m && ["merged", "no-changes"].includes(m.status)) {
-        const cl = await cleanupWorktree({ repoRoot: gitProbe.repoRoot, worktreePath: rec.worktreePath, branch: rec.branch, keepBranch: false });
+        const cl = await wt.cleanupWorktree({ repoRoot: gitProbe.repoRoot, worktreePath: rec.worktreePath, branch: rec.branch, keepBranch: false });
         if (!cl.ok && cl.orphanedPath) newlyOrphaned.push(cl.orphanedPath);
         continue;
       }
       if (m && m.keepBranch && rec.commitSha) {
         // 冲突或中止但改动已安全提交至分支：移除工作目录并保留分支供人工处理
-        const cl = await cleanupWorktree({ repoRoot: gitProbe.repoRoot, worktreePath: rec.worktreePath, branch: rec.branch, keepBranch: true });
+        const cl = await wt.cleanupWorktree({ repoRoot: gitProbe.repoRoot, worktreePath: rec.worktreePath, branch: rec.branch, keepBranch: true });
         if (!cl.ok && cl.orphanedPath) newlyOrphaned.push(cl.orphanedPath);
         continue;
       }
       // 失败/超时/取消的 worker：仅当 worktree 确认零改动时清理，否则完整保留目录与分支防丢数据
-      const dirty = await hasWorktreeChanges(rec.worktreePath, rec.waveBaseCommit || rec.baseHead);
+      const dirty = await wt.hasWorktreeChanges(rec.worktreePath, rec.waveBaseCommit || rec.baseHead);
       if (!dirty) {
-        const cl = await cleanupWorktree({ repoRoot: gitProbe.repoRoot, worktreePath: rec.worktreePath, branch: rec.branch, keepBranch: false });
+        const cl = await wt.cleanupWorktree({ repoRoot: gitProbe.repoRoot, worktreePath: rec.worktreePath, branch: rec.branch, keepBranch: false });
         if (!cl.ok && cl.orphanedPath) newlyOrphaned.push(cl.orphanedPath);
       } else {
         const failedItem = settled.find((s) => s.stageId === stageId);

@@ -144,21 +144,10 @@ export function buildCompactionContextEcho(task) {
 }
 
 /* ------------------------------------------------------------------ *
- * 3. DSML 泄露闭合标签流式自净（吸收 dsh-dsml-artifact-guard）
+ * 3. DSML 泄露闭合标签流式自净（统一复用 Layer-0 src/common.js 并保留向后兼容导出）
  * ------------------------------------------------------------------ */
 
-const DSML_ARTIFACT_RE = /<\/?｜DSML｜[^>]*>|<\/?DSML:[^>]*>/gu;
-
-export function sanitizeDsmlArtifacts(text) {
-  const raw = String(text ?? "");
-  DSML_ARTIFACT_RE.lastIndex = 0;
-  let removed = 0;
-  const cleaned = raw.replace(DSML_ARTIFACT_RE, () => {
-    removed += 1;
-    return "";
-  });
-  return { text: cleaned, removed };
-}
+export { sanitizeDsmlArtifacts } from "../common.js";
 
 /* ------------------------------------------------------------------ *
  * 4. 可选 DSH 原生 Cordis 服务安全桥接（缺失任何服务均 0 报错优雅降级）

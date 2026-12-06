@@ -15,92 +15,14 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { normalizeProjectKey, sanitizeLessonText, isPoisonedLessonText } from "../runtime/lessons.js";
 import { serializeFileOp, atomicWriteJson } from "../runtime/atomic-json.js";
+import { isSafeRegexPattern } from "../common.js";
+export { isSafeRegexPattern };
 
 const MAX_COMPILED_RULES = 64;
-const MAX_PATTERN_LEN = 160;
-const MAX_QUANTIFIERS_PER_PATTERN = 10;
-const BACKREF_RE = /\\[1-9]/u;
-const CHAINED_WILDCARD_RE = /(?:\.[+*][?]?){3,}|(?:\.\*[^.\r\n]{0,6}){3,}/u;
-// 拦截 >=3 个连续/相邻带重复量词的原子（如 \w+\w+\w+、a+a+a+、[a-z]*[a-z]*[a-z]*），防止多项式回溯
-const ADJACENT_QUANTIFIED_RE = /(?:(?:\\.|\[[^\]]*\]|[^\\()[\]|+*?{}])(?:[+*]|\{\d+,?\d*\})[?]?){3,}/u;
 const BACKTICK_TOKEN_RE = /`([^`\r\n]{3,80})`/gu;
 
 function escapeRegexLiteral(str) {
   return String(str).replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
-}
-
-/** 括号深度扫描：拦截一切带外层量词的嵌套量词（含 ? 与 {m,n}）、带外层量词的分支交替、以及过多量词，彻底防御 ReDoS。 */
-function hasReDoSQuantifierHazard(pattern) {
-  let inCharClass = false;
-  let totalQuantifiers = 0;
-  const stack = []; // [{ hasInnerQuantifier, hasAlternation }]
-  for (let i = 0; i < pattern.length; i += 1) {
-    const ch = pattern[i];
-    if (ch === "\\") {
-      i += 1;
-      continue;
-    }
-    if (ch === "[" && !inCharClass) {
-      inCharClass = true;
-      continue;
-    }
-    if (ch === "]" && inCharClass) {
-      inCharClass = false;
-      continue;
-    }
-    if (inCharClass) continue;
-    if (ch === "(") {
-      stack.push({ hasInnerQuantifier: false, hasAlternation: false });
-      continue;
-    }
-    if (ch === "|" && stack.length > 0) {
-      stack[stack.length - 1].hasAlternation = true;
-      continue;
-    }
-    if (ch === ")") {
-      const frame = stack.pop();
-      if (!frame) continue;
-      // 查看紧随 `)` 之后是否存在外层量词 (+ / * / {m,n})
-      let j = i + 1;
-      while (j < pattern.length && pattern[j] === " ") j += 1;
-      const nextCh = pattern[j] ?? "";
-      const outerQuantified = nextCh === "+" || nextCh === "*" || nextCh === "{";
-      if (outerQuantified && (frame.hasInnerQuantifier || frame.hasAlternation)) {
-        return true;
-      }
-      if (stack.length > 0) {
-        if (frame.hasInnerQuantifier || outerQuantified || nextCh === "?") stack[stack.length - 1].hasInnerQuantifier = true;
-        if (frame.hasAlternation) stack[stack.length - 1].hasAlternation = true;
-      }
-      continue;
-    }
-    const prevCh = i > 0 ? pattern[i - 1] : "";
-    // 排除 (?: / (?= / (?! 分组前缀与 +? / *? / ?? / {m,n}? 懒惰修饰符
-    const isOptionalQuantifier = ch === "?" && prevCh !== "(" && prevCh !== "+" && prevCh !== "*" && prevCh !== "?" && prevCh !== "}";
-    if (ch === "+" || ch === "*" || ch === "{" || isOptionalQuantifier) {
-      totalQuantifiers += 1;
-      if (totalQuantifiers > MAX_QUANTIFIERS_PER_PATTERN) return true;
-      if (stack.length > 0) {
-        stack[stack.length - 1].hasInnerQuantifier = true;
-      }
-    }
-  }
-  return false;
-}
-
-/** 校验自定义/编译正则的安全性（长度限制 + 括号深度 ReDoS 防护 + 禁反向引用与连续量词 + 语法可编译）。 */
-export function isSafeRegexPattern(patternStr) {
-  if (typeof patternStr !== "string") return false;
-  const trimmed = patternStr.trim();
-  if (!trimmed || trimmed.length > MAX_PATTERN_LEN) return false;
-  if (BACKREF_RE.test(trimmed) || CHAINED_WILDCARD_RE.test(trimmed) || ADJACENT_QUANTIFIED_RE.test(trimmed)) return false;
-  if (hasReDoSQuantifierHazard(trimmed)) return false;
-  try {
-    new RegExp(trimmed, "u");
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 const CODE_TOKEN_SHAPE_RE = /[A-Za-z_][A-Za-z0-9_.]*\s*\(|===|!==|[A-Za-z_]+\.[A-Za-z_]+|[a-z][A-Za-z0-9]*[A-Z][A-Za-z0-9_]*|[a-z][a-z0-9]*_[a-z0-9_]+/u;

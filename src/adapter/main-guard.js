@@ -9,7 +9,7 @@ import path from "node:path";
 import { RIGOR_TIERS } from "../runtime/rigor.js";
 import { createSessionTaintState, evaluateTaintTransition } from "../runtime/taint-guard.js";
 import { isWriteToolName, extractWriteTargetPaths, evaluateCommandPolicy } from "../runtime/policy-cascade.js";
-import { globMatchesPath } from "../runtime/lessons.js";
+import { globMatchesPath } from "../common.js";
 
 export function registerMainSessionGuard(ctx, store, cfg, disposers) {
   if (typeof ctx?.tools?.guard !== "function") return;

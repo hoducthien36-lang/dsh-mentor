@@ -16,6 +16,8 @@ import { mkdir, readFile, rename } from "node:fs/promises";
 import path from "node:path";
 import { redactSensitiveOutput } from "./taint-guard.js";
 import { serializeFileOp as serializeWrite, atomicWriteJson } from "./atomic-json.js";
+import { globMatchesPath, normalizeGlob } from "../common.js";
+export { globMatchesPath };
 
 export const LESSONS_SCHEMA_VERSION = 2;
 const MAX_LESSONS_PER_TASK = 5;
@@ -58,85 +60,6 @@ export function lessonFingerprint(projectKey, source, rule) {
     .update(`v1|${projectKey}|${source}|${norm}`, "utf8")
     .digest("hex")
     .slice(0, 16);
-}
-
-function normalizeGlob(pattern) {
-  if (typeof pattern !== "string") return "";
-  return pattern.trim().replace(/\\/gu, "/").replace(/^\.\//u, "");
-}
-
-/** 轻量零依赖线性时间通配符匹配（支持 `*`, `**`, `?` 以及目录前缀；纯 DP 无回溯，彻底杜绝 ReDoS）。 */
-export function globMatchesPath(pattern, filePath) {
-  const pat = normalizeGlob(pattern);
-  const target = normalizeGlob(filePath);
-  if (!pat || !target || pat.length > 256 || target.length > 1024) return false;
-  const collapsed = pat.replace(/\*{3,}/gu, "**").replace(/(?:\*\*\/)+/gu, "**/");
-  const p = process.platform === "win32" ? collapsed.toLowerCase() : collapsed;
-  const t = process.platform === "win32" ? target.toLowerCase() : target;
-  if (p === "*" || p === "**" || p === "**/*") return true;
-  // 纯目录前缀（不含通配符）按路径前缀匹配
-  if (!/[*?]/u.test(p)) {
-    const clean = p.replace(/\/+$/u, "");
-    return t === clean || t.startsWith(`${clean}/`);
-  }
-  const tokens = [];
-  for (let i = 0; i < p.length; ) {
-    if (p.startsWith("**/", i)) {
-      tokens.push({ type: "globstar_dir" });
-      i += 3;
-    } else if (p.startsWith("**", i)) {
-      tokens.push({ type: "globstar" });
-      i += 2;
-    } else if (p[i] === "*") {
-      tokens.push({ type: "star" });
-      i += 1;
-    } else if (p[i] === "?") {
-      tokens.push({ type: "qmark" });
-      i += 1;
-    } else {
-      tokens.push({ type: "lit", ch: p[i] });
-      i += 1;
-    }
-  }
-  const n = t.length;
-  let dp = new Uint8Array(n + 1);
-  dp[0] = 1;
-  for (const tok of tokens) {
-    const next = new Uint8Array(n + 1);
-    if (tok.type === "globstar") {
-      let seen = false;
-      for (let j = 0; j <= n; j++) {
-        if (dp[j]) seen = true;
-        if (seen) next[j] = 1;
-      }
-    } else if (tok.type === "globstar_dir") {
-      let seen = false;
-      for (let j = 0; j <= n; j++) {
-        if (dp[j]) {
-          next[j] = 1;
-          seen = true;
-        }
-        if (seen && j > 0 && t[j - 1] === "/") next[j] = 1;
-      }
-    } else if (tok.type === "star") {
-      let seen = false;
-      for (let j = 0; j <= n; j++) {
-        if (dp[j]) seen = true;
-        if (seen) next[j] = 1;
-        if (j < n && t[j] === "/") seen = false;
-      }
-    } else if (tok.type === "qmark") {
-      for (let j = 0; j < n; j++) {
-        if (dp[j] && t[j] !== "/") next[j + 1] = 1;
-      }
-    } else {
-      for (let j = 0; j < n; j++) {
-        if (dp[j] && t[j] === tok.ch) next[j + 1] = 1;
-      }
-    }
-    dp = next;
-  }
-  return dp[n] === 1;
 }
 
 export function lessonMatchesPaths(item, touchedPaths) {
