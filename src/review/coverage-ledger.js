@@ -67,8 +67,10 @@ export function buildReviewCoverageLedger(task, job, events = []) {
   const failedCallIds = new Set();
   for (const ev of eventList) {
     if (ev?.type !== "tool/result") continue;
-    const cid = ev.data?.callId ?? ev.data?.toolCallId ?? ev.data?.id ?? null;
-    if (cid && ev.data?.isError === true) failedCallIds.add(cid);
+    const msg = ev.data?.message;
+    const cid = ev.data?.callId ?? ev.data?.toolCallId ?? ev.data?.id ?? msg?.toolCallId ?? msg?.source?.callId ?? null;
+    const isErr = ev.data?.isError === true || msg?.isError === true;
+    if (cid && isErr) failedCallIds.add(cid);
   }
   for (const ev of eventList) {
     if (ev?.type !== "tool/call") continue;

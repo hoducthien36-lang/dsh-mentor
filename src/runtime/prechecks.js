@@ -16,6 +16,7 @@ import path from "node:path";
 import vm from "node:vm";
 import { ERR } from "../errors.js";
 import { redactSensitiveOutput } from "./taint-guard.js";
+import { evaluateCommandPolicy } from "./policy-cascade.js";
 import {
   buildPrecheckCacheKey,
   buildSyntaxCacheKey,
@@ -133,11 +134,21 @@ export function validateStagePrechecks(stages) {
       });
     }
     stage.prechecks.forEach((item, index) => {
-      if (!normalizePrecheck(item, index)) {
+      const norm = normalizePrecheck(item, index);
+      if (!norm) {
         errors.push({
           code: ERR.EMPTY_PLAN,
           message: `stage ${stage.id} 的第 ${index + 1} 条 precheck 无效（需非空 command 且 ≤${MAX_PRECHECK_COMMAND_LENGTH} 字符，timeoutMs ≥ ${MIN_PRECHECK_TIMEOUT_MS}）`,
           details: { stageId: stage.id, index },
+        });
+        return;
+      }
+      const pol = evaluateCommandPolicy(norm.command, { phase: "active" });
+      if (pol.decision === "deny") {
+        errors.push({
+          code: ERR.PLAN_INVALID,
+          message: `stage ${stage.id} 的第 ${index + 1} 条 precheck 命中安全硬拦截（${pol.ruleId}）：${pol.reason}`,
+          details: { stageId: stage.id, index, ruleId: pol.ruleId },
         });
       }
     });
@@ -277,6 +288,7 @@ export async function runStagePrechecks({
   runner = defaultRunner,
   workspaceDigest = null,
   useCache = true,
+  repoPolicy = null,
 } = {}) {
   const rawList = Array.isArray(prechecks) ? prechecks : [];
   if (!rawList.length) {
@@ -336,6 +348,21 @@ export async function runStagePrechecks({
         durationMs: 0,
         stdoutTail: "",
         stderrTail: `第 ${idx + 1} 条前置硬检查配置无效（需非空 command 且 ≤${MAX_PRECHECK_COMMAND_LENGTH} 字符，timeoutMs ≥ ${MIN_PRECHECK_TIMEOUT_MS}），门禁按 fail-closed 拦截`,
+      });
+      continue;
+    }
+    const pol = evaluateCommandPolicy(item.command, { phase: "active", repoPolicy });
+    if (pol.decision === "deny") {
+      results.push({
+        id: item.id,
+        label: item.label,
+        command: item.command,
+        ok: false,
+        exitCode: -1,
+        timedOut: false,
+        durationMs: 0,
+        stdoutTail: "",
+        stderrTail: `安全硬拦截（${pol.ruleId}）：${pol.reason}`,
       });
       continue;
     }
@@ -514,7 +541,7 @@ function isSupportedAutoSyntaxPath(p) {
     || GO_EXT_RE.test(p);
 }
 
-const PY_AST_CHECK_CODE = "import ast, sys; ast.parse(open(sys.argv[1], encoding='utf-8').read(), filename=sys.argv[1])";
+const PY_AST_CHECK_CODE = "import ast, sys; ast.parse(open(sys.argv[1], 'rb').read(), filename=sys.argv[1])";
 const PS1_AST_CHECK_CODE = "$e=$null; [void][System.Management.Automation.Language.Parser]::ParseFile($env:DSH_MENTOR_CHECK_FILE, [ref]$null, [ref]$e); if ($e -and $e.Count -gt 0) { $e | ForEach-Object { [Console]::Error.WriteLine($_.ToString()) }; exit 1 }";
 
 const JSONC_PATH_RE = /(?:^|\/)(?:[tj]sconfig(?:\.[^/]+)?\.json|\.vscode\/[^/]+\.json)$/iu;
@@ -554,7 +581,8 @@ const ESM_SYNTAX_HINT_RE = /(?:^|[\r\n])\s*(?:import\s+[\s{*'"a-zA-Z0-9_$]|expor
  */
 export function checkJsSyntaxFromSource(source, filename = "check.js") {
   const code = String(source ?? "");
-  const isEsm = filename.toLowerCase().endsWith(".mjs") || ESM_SYNTAX_HINT_RE.test(code);
+  const lowName = String(filename ?? "").toLowerCase();
+  const isEsm = lowName.endsWith(".mjs") || (!lowName.endsWith(".cjs") && ESM_SYNTAX_HINT_RE.test(code));
   if (!isEsm) {
     try {
       new vm.Script(code, { filename });
@@ -927,7 +955,8 @@ export async function runAutoSyntaxPrechecks({
     }
 
     let out;
-    if (binaryRunner === runDirectBinary && rawJs !== null && (rel.toLowerCase().endsWith(".mjs") || ESM_SYNTAX_HINT_RE.test(rawJs))) {
+    const lowRel = rel.toLowerCase();
+    if (binaryRunner === runDirectBinary && rawJs !== null && (lowRel.endsWith(".mjs") || (!lowRel.endsWith(".cjs") && ESM_SYNTAX_HINT_RE.test(rawJs)))) {
       const esmCheck = await checkEsmSyntaxAsync(rawJs, perFileTimeout);
       out = {
         ok: esmCheck.ok,
@@ -1144,8 +1173,13 @@ export async function runScopedChangedTestPrechecks({
       continue;
     }
     const contentHash = createHash("sha256").update(fileContent, "utf8").digest("hex").slice(0, 16);
-    const wsTag = typeof workspaceDigest === "string" && workspaceDigest.trim() ? workspaceDigest.trim().slice(0, 16) : "no-ws";
-    const cacheKey = useCache !== false ? `scoped-test:${t.runnerKind}:${t.rel}:${contentHash}:${wsTag}` : null;
+    const wsTag = typeof workspaceDigest === "string" && workspaceDigest.trim().length > 0
+      ? workspaceDigest.trim().slice(0, 16)
+      : (await computeWorkspaceEnvMtimeSig(workspaceRoot) || "ws-local");
+    const wsKey = createHash("sha256").update(path.resolve(workspaceRoot).toLowerCase()).digest("hex").slice(0, 8);
+    const cacheKey = useCache !== false
+      ? `scoped-test:${wsKey}:${t.runnerKind}:${t.rel}:${contentHash}:${wsTag}`
+      : null;
     if (cacheKey) {
       const hit = getVerifyCacheEntry(cacheKey);
       if (hit && hit.ok === true) {

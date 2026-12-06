@@ -16,7 +16,7 @@ const MAX_OUTPUT_BYTES = 4_096;
 const DEFAULT_TIMEOUT_MS = 1_500;
 const MAX_TIMEOUT_MS = 3_000;
 
-// 词法首道防线（配合真实 VM 领域零宿主对象隔离 + Promise 微任务禁用构成纵深防御）
+// 词法首道防线（配合真实 VM 领域零宿主对象隔离 + Promise 构造器禁用构成纵深防御）
 const ESCAPE_TOKEN_RE = /\b(?:process|require|child_process|globalThis|__proto__|prototype|constructor|queueMicrotask|async|await)\b|\bimport\s*\(/u;
 const TARGET_ASYNC_RE = /\b(?:queueMicrotask|async|await)\b/u;
 const TARGET_ESCAPE_RE = /\bchild_process\b|\bimport\s*\(/u;
@@ -31,34 +31,66 @@ function stripEsmForSandbox(source = "") {
     .replace(/^\s*export\s+(?=(?:async\s+)?(?:function|const|let|var|class)\b)/gmu, "");
 }
 
-/** VM 领域内自包含前置定义（零宿主对象跨界传递；闭包冻结 JSON.stringify 防探针篡改序列化结果）。 */
+/** VM 领域内自包含前置定义（零宿主对象跨界传递；闭包冻结全部内置原语防探针篡改，且打包全程在定时 VM 脚本内完成）。 */
 const VM_PRELUDE = `
 "use strict";
 const __mentorEnv = (() => {
   const __stringify = JSON.stringify;
   const __objectIs = Object.is;
+  const __objectKeys = Object.keys;
+  const __isArray = Array.isArray;
+  const __String = String;
+  const __arrayJoin = Function.prototype.call.bind(Array.prototype.join);
+  const __arrayPush = Function.prototype.call.bind(Array.prototype.push);
+  const __hasOwn = Function.prototype.call.bind(Object.prototype.hasOwnProperty);
   const __logs = [];
   let __logBytes = 0;
+  const __safeStr = (v) => {
+    try { return __String(v); } catch { return "[unstringifiable]"; }
+  };
   const __fmt = (a) => {
     if (typeof a === "string") return a;
-    try { return __stringify(a); } catch { return String(a); }
+    try { return __stringify(a); } catch { return __safeStr(a); }
+  };
+  const __deepEq = (a, b, depth = 0) => {
+    if (__objectIs(a, b)) return true;
+    if (depth > 32 || !a || !b || typeof a !== "object" || typeof b !== "object") return false;
+    const arrA = __isArray(a);
+    if (arrA !== __isArray(b)) return false;
+    if (arrA) {
+      if (a.length !== b.length) return false;
+      for (let i = 0; i < a.length; i += 1) {
+        if (!__deepEq(a[i], b[i], depth + 1)) return false;
+      }
+      return true;
+    }
+    const keysA = __objectKeys(a);
+    const keysB = __objectKeys(b);
+    if (keysA.length !== keysB.length) return false;
+    for (let i = 0; i < keysA.length; i += 1) {
+      const k = keysA[i];
+      if (!__hasOwn(b, k) || !__deepEq(a[k], b[k], depth + 1)) return false;
+    }
+    return true;
   };
   const __pushLog = (...args) => {
-    const line = args.map(__fmt).join(" ");
+    const parts = [];
+    for (let i = 0; i < args.length; i += 1) __arrayPush(parts, __fmt(args[i]));
+    const line = __arrayJoin(parts, " ");
     if (__logBytes + line.length <= ${MAX_OUTPUT_BYTES}) {
-      __logs.push(line);
+      __arrayPush(__logs, line);
       __logBytes += line.length;
     }
   };
   const consoleObj = Object.freeze({ log: __pushLog, warn: __pushLog, error: __pushLog });
   const assertFn = (cond, msg = "Assertion failed") => {
-    if (!cond) throw new Error(String(msg));
+    if (!cond) throw new Error(__safeStr(msg));
   };
   assertFn.equal = (a, b, msg) => {
     if (!__objectIs(a, b)) throw new Error(msg || ("Expected " + __fmt(a) + " === " + __fmt(b)));
   };
   assertFn.deepEqual = (a, b, msg) => {
-    if (__fmt(a) !== __fmt(b)) throw new Error(msg || ("DeepEqual failed: " + __fmt(a) + " !== " + __fmt(b)));
+    if (!__deepEq(a, b)) throw new Error(msg || ("DeepEqual failed: " + __fmt(a) + " !== " + __fmt(b)));
   };
   assertFn.throws = (fn, msg) => {
     let threw = false;
@@ -75,11 +107,31 @@ const __mentorEnv = (() => {
     for (const m of ["then", "catch", "finally"]) {
       Object.defineProperty(Promise.prototype, m, { value: __denyAsync, writable: false, configurable: false });
     }
+    const __blockedPromise = function Promise() { __denyAsync(); };
+    for (const k of ["resolve", "reject", "all", "race", "allSettled", "any", "withResolvers", "try"]) {
+      Object.defineProperty(__blockedPromise, k, { value: __denyAsync, writable: false, configurable: false });
+    }
+    Object.freeze(__blockedPromise);
+    Object.defineProperty(this, "Promise", { value: __blockedPromise, writable: false, configurable: false });
   }
   const pack = (ret, err) => {
-    const errObj = err ? { name: String(err && err.name || "Error"), message: String(err && err.message || err) } : null;
-    const repro = !errObj && (ret === "BUG_REPRODUCED" || Boolean(ret && typeof ret === "object" && ret.reproduced === true));
-    return __stringify({ repro, err: errObj, output: __logs.join("\\n") });
+    let errObj = null;
+    if (err) {
+      let ename = "Error";
+      let emsg = "";
+      try { ename = __safeStr((err && err.name) || "Error"); } catch {}
+      try { emsg = __safeStr((err && err.message) || err); } catch {}
+      errObj = { name: ename, message: emsg };
+    }
+    let repro = false;
+    if (!errObj) {
+      try {
+        repro = ret === "BUG_REPRODUCED" || Boolean(ret && typeof ret === "object" && ret.reproduced === true);
+      } catch {
+        repro = false;
+      }
+    }
+    return __stringify({ repro, err: errObj, output: __arrayJoin(__logs, "\\n") });
   };
   return Object.freeze({ console: consoleObj, assert: assertFn, pack });
 })();
@@ -143,10 +195,14 @@ export function runCounterexampleProbe({
     return { ok: false, reproduced: false, verdict: "inconclusive", reason: "target-load-error", thrownError: msg.slice(0, 320), output: "", durationMs };
   }
 
-  // 2) 独立编译并执行探针函数体，序列化强制走不可篡改的闭包 __mentorPack
+  // 2) 独立编译并执行探针函数体，将 __mentorPack 打包逻辑完全纳入定时 VM 脚本内执行，
+  //    杜绝宿主侧无超时触发探针 getter / 异常或向 VM 泄露宿主错误对象
   let probeScript;
   try {
-    probeScript = new vm.Script(`(function __mentorProbe__() {\n${cleanProbe}\n})()`, { filename: "mentor-probe.js" });
+    probeScript = new vm.Script(
+      `(function __mentorProbeRunner__() {\n  try {\n    const __ret = (function __mentorProbe__() {\n${cleanProbe}\n    })();\n    return __mentorPack(__ret, null);\n  } catch (__e) {\n    return __mentorPack(null, __e);\n  }\n})()`,
+      { filename: "mentor-probe.js" },
+    );
   } catch (err) {
     const durationMs = +(performance.now() - t0).toFixed(2);
     return {
@@ -162,23 +218,20 @@ export function runCounterexampleProbe({
 
   let rawJson = null;
   try {
-    const ret = probeScript.runInContext(ctx, { timeout: capTimeout, breakOnSigint: true });
-    rawJson = ctx.__mentorPack(ret, null);
+    rawJson = probeScript.runInContext(ctx, { timeout: capTimeout, breakOnSigint: true });
   } catch (err) {
     const durationMs = +(performance.now() - t0).toFixed(2);
     const msg = String(err?.message ?? err);
-    if (/Script execution timed out/iu.test(msg)) {
-      return {
-        ok: false,
-        reproduced: false,
-        verdict: "inconclusive",
-        reason: "probe-timeout",
-        thrownError: msg.slice(0, 240),
-        output: "",
-        durationMs,
-      };
-    }
-    rawJson = ctx.__mentorPack(null, err);
+    const isTimeout = /Script execution timed out/iu.test(msg);
+    return {
+      ok: false,
+      reproduced: false,
+      verdict: "inconclusive",
+      reason: isTimeout ? "probe-timeout" : "probe-host-interrupted",
+      thrownError: msg.slice(0, 240),
+      output: "",
+      durationMs,
+    };
   }
 
   const durationMs = +(performance.now() - t0).toFixed(2);
@@ -232,12 +285,28 @@ export function verifyFindingCounterexamples(findings = [], { readFileContent = 
   const annotated = list.map((f) => {
     if (!f || typeof f !== "object" || !f.counterexample || typeof f.counterexample !== "object") return f;
     const ce = f.counterexample;
-    // 优先读取真实工作区文件，避免不可信审查员用伪造 targetSource 覆盖真实代码
+    // 生产态传入 readFileContent 时严格以真实工作区源码为准，绝不回退到不可信审查员自填的 targetSource
     let targetSource = "";
-    if (ce.file && typeof readFileContent === "function") {
-      try { targetSource = String(readFileContent(ce.file) ?? ""); } catch {}
-    }
-    if (!targetSource && typeof ce.targetSource === "string") {
+    if (typeof readFileContent === "function") {
+      if (ce.file) {
+        try {
+          const loaded = readFileContent(ce.file);
+          if (typeof loaded === "string" && loaded.length > 0) targetSource = loaded;
+        } catch {}
+      }
+      if (!targetSource) {
+        inconclusive += 1;
+        return {
+          ...f,
+          probeVerification: {
+            verdict: "inconclusive",
+            reproduced: false,
+            durationMs: 0,
+            reason: "target-file-unreadable",
+          },
+        };
+      }
+    } else if (typeof ce.targetSource === "string") {
       targetSource = ce.targetSource;
     }
     const probeRes = runCounterexampleProbe({

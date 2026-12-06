@@ -167,6 +167,8 @@ export async function runStagePreGate({ store, task, args, human, cfg }) {
         }
       } catch (err) {
         if (err instanceof MentorError) throw err;
+        result.preGateError = String(err?.message ?? err);
+        process.stderr.write(`[dsh-mentor] stage pre-gate warning (${args.stageId}): ${result.preGateError}\n`);
       }
     }
   }
@@ -195,6 +197,7 @@ export async function runStagePreGate({ store, task, args, human, cfg }) {
         runner: store.settings?.precheckRunner,
         workspaceDigest: wsDigest,
         useCache: allowPrecheckCache,
+        repoPolicy: task.repoPolicy ?? null,
       });
     }
     const syntaxTargets = result.hostDiffResult?.allChangedFiles ?? result.hostDiffResult?.audit?.changedFiles ?? [];
@@ -393,9 +396,18 @@ export async function enrichAndDispatchStage({ store, ctx, cfg, exec, args, r, p
     return;
   }
   current = freshAfterAsync ?? current;
+  // 跨 await 重算单调严格度，避免并发人工 `/mentor rigor strict` 被过期快照降级覆盖
+  const refreshedEscalated = escalateRigorOnReport({
+    current: current?.rigor ?? rigorFinal,
+    diffAudit: hostDiffResult?.ok ? hostDiffResult.audit : null,
+    tamperScan: tamperScanResult,
+    precheckResult,
+    attempt: r.value.attempt ?? 1,
+  });
+  const effectiveRigor = refreshedEscalated.tier !== rigorFinal.tier ? refreshedEscalated : rigorFinal;
 
   const riskAssessment = classifyChangeRisk({
-    rigor: rigorFinal,
+    rigor: effectiveRigor,
     diffAudit: hostDiffResult?.ok ? hostDiffResult.audit : null,
     unifiedDiff: hostDiffResult?.unifiedDiff ?? "",
     blastRadius: auditEntry?.blastRadius ?? preBlastRadius ?? null,
@@ -426,7 +438,7 @@ export async function enrichAndDispatchStage({ store, ctx, cfg, exec, args, r, p
       : current.nodeRuns;
     store.set({
       ...current,
-      ...(hostDiffResult?.ok || upgradedOverall ? { rigor: rigorFinal } : {}),
+      ...(hostDiffResult?.ok || upgradedOverall ? { rigor: effectiveRigor } : {}),
       nodeRuns: updatedRuns,
       ...(auditEntry ? { lastDiffAudits: { ...(current.lastDiffAudits ?? {}), [args.stageId]: auditEntry } } : {}),
       ...(mutationResult ? { lastMutations: { ...(current.lastMutations ?? {}), [args.stageId]: mutationResult } } : {}),
@@ -455,11 +467,13 @@ export async function enrichAndDispatchStage({ store, ctx, cfg, exec, args, r, p
   const issue = current?.team?.issue;
   if (issue?.startsWith(args.stageId + " 上报待处理：") || issue === args.stageId + " 已返回，等待主会话核对证据后上报。") {
     updateTeam(store, { issue: null });
+    current = store.get() ?? current;
   }
 
   const watermark = checkCoalescedWatermark(current);
   const isMultiStage = (current?.stages?.length ?? 0) > 1;
-  const canShipFastTrack = riskAssessment.riskTier === RISK_TIERS.SHIP &&
+  const canShipFastTrack = !preState.preGateError &&
+    riskAssessment.riskTier === RISK_TIERS.SHIP &&
     !watermark.mustCheckpoint &&
     store.settings?.enableShipAutoAccept !== false &&
     isMultiStage;
@@ -479,7 +493,26 @@ export async function enrichAndDispatchStage({ store, ctx, cfg, exec, args, r, p
             },
           }
         : run);
-    store.set({ ...current, nodeRuns: shipRuns, updatedAt: Date.now() });
+    const nextAirlock = current.airlockPatches?.[args.stageId]
+      ? Object.fromEntries(Object.entries(current.airlockPatches).filter(([k]) => k !== args.stageId))
+      : current.airlockPatches;
+    const acceptedSnap = hostDiffResult?.currentSnapshot?.ok ? hostDiffResult.currentSnapshot : null;
+    let nextCheckpoints = current.stageCheckpoints;
+    if (acceptedSnap) {
+      const stages = current.stages ?? [];
+      const idx = stages.findIndex((s) => s?.id === args.stageId);
+      const nextStage = idx >= 0 ? stages[idx + 1] : null;
+      if (nextStage && !nextCheckpoints?.[nextStage.id]?.ok) {
+        nextCheckpoints = { ...(nextCheckpoints ?? {}), [nextStage.id]: acceptedSnap };
+      }
+    }
+    store.set({
+      ...current,
+      nodeRuns: shipRuns,
+      ...(nextAirlock !== current.airlockPatches ? { airlockPatches: nextAirlock } : {}),
+      ...(nextCheckpoints !== current.stageCheckpoints ? { stageCheckpoints: nextCheckpoints } : {}),
+      updatedAt: Date.now(),
+    });
     const afterShip = store.get();
     const hasRemaining = (afterShip?.stages ?? []).some((s) => !(afterShip.nodeRuns ?? []).some((n) => n.stageId === s.id && n.status === "accepted"));
     if (hasRemaining && afterShip?.phase === PHASES.REVIEWING) setPhase(store, PHASES.ACTIVE);
@@ -496,7 +529,8 @@ export async function enrichAndDispatchStage({ store, ctx, cfg, exec, args, r, p
   }
 
   const specGuard = evaluateSpeculationGuard(current);
-  const canShowSpeculative = riskAssessment.riskTier === RISK_TIERS.SHOW &&
+  const canShowSpeculative = !preState.preGateError &&
+    riskAssessment.riskTier === RISK_TIERS.SHOW &&
     !watermark.mustCheckpoint &&
     store.settings?.enableSpeculativePipeline !== false &&
     isMultiStage &&
@@ -515,7 +549,20 @@ export async function enrichAndDispatchStage({ store, ctx, cfg, exec, args, r, p
     riskTier: riskAssessment.riskTier,
     unifiedDiff: hostDiffResult?.unifiedDiff ?? "",
   });
-  const specStarted = canShowSpeculative ? startTeam(ctx, store, exec?.agent) : [];
+  let specStarted = [];
+  if (canShowSpeculative) {
+    if (dispatch?.queued === true) {
+      specStarted = startTeam(ctx, store, exec?.agent);
+    } else {
+      // 审查未能入队时撤销 provisional 乐观标记，严禁在无审查员托管状态下派发下游
+      const curAfterFail = store.get();
+      if (curAfterFail?.id === current.id) {
+        const revertedRuns = (curAfterFail.nodeRuns ?? []).map((run) =>
+          run && run.stageId === args.stageId && run.status === "provisional" ? { ...run, status: "reported" } : run);
+        store.set({ ...curAfterFail, nodeRuns: revertedRuns, updatedAt: Date.now() });
+      }
+    }
+  }
   r.value = {
     ...r.value,
     riskTier: riskAssessment.riskTier,

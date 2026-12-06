@@ -73,32 +73,39 @@ async function runAll() {
     return { registeredTools: regTools.length, expected: TOOL_NAMES.length };
   }, { budgetMs: 500 }));
 
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "mentor-bench-"));
+  try {
   // 2) Plan Preflight Linter + DAG + Decomposability (50 iterations averaged)
   results.push(await bench("2. Plan Preflight + DAG (avg/iter)", async () => {
+    const planWs = path.join(tmpDir, "plan-ws");
+    await mkdir(path.join(planWs, "src"), { recursive: true });
+    await writeFile(path.join(planWs, "src/alpha.js"), "export const alpha = () => 1;\n", "utf8");
+    await writeFile(path.join(planWs, "src/beta.js"), "export const beta = () => 2;\n", "utf8");
+    await writeFile(path.join(planWs, "src/gamma.js"), "import { alpha } from './alpha.js';\nexport const gamma = () => alpha() + 1;\n", "utf8");
     const plan = {
-      objective: "① 实现配置解析；② 补充边界单测；③ 对齐文档",
+      objective: "① 实现 alpha 模块；② 实现 beta 模块；③ 组装 gamma 模块",
       criteria: [
-        { id: "c1", text: "解析配置模块", observe: { tool: "read", outcome: "success" } },
-        { id: "c2", text: "编辑并检查测试模块", observe: { tool: "edit", outcome: "success" } },
-        { id: "c3", text: "文档同步" },
+        { id: "c1", text: "实现 alpha", observe: { tool: "read", outcome: "success" } },
+        { id: "c2", text: "实现 beta", observe: { tool: "edit", outcome: "success" } },
+        { id: "c3", text: "组装 gamma" },
       ],
       stages: [
-        { id: "s1", title: "配置模块", criterionIds: ["c1"], dependsOn: [], writePaths: ["src/config.js"] },
-        { id: "s2", title: "测试模块", criterionIds: ["c2"], dependsOn: ["s1"], writePaths: ["test/config.test.mjs"] },
-        { id: "s3", title: "文档模块", criterionIds: ["c3"], dependsOn: [], writePaths: ["docs/config.md"] },
+        { id: "s1", title: "Alpha 模块", criterionIds: ["c1"], dependsOn: [], writePaths: ["src/alpha.js"] },
+        { id: "s2", title: "Beta 模块", criterionIds: ["c2"], dependsOn: [], writePaths: ["src/beta.js"] },
+        { id: "s3", title: "Gamma 模块", criterionIds: ["c3"], dependsOn: ["s1"], writePaths: ["src/gamma.js"] },
       ],
     };
     const iters = 50;
     const t0 = performance.now();
     let okCount = 0;
     for (let i = 0; i < iters; i += 1) {
-      const lint = lintPlanPreflight({ ...plan, repoPolicy: { protectedPaths: ["src/security/**"] } });
+      const lint = lintPlanPreflight({ ...plan, workspaceRoot: planWs, repoPolicy: { protectedPaths: ["src/security/**"] } });
       const dag = validatePlan(plan);
       if (lint.ok && dag.ok) okCount += 1;
     }
     const perIterMs = round2((performance.now() - t0) / iters);
-    const decomp = analyzeDecomposability(plan.stages, { graph: { nodes: new Map(), reverseEdges: new Map() } });
-    return { perIterMs, iters, okCount, decomposable: Boolean(decomp) };
+    const decomp = analyzeDecomposability({ workspaceRoot: planWs, stages: plan.stages });
+    return { perIterMs, iters, okCount, decomposable: Boolean(decomp?.decomposable), score: decomp?.score ?? 0 };
   }, { budgetMs: 250 }));
 
   // 3) Workspace Git Snapshot + Zero-Delta Short-Circuit
@@ -125,8 +132,6 @@ async function runAll() {
   }, { budgetMs: 3000 }));
 
   // 4) Multilingual Auto-Syntax + CAS Verification Cache (Cold vs Warm)
-  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "mentor-bench-"));
-  try {
     await mkdir(path.join(tmpDir, "src"), { recursive: true });
     const sampleFiles = [];
     for (let i = 0; i < 6; i += 1) {
@@ -243,15 +248,17 @@ async function runAll() {
     await rm(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 
-  const correctnessChecks = [
-    results[0]?.detail?.registeredTools === 27,
-    results[1]?.detail?.okCount === 50,
-    results[2]?.detail?.zeroDeltaHit === true,
-    results[3]?.detail?.allOk === true && results[3]?.detail?.warmCacheHits === 7,
-    results[4]?.detail?.probeVerdict === "confirmed-bug" && results[4]?.detail?.hazardsFound >= 2,
-    results[5]?.detail?.mergedOk === true && results[5]?.detail?.mergedCount === 2 && results[5]?.detail?.dsseValid === true,
+  const correctnessEntries = [
+    ["reg.registeredTools === 27", results[0]?.detail?.registeredTools === 27],
+    ["preflight.okCount === 50", results[1]?.detail?.okCount === 50],
+    ["preflight.decomposable === true", results[1]?.detail?.decomposable === true],
+    ["diff.zeroDeltaHit === true", results[2]?.detail?.zeroDeltaHit === true],
+    ["cas.allOk && warmCacheHits === 7", results[3]?.detail?.allOk === true && results[3]?.detail?.warmCacheHits === 7],
+    ["arbiter.confirmed-bug && hazards >= 2", results[4]?.detail?.probeVerdict === "confirmed-bug" && results[4]?.detail?.hazardsFound >= 2],
+    ["worktree.mergedOk && count === 2 && dsseValid", results[5]?.detail?.mergedOk === true && results[5]?.detail?.mergedCount === 2 && results[5]?.detail?.dsseValid === true],
   ];
-  const allCorrect = correctnessChecks.every(Boolean);
+  const failedCorrectness = correctnessEntries.filter(([, ok]) => !ok).map(([name]) => name);
+  const allCorrect = failedCorrectness.length === 0;
   const allWithinBudget = results.every((r) => r.ok) && allCorrect;
   const report = {
     version: "2.4.1",
@@ -259,6 +266,7 @@ async function runAll() {
     platform: process.platform,
     startedAt,
     allCorrect,
+    failedCorrectness,
     allWithinBudget,
     results,
   };
@@ -273,7 +281,7 @@ async function runAll() {
       console.log(`[${status}] ${r.name.padEnd(42)} ${String(r.elapsedMs).padStart(7)}ms${budget}  (rss ${r.rssDeltaMb >= 0 ? "+" : ""}${r.rssDeltaMb}MB)`);
       console.log(`       ${JSON.stringify(r.detail)}`);
     }
-    console.log(`\nSummary: ${results.filter((r) => r.ok).length}/${results.length} within budget.\n`);
+    console.log(`\nSummary: ${results.filter((r) => r.ok).length}/${results.length} within budget; correctness=${allCorrect ? "PASS" : `FAIL (${failedCorrectness.join(", ")})`}.\n`);
   }
 
   if (!allWithinBudget) process.exitCode = 1;

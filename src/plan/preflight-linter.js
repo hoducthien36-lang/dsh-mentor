@@ -56,28 +56,40 @@ function isSymlinkOutsideRoot(workspaceRoot, relPosix) {
       const rel = path.relative(realRoot, targetPath);
       return rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel);
     };
-    let probe = path.resolve(realRoot, relPosix);
-    while (probe && probe !== path.dirname(probe)) {
-      let lst = null;
-      try { lst = fs.lstatSync(probe); } catch {}
-      if (lst) {
-        if (lst.isSymbolicLink()) {
-          // 兼容悬空符号链接（目标文件尚不存在但指向工作区外）
-          try {
-            const realProbe = fs.realpathSync(probe);
-            if (outside(realProbe)) return true;
-          } catch {
-            const rawLink = fs.readlinkSync(probe);
-            const resolvedTarget = path.resolve(path.dirname(probe), rawLink);
-            if (outside(resolvedTarget)) return true;
+    const checkTarget = (startPath, depth = 0) => {
+      if (depth > 16) return true; // fail-closed: 防止超深/循环符号链接
+      let probe = startPath;
+      while (probe && probe !== path.dirname(probe)) {
+        let lst = null;
+        try { lst = fs.lstatSync(probe); } catch {}
+        if (lst) {
+          if (lst.isSymbolicLink()) {
+            const parentDir = path.dirname(probe);
+            try {
+              const realParent = fs.realpathSync(parentDir);
+              if (outside(realParent)) return true;
+            } catch {
+              if (checkTarget(parentDir, depth + 1)) return true;
+            }
+            try {
+              const realProbe = fs.realpathSync(probe);
+              if (outside(realProbe)) return true;
+              return false;
+            } catch {
+              const rawLink = fs.readlinkSync(probe);
+              const resolvedTarget = path.resolve(parentDir, rawLink);
+              if (outside(resolvedTarget)) return true;
+              return checkTarget(resolvedTarget, depth + 1);
+            }
           }
-          return false;
+          const realProbe = fs.realpathSync(probe);
+          return outside(realProbe);
         }
-        const realProbe = fs.realpathSync(probe);
-        return outside(realProbe);
+        probe = path.dirname(probe);
       }
-      probe = path.dirname(probe);
-    }
+      return false;
+    };
+    return checkTarget(path.resolve(realRoot, relPosix), 0);
   } catch {}
   return false;
 }
@@ -89,10 +101,14 @@ function matchesProtectedPattern(relPath, pattern) {
   const trailingSlash = rawPat.endsWith("/") && rawPat !== "/";
   const pat = canonicalRelPosix(rawPat);
   if (!pat) return false;
-  // 若声明写域为整个仓库根 "."，或为受保护路径的祖先目录（如 writePaths:["src"] 覆盖 protectedPaths:["src/security/**"]），必须拦截
-  if (norm === ".") return true;
+  // 若声明写域为整个仓库根 "." / "**" / "*"，或与受保护路径/通配存在交集，一律拦截
+  if (norm === "." || norm === "**" || norm === "**/*" || norm === "*") return true;
   const patPrefix = staticGlobPrefix(pat);
   if (patPrefix && (patPrefix === norm || patPrefix.startsWith(`${norm}/`))) return true;
+  if (norm.includes("*") || norm.includes("?")) {
+    if (pathsOverlap(norm, pat)) return true;
+    if (patPrefix && globMatchesPath(norm, patPrefix)) return true;
+  }
   if (pat.endsWith("/**")) {
     const prefix = pat.slice(0, -3).replace(/\/+$/u, "");
     return norm === prefix || norm.startsWith(`${prefix}/`);
@@ -226,7 +242,7 @@ export function lintPlanPreflight({
           blockingErrors.push({ code: "WRITE_PATH_OUTSIDE_WORKSPACE", message: `阶段 ${sid} 的绝对 writePath 超出工作区：${wp}`, stageId: sid, path: wp });
           continue;
         }
-        canonRel = canonicalRelPosix(rel);
+        canonRel = rel === "" ? "." : canonicalRelPosix(rel);
       } else {
         canonRel = canonicalRelPosix(wp);
         if (canonRel === ".." || canonRel.startsWith("../") || wp.split("/").includes("..")) {

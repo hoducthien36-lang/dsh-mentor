@@ -16,7 +16,8 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { appendFile, lstat, mkdir, readFile, realpath, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { collectFilterDisableFlags } from "./workspace-diff.js";
+import { collectFilterDisableFlags, isBenignExternalCachePath } from "./workspace-diff.js";
+import { isSensitivePath } from "../review/evidence-reader.js";
 
 const GIT_TIMEOUT_MS = 30_000;
 const GIT_MAX_BUFFER = 4 * 1024 * 1024;
@@ -131,8 +132,8 @@ export async function captureWaveBaseCommit({ repoRoot, baseHead = null }) {
       if (!readTree.ok) {
         return { ok: false, reason: "wave-read-tree-failed", detail: readTree.stderr.trim() };
       }
-      // 添加当前工作区全部非忽略改动（.mentor-worktrees/ 已由 .git/info/exclude 排除；已禁用全部外部过滤器与钩子）
-      const addAll = await runSafeGit(repoRoot, repoRoot, ["-c", "core.longpaths=true", "add", "-A"], { env });
+      // 按过滤清单暂存非敏感、非外部缓存改动（杜绝 .env / 私钥进入对象库；已禁用全部外部过滤器与钩子）
+      const addAll = await stageFilteredWorkspaceToIndex(repoRoot, repoRoot, env);
       if (!addAll.ok) {
         return { ok: false, reason: "wave-add-failed", detail: addAll.stderr.trim() };
       }
@@ -173,6 +174,49 @@ export async function captureWaveBaseCommit({ repoRoot, baseHead = null }) {
   });
 }
 
+/** 按 porcelain -z 精准暂存非敏感、非外部工具缓存的改动，杜绝 `git add -A` 把 .env / 私钥吸入对象库。 */
+async function stageFilteredWorkspaceToIndex(repoRoot, cwd, env = undefined) {
+  const st = await runSafeGit(repoRoot, cwd, ["-c", "core.quotepath=false", "status", "--porcelain=v1", "-z", "-uall"], { env });
+  if (!st.ok) return st;
+  const tokens = st.stdout.split("\0");
+  const toAdd = [];
+  const toRemove = [];
+  const isExcluded = (rel) => {
+    const norm = String(rel ?? "").replace(/\\/gu, "/").replace(/^\.\//u, "");
+    if (!norm || norm === WORKTREE_DIR_NAME || norm.startsWith(`${WORKTREE_DIR_NAME}/`)) return true;
+    return isSensitivePath(norm) || isBenignExternalCachePath(norm);
+  };
+  for (let i = 0; i < tokens.length; i += 1) {
+    const rec = tokens[i];
+    if (!rec || rec.length < 4) continue;
+    const xy = rec.slice(0, 2);
+    const p1 = rec.slice(3);
+    const isRename = xy[0] === "R" || xy[1] === "R";
+    const isCopy = xy[0] === "C" || xy[1] === "C";
+    let oldPath = null;
+    if (isRename || isCopy) {
+      oldPath = tokens[i + 1] ?? null;
+      i += 1;
+    }
+    if (isRename && oldPath && !isExcluded(oldPath)) toRemove.push(oldPath);
+    if (isExcluded(p1)) continue;
+    if (xy[0] === "D" || xy[1] === "D") toRemove.push(p1);
+    else toAdd.push(p1);
+  }
+  const CHUNK = 64;
+  for (let i = 0; i < toRemove.length; i += CHUNK) {
+    const batch = toRemove.slice(i, i + CHUNK);
+    const res = await runSafeGit(repoRoot, cwd, ["-c", "core.longpaths=true", "update-index", "--force-remove", "--", ...batch], { env });
+    if (!res.ok) return res;
+  }
+  for (let i = 0; i < toAdd.length; i += CHUNK) {
+    const batch = toAdd.slice(i, i + CHUNK);
+    const res = await runSafeGit(repoRoot, cwd, ["-c", "core.longpaths=true", "add", "--", ...batch], { env });
+    if (!res.ok) return res;
+  }
+  return { ok: true, stdout: "", stderr: "" };
+}
+
 /** 计算当前主工作区树哈希（不碰 .git/index），用于合并前验证期间无外部未协调修改。 */
 async function computeWorkingTreeSha(repoRoot, currentHead) {
   const tmpIdx = path.join(tmpdir(), `mentor-wt-chk-${process.pid}-${randomBytes(6).toString("hex")}`);
@@ -181,7 +225,7 @@ async function computeWorkingTreeSha(repoRoot, currentHead) {
     await ensureGitExclude(repoRoot);
     const rt = await runSafeGit(repoRoot, repoRoot, ["read-tree", currentHead], { env });
     if (!rt.ok) return null;
-    const add = await runSafeGit(repoRoot, repoRoot, ["-c", "core.longpaths=true", "add", "-A"], { env });
+    const add = await stageFilteredWorkspaceToIndex(repoRoot, repoRoot, env);
     if (!add.ok) return null;
     const wt = await runSafeGit(repoRoot, repoRoot, ["write-tree"], { env });
     return wt.ok ? wt.stdout.trim() : null;
@@ -278,7 +322,7 @@ export async function createWorkerWorktree({ repoRoot, batchId, stageId, attempt
 
 /** 采集隔离 worktree 中的全部改动并提交到临时分支（不触碰主分支；P0-1 禁用全部外部过滤器/钩子/ext-diff 并用 -z 安全解析非 ASCII 路径）。 */
 export async function captureWorktreeDiff({ worktreePath, stageId, attempt = 1 }) {
-  const add = await runSafeGit(worktreePath, worktreePath, ["-c", "core.longpaths=true", "add", "-A"]);
+  const add = await stageFilteredWorkspaceToIndex(worktreePath, worktreePath);
   if (!add.ok) {
     return { ok: false, reason: "worktree-stage-failed", detail: add.stderr.trim() };
   }
@@ -327,12 +371,13 @@ export async function captureWorktreeDiff({ worktreePath, stageId, attempt = 1 }
 }
 
 /** 检查指定 worktree 是否仍有未提交或未合入的本地改动，用于失败兜底保护。 */
-export async function hasWorktreeChanges(worktreePath, baseHead) {
-  const status = await runGit(worktreePath, ["status", "--porcelain"]);
+export async function hasWorktreeChanges(worktreePath, baseHead, repoRoot = null) {
+  const filterRoot = repoRoot || worktreePath;
+  const status = await runSafeGit(filterRoot, worktreePath, ["-c", "core.quotepath=false", "status", "--porcelain=v1", "-z"]);
   if (!status.ok) return true; // fail-safe: 无法判定时视为有改动，禁止强删
-  if (status.stdout.trim().length > 0) return true;
+  if (status.stdout.length > 0) return true;
   if (baseHead) {
-    const head = await runGit(worktreePath, ["rev-parse", "--verify", "HEAD"]);
+    const head = await runSafeGit(filterRoot, worktreePath, ["rev-parse", "--verify", "HEAD"]);
     if (!head.ok || head.stdout.trim() !== baseHead) return true;
   }
   return false;
@@ -489,22 +534,40 @@ export async function mergeWorktreeSequential({
                 theirsText: theirsBlob.stdout,
               });
               if (!sm.ok || !sm.mergedText || (sm.conflicts?.length ?? 0) > 0) { allClean = false; break; }
-              resolvedWrites.push({ rel, safeAbs, mergedText: sm.mergedText, strategy: sm.strategy });
+              resolvedWrites.push({ rel, safeAbs, prevText: oursText, mergedText: sm.mergedText, strategy: sm.strategy });
             }
             if (allClean && resolvedWrites.length === item.changedFiles.length) {
-              for (const w of resolvedWrites) {
-                await writeFile(w.safeAbs, w.mergedText, "utf8");
+              if (typeof canMerge === "function" && !(await Promise.resolve(canMerge(item)))) {
+                halted = true;
+                haltReason = "merge-aborted-stale-batch";
+                results.push({ stageId: item.stageId, branch: item.branch, status: "aborted", keepBranch: true, detail: "任务已取消/修订或批次失效，终止结构化合入" });
+                continue;
               }
-              structuralMerged = true;
-              results.push({
-                stageId: item.stageId,
-                branch: item.branch,
-                status: "merged",
-                mergeStrategy: "structural-3way",
-                keepBranch: false,
-                changedFiles: item.changedFiles ?? [],
-                airlock: { stageId: item.stageId, preTreeSha, reversible: false },
-              });
+              const written = [];
+              let writeErr = null;
+              try {
+                for (const w of resolvedWrites) {
+                  await writeFile(w.safeAbs, w.mergedText, "utf8");
+                  written.push(w);
+                }
+              } catch (err) {
+                writeErr = err;
+                for (const w of written.reverse()) {
+                  try { await writeFile(w.safeAbs, w.prevText, "utf8"); } catch {}
+                }
+              }
+              if (!writeErr) {
+                structuralMerged = true;
+                results.push({
+                  stageId: item.stageId,
+                  branch: item.branch,
+                  status: "merged",
+                  mergeStrategy: "structural-3way",
+                  keepBranch: false,
+                  changedFiles: item.changedFiles ?? [],
+                  airlock: { stageId: item.stageId, preTreeSha, reversible: false },
+                });
+              }
             }
           }
           if (structuralMerged) continue;

@@ -404,12 +404,33 @@ async function runDelegation(ctx, store, exec, value, onSuccess) {
     }
     return completed;
   }
+  const useWorktree = store.settings?.workerIsolation === "worktree" && Boolean(task.workspaceRoot);
+  let wt = null;
+  let gitProbe = null;
+  let waveBase = null;
   try {
     assertRuntimeCurrent(store, value.taskId, planVersion);
     if (!ctx?.agents?.create || !main?.session) throw new Error("host-agents-unavailable");
     llm = await loadCreateUserMessage();
     if (typeof llm.createUserMessage !== "function") throw new Error("llm-unavailable");
     try { subagent = await import("@deepseek-ai/dsh-subagent"); } catch { /* metadata optional */ }
+    // v0.4/v2.1 M2：可选 Git worktree 物理隔离（纳入 setup try/catch，异常时必走 finish() 防团队批次永久卡死）
+    wt = useWorktree ? await import("../runtime/worktree.js") : null;
+    gitProbe = wt ? await wt.probeGitWorktree(task.workspaceRoot) : null;
+    if (wt && gitProbe?.available) {
+      if (Array.isArray(task.orphanedWorktrees) && task.orphanedWorktrees.length > 0) {
+        const pruned = await wt.pruneOrphanedWorktrees(gitProbe.repoRoot, task.orphanedWorktrees);
+        const curAfterPrune = store.get();
+        if (curAfterPrune?.id === task.id && curAfterPrune.planVersion === planVersion && !store.shuttingDown) {
+          store.set({ ...curAfterPrune, orphanedWorktrees: pruned.remaining });
+        }
+      }
+      const allowWaveShadow = store.settings?.allowDirtyWaveBase !== false;
+      if (allowWaveShadow || !(gitProbe.dirtyFiles?.length > 0)) {
+        const captured = await wt.captureWaveBaseCommit({ repoRoot: gitProbe.repoRoot, baseHead: gitProbe.baseHead });
+        if (captured.ok) waveBase = captured;
+      }
+    }
   } catch (error) {
     for (const item of dispatch) results.push({ stageId: item.stageId, attempt: item.attempt,
       ok: false, started: false, reason: String(error?.message ?? error) });
@@ -417,26 +438,9 @@ async function runDelegation(ctx, store, exec, value, onSuccess) {
     return { dispatched: 0, delegateReason: String(error?.message ?? error), delegationResult: completed.ok ? completed.value : completed };
   }
   const byId = new Map((task.stages ?? []).map((stage) => [stage.id, stage]));
-  // v0.4/v2.1 M2：可选 Git worktree 物理隔离（H1.1 影子树快照支持多波次并发，彻底解决 Wave 2 脏工作区崩溃）
-  const useWorktree = store.settings?.workerIsolation === "worktree" && Boolean(task.workspaceRoot);
-  const wt = useWorktree ? await import("../runtime/worktree.js") : null;
-  const gitProbe = wt ? await wt.probeGitWorktree(task.workspaceRoot) : null;
-  let waveBase = null;
-  if (wt && gitProbe?.available) {
-    if (Array.isArray(task.orphanedWorktrees) && task.orphanedWorktrees.length > 0) {
-      const pruned = await wt.pruneOrphanedWorktrees(gitProbe.repoRoot, task.orphanedWorktrees);
-      const curAfterPrune = store.get();
-      if (curAfterPrune?.id === task.id) {
-        store.set({ ...curAfterPrune, orphanedWorktrees: pruned.remaining });
-      }
-    }
-    const allowWaveShadow = store.settings?.allowDirtyWaveBase !== false;
-    if (allowWaveShadow || !(gitProbe.dirtyFiles?.length > 0)) {
-      const captured = await wt.captureWaveBaseCommit({ repoRoot: gitProbe.repoRoot, baseHead: gitProbe.baseHead });
-      if (captured.ok) waveBase = captured;
-    }
-  }
   const worktreeRecords = new Map();
+  const streamMergedFiles = [];
+  const streamAirlockOrder = [];
   let outstanding = dispatch.length;
   const settled = await Promise.all(dispatch.map(async (item) => {
     const stage = byId.get(item.stageId);
@@ -444,16 +448,16 @@ async function runDelegation(ctx, store, exec, value, onSuccess) {
     const collaboration = task.team?.enabled || hasInputs;
     const attempt = item.attempt ?? (task.nodeRuns ?? []).find((run) => run.stageId === item.stageId)?.attempt ?? 1;
     const sessionId = "mentor-worker-" + randomUUID();
-    const owner = ownMentorRun(store, task.id, sessionId, new AbortController());
-    owner.stageId = item.stageId;
+    let owner = null;
+    const abortWorker = () => owner?.controller.abort(exec?.signal?.reason ?? new Error("main-turn-stopped"));
     const assertDirection = () => {
-      if (task.team?.enabled && store.get()?.team?.directions?.[item.stageId] !== task.team?.directions?.[item.stageId]) {
-        owner.controller.abort(new Error("team-direction-changed"));
-        throw owner.controller.signal.reason;
+      const curDir = store.get()?.team?.directions?.[item.stageId];
+      const origDir = task.team?.directions?.[item.stageId];
+      if (task.team?.enabled && (curDir?.at !== origDir?.at || curDir?.text !== origDir?.text || curDir?.hold !== origDir?.hold)) {
+        owner?.controller.abort(new Error("team-direction-changed"));
+        throw owner?.controller.signal.reason ?? new Error("team-direction-changed");
       }
     };
-    const abortWorker=()=>owner.controller.abort(exec.signal.reason??new Error("main-turn-stopped"));
-    if(exec?.signal?.aborted)abortWorker();else exec?.signal?.addEventListener("abort",abortWorker,{once:true});
     function assertWorkerCurrent() {
       const current = assertRuntimeCurrent(store, task.id, planVersion);
       const run = current.nodeRuns?.find(r => r.stageId === item.stageId);
@@ -474,6 +478,10 @@ async function runDelegation(ctx, store, exec, value, onSuccess) {
     let activeWorktree = null;
     let worktreeDiff = null;
     try {
+      owner = ownMentorRun(store, task.id, sessionId, new AbortController());
+      owner.stageId = item.stageId;
+      if (exec?.signal?.aborted) abortWorker();
+      else exec?.signal?.addEventListener("abort", abortWorker, { once: true });
       if (owner.controller.signal.aborted) throw owner.controller.signal.reason;
       assertWorkerCurrent();
       if (useWorktree && (stage?.writePaths?.length ?? 0) > 0) {
@@ -714,7 +722,8 @@ async function runDelegation(ctx, store, exec, value, onSuccess) {
             changedFiles: worktreeDiff.changedFiles ?? [],
           });
           if (localSyntax && localSyntax.ok === false) {
-            throw new Error(`worker-local-syntax-failed: ${localSyntax.summary || "worktree 局部语法校验失败"}`);
+            const failedLabels = (localSyntax.results ?? []).filter((r) => !r?.ok).map((r) => r.label || r.command).slice(0, 4).join("、");
+            throw new Error(`worker-local-syntax-failed: ${failedLabels || "worktree 局部语法校验失败"}`);
           }
           if (Array.isArray(stage?.prechecks) && stage.prechecks.length > 0 && store.settings?.enablePrechecks !== false) {
             const localPre = await runStagePrechecks({
@@ -722,9 +731,11 @@ async function runDelegation(ctx, store, exec, value, onSuccess) {
               prechecks: stage.prechecks,
               timeoutMs: store.settings?.precheckTimeoutMs,
               runner: store.settings?.precheckRunner,
+              repoPolicy: task.repoPolicy ?? null,
             });
             if (localPre && localPre.ok === false) {
-              throw new Error(`worker-local-precheck-failed: ${localPre.summary || "worktree 局部前置单测未通过"}`);
+              const failedLabels = (localPre.results ?? []).filter((r) => !r?.ok).map((r) => r.label || r.command).slice(0, 4).join("、");
+              throw new Error(`worker-local-precheck-failed: ${failedLabels || "worktree 局部前置单测未通过"}`);
             }
           }
         }
@@ -739,8 +750,12 @@ async function runDelegation(ctx, store, exec, value, onSuccess) {
       output = { stageId: item.stageId, attempt, sessionId, ok: false, started, report,
         phase: started ? "execution" : "creation", reason: String(error?.message ?? error),
         toolFilter: toolScope ? `${toolScope.mode}(allow=${toolScope.allow.length})+write:${toolScope.writeGuard}` : "scope-unknown" };
-    } finally { workerWatchdog?.stop(); exec?.signal?.removeEventListener("abort",abortWorker);await releaseMentorRun(store, sessionId, owner); }
-    if (owner.controller.signal.reason?.message === "team-direction-changed") {
+    } finally {
+      workerWatchdog?.stop();
+      exec?.signal?.removeEventListener("abort", abortWorker);
+      if (owner) await releaseMentorRun(store, sessionId, owner);
+    }
+    if (owner?.controller.signal.reason?.message === "team-direction-changed") {
       output = { stageId: item.stageId, attempt, sessionId, ok: false, started, reason: "team-direction-changed" };
     }
     recordRuntimeWorker(store, task.id, value.batchId, item.stageId, attempt,
@@ -770,11 +785,17 @@ async function runDelegation(ctx, store, exec, value, onSuccess) {
         const r0 = sm.results?.[0];
         if (r0 && ["merged", "no-changes"].includes(r0.status)) {
           rec.streamMerged = true;
+          if (r0.status === "merged") {
+            streamMergedFiles.push(...(r0.changedFiles ?? []));
+            if (r0.airlock?.reversible && r0.airlock.patch) {
+              streamAirlockOrder.push({ stageId: item.stageId, patch: r0.airlock.patch });
+            }
+          }
           output.worktree = { ...(output.worktree ?? {}), branch: r0.branch, status: r0.status, ...(r0.mergeStrategy ? { mergeStrategy: r0.mergeStrategy } : {}) };
           // 先立刻持久化最新 waveTreeSha、气闸补丁与 worker 终态，再异步清理 worktree，
           // 防止兄弟 worker 在 cleanupWorktree 窗口内抢锁合入时读到旧 waveTreeSha 误报 worktree-workspace-drifted
           const curStream = store.get();
-          if (curStream?.id === task.id) {
+          if (curStream?.id === task.id && curStream.planVersion === planVersion && !store.shuttingDown) {
             const airlockPatch = r0.airlock?.reversible && r0.airlock.patch && Buffer.byteLength(r0.airlock.patch, "utf8") <= 65_536
               ? { airlockPatches: { ...(curStream.airlockPatches ?? {}), [item.stageId]: { stageId: item.stageId, attempt, preTreeSha: r0.airlock.preTreeSha ?? null, patch: r0.airlock.patch, at: Date.now() } } }
               : {};
@@ -789,7 +810,7 @@ async function runDelegation(ctx, store, exec, value, onSuccess) {
           const cl = await wt.cleanupWorktree({ repoRoot: gitProbe.repoRoot, worktreePath: rec.worktreePath, branch: rec.branch, keepBranch: false });
           if (!cl.ok && cl.orphanedPath) {
             const curAfterClean = store.get();
-            if (curAfterClean?.id === task.id) {
+            if (curAfterClean?.id === task.id && curAfterClean.planVersion === planVersion && !store.shuttingDown) {
               store.set({
                 ...curAfterClean,
                 orphanedWorktrees: [...new Set([...(curAfterClean.orphanedWorktrees ?? []), cl.orphanedPath])],
@@ -797,6 +818,13 @@ async function runDelegation(ctx, store, exec, value, onSuccess) {
             }
           }
           onSuccess?.(output);
+        } else if (r0) {
+          rec.streamMergeFailed = true;
+          output.ok = false;
+          output.reason = `worktree-${r0.status}: ${r0.detail || r0.branch}`;
+          output.worktree = { ...(output.worktree ?? {}), branch: r0.branch, status: r0.status, ...(r0.detail ? { detail: r0.detail } : {}) };
+          recordRuntimeWorker(store, task.id, value.batchId, item.stageId, attempt,
+            { sessionId: output.sessionId, status: "failed", error: output.reason, worktree: output.worktree });
         }
       }
     } else if (outstanding && output.ok && !activeWorktree) {
@@ -817,7 +845,7 @@ async function runDelegation(ctx, store, exec, value, onSuccess) {
     const toMerge = [];
     for (const item of settled) {
       const rec = worktreeRecords.get(item.stageId);
-      if (item.ok && rec && !rec.streamMerged) toMerge.push(rec);
+      if (item.ok && rec && !rec.streamMerged && !rec.streamMergeFailed) toMerge.push(rec);
     }
     const mergeOutcome = toMerge.length
       ? await wt.mergeWorktreeSequential({
@@ -832,8 +860,8 @@ async function runDelegation(ctx, store, exec, value, onSuccess) {
         })
       : { ok: true, results: [] };
     const mergeByStage = new Map(mergeOutcome.results.map((r) => [r.stageId, r]));
-    const mergedFilesAll = [];
-    const mergedAirlockOrder = [];
+    const mergedFilesAll = [...streamMergedFiles];
+    const mergedAirlockOrder = [...streamAirlockOrder];
     const newAirlocks = {};
     const MAX_AIRLOCK_PATCH_BYTES = 65_536;
     for (const item of settled) {
@@ -888,7 +916,8 @@ async function runDelegation(ctx, store, exec, value, onSuccess) {
               m.status = "post-wave-reverted";
               m.keepBranch = true;
               item.ok = false;
-              item.reason = `post-wave-integration-failed: ${postWaveSyntax.summary || "合波后全工作区语法校验失败，已逆转补丁并保留分支"}`;
+              const failedLabels = (postWaveSyntax.results ?? []).filter((r) => !r?.ok).map((r) => r.label || r.command).slice(0, 4).join("、");
+              item.reason = `post-wave-integration-failed: ${failedLabels || "合波后全工作区语法校验失败，已逆转补丁并保留分支"}`;
               item.worktree = { ...(item.worktree ?? {}), status: "post-wave-reverted" };
               recordRuntimeWorker(store, task.id, value.batchId, item.stageId, item.attempt,
                 { sessionId: item.sessionId, status: "failed", error: item.reason, worktree: item.worktree });

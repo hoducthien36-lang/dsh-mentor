@@ -18,7 +18,7 @@ export const AMBIGUITY_CATEGORIES = Object.freeze({
 });
 
 const DESTRUCTIVE_RE = /(?:删除全部|清空|彻底删除|批量删除|重做整个|重写整个|迁移数据库|删库|覆盖历史|drop\s+table|truncate\s+table|delete\s+all|wipe\s+out|force\s+push|reset\s+--hard)/iu;
-const SCOPE_GUARD_RE = /(?:只限|仅限|保留|备份|回滚|不包含|排除|dry[\s-]?run|staging|测试环境|目录|文件|\.[a-z]{1,5}\b|[\\/])/iu;
+const SCOPE_GUARD_RE = /(?:只限|仅限|保留|备份|回滚|不包含|排除|dry[\s-]?run|staging|测试环境|目录|文件|\.[a-z]{1,5}\b|(?:^|\s)[a-z0-9_.-]+[\\/][a-z0-9_.-]+)/iu;
 
 const VAGUE_ONLY_RE = /^(?:请)?(?:帮我)?(?:优化一下|改进一下|改善一下|改善体验|重构一下|修一下|修复一下|搞定一下|处理一下|提升性能|清理一下|整理一下|make\s+it\s+better|improve\s+(?:this|it|performance)|fix\s+(?:it|bugs)|clean\s+up|refactor\s+it)[。！!?.？\s]*$/iu;
 const CONCRETE_ANCHOR_RE = /(?:[a-z0-9_-]+\.[a-z0-9]{1,6}|\/[a-z0-9_.-]+|\b(?:api|rpc|sql|json|css|html|http|cli|ui|bug|test|stage|diff|mcp|git)\b|函数|接口|按钮|字段|报错|端口|测试|文件|模块|状态|命令|配置|日志|脚本)/iu;
@@ -28,21 +28,21 @@ const VAGUE_CRITERION_RE = /^(?:代码)?(?:更好|更清晰|更优雅|更稳定|
 const CONTRADICTION_PAIRS = [
   {
     id: "readonly-vs-write",
-    a: /(?:严格只读|严禁修改任何文件|不得修改代码|read[\s-]?only\s+only|do\s+not\s+modify\s+files)/iu,
+    a: /(?:严格只读|严禁修改任何文件|不得修改代码|read[\s-]?only|do\s+not\s+modify\s+files)/giu,
     b: /(?:修改代码|写入文件|重构|实现新功能|删除文件|write\s+files|modify\s+code)/iu,
     question: "目标中同时出现了「只读/不改文件」和「修改/写入代码」约束，请确认本次允许的操作边界？",
     options: ["仅做只读分析并输出方案（不改磁盘）", "允许修改指定文件（放开只读限制）", "先只读调研，确认后再开启写入"],
   },
   {
     id: "no-dep-vs-install",
-    a: /(?:零外部依赖|零依赖|禁止引入第三方依赖|不新增依赖|zero\s+dependencies|no\s+external\s+dependencies)/iu,
+    a: /(?:零外部依赖|零依赖|禁止引入第三方依赖|不新增依赖|zero\s+dependencies|no\s+external\s+dependencies)/giu,
     b: /(?:npm\s+install|yarn\s+add|pnpm\s+add|pip\s+install|安装第三方包|引入\s+\w+\s+库)/iu,
     question: "目标同时要求「零外部依赖」与「安装/引入外部包」，请确认优先遵守哪一条？",
     options: ["严格零外部依赖，用内置能力独立实现", "允许引入指定第三方包（放弃零依赖要求）"],
   },
   {
     id: "no-breaking-vs-rename",
-    a: /(?:不破坏兼容|严禁改动现有接口|保持\s*api\s*完全不变|backward[\s-]?compatible|no\s+breaking\s+changes)/iu,
+    a: /(?:不破坏兼容|严禁改动现有接口|保持\s*api\s*完全不变|backward[\s-]?compatible|no\s+breaking\s+changes?)/giu,
     b: /(?:删除旧接口|重命名公开\s*api|破坏性重构|remove\s+public\s+api|breaking\s+change)/iu,
     question: "目标同时要求「保持接口完全兼容」与「删除/重命名公开接口」，请确认兼容策略？",
     options: ["保留旧接口作为兼容别名（无破坏变更）", "接受破坏性变更并同步更新所有调用方"],
@@ -94,9 +94,13 @@ export function analyzePlanAmbiguity({
     questions.push(q);
   };
 
-  // 1. 显式约束自相矛盾（最高严重度：建议先弃权/澄清）
+  // 1. 显式约束自相矛盾（先剥离否定短语命中区再测试正向写/破坏意图，杜绝「不得修改代码」或「no breaking changes」自触发误报）
   for (const pair of CONTRADICTION_PAIRS) {
-    if (pair.a.test(fullText) && pair.b.test(fullText)) {
+    pair.a.lastIndex = 0;
+    if (!pair.a.test(fullText)) continue;
+    pair.a.lastIndex = 0;
+    const remainder = fullText.replace(pair.a, " ");
+    if (pair.b.test(remainder)) {
       pushQ({
         id: `clarify-${pair.id}`,
         category: AMBIGUITY_CATEGORIES.CONTRADICTORY_CONSTRAINTS,

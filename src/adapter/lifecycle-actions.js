@@ -148,8 +148,9 @@ export async function afterPlanSubmitOrAmend({
       ? readTrustBattery(cfg.stateDir, curForPlan.workspaceRoot).catch(() => null)
       : Promise.resolve(null),
   ]);
+  assertAmendCurrent();
   const latestPlan = store.get();
-  if (latestPlan?.id === planned.id) {
+  if (latestPlan?.id === planned.id && latestPlan.planVersion === planned.planVersion && !store.shuttingDown) {
     const checkpointsPatch = baseSnap?.ok && !latestPlan.stageCheckpoints?.__task__
       ? { stageCheckpoints: { ...(latestPlan.stageCheckpoints ?? {}), __task__: baseSnap } }
       : {};
@@ -207,8 +208,14 @@ export async function afterPlanSubmitOrAmend({
     const autoTeamPatch = store.settings?.autoParallelTeam === true && contractPlan?.autoParallelEligible && !latestPlan.team?.enabled
       ? { team: { ...(latestPlan.team ?? {}), enabled: true, mode: "auto-wave" } }
       : {};
+    assertAmendCurrent();
+    const freshPlanBeforeWrite = store.get();
+    if (!freshPlanBeforeWrite || freshPlanBeforeWrite.id !== planned.id ||
+        freshPlanBeforeWrite.planVersion !== planned.planVersion || store.shuttingDown) {
+      return;
+    }
     store.set({
-      ...latestPlan,
+      ...freshPlanBeforeWrite,
       ...checkpointsPatch,
       rigor: rigorEval,
       preflightLint,
@@ -318,12 +325,14 @@ async function escalateFastTriageJob({ store, task, job, reason, denialResampled
     optimistic: job.optimistic === true,
     escalatedFromFastTriage: true,
   });
-  if (job.kind === "plan" && job.optimistic === true && escalatedDispatch?.queued && escalatedDispatch.reviewJobId) {
+  if (job.kind === "plan" && job.optimistic === true) {
     const afterEsc = store.get();
     if (afterEsc?.id === task.id && afterEsc.optimisticPlanReview?.planVersion === job.planVersion && afterEsc.optimisticPlanReview.status === "running") {
       store.set({
         ...afterEsc,
-        optimisticPlanReview: { ...afterEsc.optimisticPlanReview, reviewJobId: escalatedDispatch.reviewJobId },
+        optimisticPlanReview: escalatedDispatch?.queued && escalatedDispatch.reviewJobId
+          ? { ...afterEsc.optimisticPlanReview, reviewJobId: escalatedDispatch.reviewJobId }
+          : { ...afterEsc.optimisticPlanReview, status: "failed", failedAt: Date.now(), error: String(escalatedDispatch?.reason || "escalate-dispatch-failed").slice(0, 200) },
       });
     }
   }
@@ -381,8 +390,15 @@ export async function handleReviewApply({ store, task, sid, args, exec, ctx, cfg
       }
     }
 
-    // v2.4 Codex 风格拒绝重采样（Denial Resampling，受 planVersion + latestReviewJob 围栏保护）
-    if (jobVersionCurrent && store.settings?.enableDenialResampling === true && typeof spawnReviewer === "function" && isWeakFastTriageRevise(task, job, args)) {
+    // v2.4 Codex 风格拒绝重采样（Denial Resampling，受 planVersion + latestReviewJob 围栏保护，跨 await 重验状态）
+    const freshForResample = store.get();
+    const stillCurrentForResample = Boolean(
+      freshForResample?.id === task.id &&
+      freshForResample.planVersion === job.planVersion &&
+      !store.shuttingDown &&
+      latestReviewJob(freshForResample, job)?.id === job.id,
+    );
+    if (stillCurrentForResample && jobVersionCurrent && store.settings?.enableDenialResampling === true && typeof spawnReviewer === "function" && isWeakFastTriageRevise(freshForResample, job, args)) {
       return escalateFastTriageJob({
         store,
         task,

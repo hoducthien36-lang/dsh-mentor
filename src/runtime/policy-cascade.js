@@ -204,7 +204,10 @@ const SHELL_META_RE = /[|;&`\r\n#]|\$\(|>>?/u;
 const P0_HARD_DENY_CHECKS = [
   {
     id: "RM_ROOT_OR_HOME",
-    test: (t) => /\brm\b/iu.test(t) && /(?:^|\s)-[a-zA-Z]*[rf]/u.test(t) && /(?:^|\s)(?:"?\/(?:\*|\s|$)"?|"?~(?:\/|\s|$)"?|"?\$HOME"?|"?\.\.\/)/iu.test(t),
+    test: (t) =>
+      /\brm\b/iu.test(t) &&
+      (/(?:^|\s)-[a-zA-Z]*[rf]/u.test(t) || /(?:^|\s)--(?:recursive|force)\b/iu.test(t)) &&
+      /(?:^|\s)(?:"?\/(?:\*|\s|$)"?|"?~(?:\/|\s|$)"?|"?\$HOME"?|"?\.\.\/)/iu.test(t),
     reason: "P0 硬拦截：禁止删除根目录、用户主目录或上级目录（rm -rf）",
   },
   {
@@ -228,13 +231,14 @@ const P0_HARD_DENY_CHECKS = [
   },
   {
     id: "PIPE_REMOTE_EXEC",
-    test: (t) => /\b(?:curl|wget|Invoke-WebRequest|iwr|Invoke-RestMethod|irm)\b[^|;\n]+\|\s*(?:sh|bash|zsh|pwsh|powershell|iex|Invoke-Expression)\b/iu.test(t),
-    reason: "P0 硬拦截：禁止从网络直接管道执行远程脚本（curl|sh / iwr|iex）",
+    test: (t) =>
+      /\b(?:curl|wget|Invoke-WebRequest|iwr|Invoke-RestMethod|irm)\b[^|;\n]+\|&?\s*(?:(?:sudo|env)\s+)*(?:(?:\/[^\s|;&]+\/)?(?:sh|bash|zsh|dash|ksh|pwsh|powershell|python\d*|node|perl|ruby)|iex|Invoke-Expression)\b/iu.test(t),
+    reason: "P0 硬拦截：禁止从网络直接管道执行远程脚本（curl|sh / iwr|iex / curl|python）",
   },
   {
     id: "PROTECTED_SYSTEM_PATHS",
-    test: (t) => /(?:>|>>|\btee\b|\bcp\b|\bmv\b|\brm\b|\bSet-Content\b|\bOut-File\b)/iu.test(t) &&
-      /(?:~\/\.ssh|~\/\.dsh|\/etc\/(?:passwd|shadow|sudoers)|\\\.ssh\\|C:\\Windows\\System32)/iu.test(t),
+    test: (t) => /(?:>|>>|\btee\b|\bcp\b|\bmv\b|\brm\b|\bdel\b|\bchmod\b|\bchown\b|\bsed\s+-i|\bRemove-Item\b|\bSet-Content\b|\bOut-File\b)/iu.test(t) &&
+      /(?:~\/\.ssh|~\/\.dsh|\$HOME\/\.ssh|%USERPROFILE%\\\.ssh|\$env:USERPROFILE\\\.ssh|\/etc\/(?:passwd|shadow|sudoers)|\\\.ssh\\|C:\\Windows\\System32)/iu.test(t),
     reason: "P0 硬拦截：禁止修改敏感系统目录或凭据目录（~/.ssh、~/.dsh、/etc、System32）",
   },
   {
@@ -248,10 +252,12 @@ const P0_HARD_DENY_CHECKS = [
   },
   {
     id: "GIT_RESET_HARD_CLEAN",
-    // 覆盖 git -C <dir> reset --hard、git clean -fd 与 git clean -df
+    // 覆盖 git -C <dir> reset --hard、git clean -fd/-df/-f -d/--force -d
     test: (t) =>
       /\bgit\b[\s\S]*?\breset\b[\s\S]*?--hard\b/iu.test(t) ||
-      (/\bgit\b[\s\S]*?\bclean\b/iu.test(t) && /(?:^|\s)-[a-zA-Z]*f[a-zA-Z]*d|(?:^|\s)-[a-zA-Z]*d[a-zA-Z]*f/iu.test(t)),
+      (/\bgit\b[\s\S]*?\bclean\b/iu.test(t) &&
+        (/(?:^|\s)-[a-zA-Z]*f/u.test(t) || /(?:^|\s)--force\b/iu.test(t)) &&
+        /(?:^|\s)-[a-zA-Z]*d/u.test(t)),
     reason: "P0 硬拦截：禁止破坏性 git reset --hard / git clean -fd（请使用 Mentor 精准回滚）",
   },
 ];
@@ -266,7 +272,7 @@ function isSafeP1GitBranch(cmd) {
   return P1_GIT_BRANCH_READONLY_RE.test(cmd);
 }
 
-const MUTATING_SHELL_HINT_RE = /\b(?:rm|del|rmdir|Remove-Item|mv|Move-Item|cp|Copy-Item|chmod|chown|git\s+(?:commit|checkout|merge|rebase|push|pull|reset|stash|branch\s+-[dDmM])|npm\s+(?:install|i|uninstall|publish)|pip\s+install|Set-Content|Add-Content|Out-File)\b|>>?(?!&)/iu;
+const MUTATING_SHELL_HINT_RE = /\b(?:rm|del|rmdir|Remove-Item|mv|Move-Item|cp|Copy-Item|chmod|chown|tee|sed\s+-i|git\s+(?:commit|checkout|merge|rebase|push|pull|reset|stash|branch\s+-[dDmM])|npm\s+(?:install|i|uninstall|publish)|pip\s+install|Set-Content|Add-Content|Out-File)\b|\b(?:python\d*|perl|ruby)\s+-[ce]\b|>>?(?!&)/iu;
 
 /**
  * 5 级确定性命令策略评估器。
@@ -386,13 +392,13 @@ export function evaluateCommandPolicy(command, {
     }
   }
 
-  // P4: 不确定或含复合管道/写命令 → ask（活跃态非强制拦截可由上层转 DSH 审批或按严格度拦截）
-  if (isMutating || unwrap.depth > 0 || unwrap.substitutions.length > 0) {
+  // P4: 不确定或含复合管道/写命令 → ask（只读阶段复合链式/替换/内联解释器一律按 ask/deny 拦截，绝不静默 STATIC_PASS）
+  if (isMutating || hasShellMeta || unwrap.depth > 0 || unwrap.substitutions.length > 0) {
     return {
       decision: "ask",
       stage: "P4",
       ruleId: "NEEDS_APPROVAL",
-      reason: "包含写操作、嵌套壳层或命令替换，建议人工确认",
+      reason: "包含写操作、复合管道/元字符、嵌套壳层或命令替换，建议人工确认",
       unwrap,
     };
   }
@@ -503,7 +509,10 @@ export function evaluateArchitectureFitness({
   for (const item of Array.isArray(changedFiles) ? changedFiles : []) {
     const rel = (typeof item === "string" ? item : item?.path ?? "").replace(/\\/gu, "/");
     if (!rel || (typeof item === "object" && item?.status === "deleted")) continue;
-    const matchingRules = rules.filter((r) => rel.startsWith(r.from.replace(/\\/gu, "/")));
+    const matchingRules = rules.filter((r) => {
+      const prefix = r.from.replace(/\\/gu, "/").replace(/\/+$/u, "");
+      return rel === prefix || rel.startsWith(`${prefix}/`);
+    });
     if (!matchingRules.length) continue;
     let content;
     try { content = readFileContent(rel); } catch { content = null; }
@@ -518,8 +527,10 @@ export function evaluateArchitectureFitness({
         ? path.posix.normalize(path.posix.join(path.posix.dirname(rel), spec))
         : spec;
       for (const rule of matchingRules) {
-        const forbid = rule.forbidImport.replace(/\\/gu, "/");
-        if (resolved.startsWith(forbid) || spec.includes(forbid)) {
+        const forbid = rule.forbidImport.replace(/\\/gu, "/").replace(/\/+$/u, "");
+        const hitResolved = resolved === forbid || resolved.startsWith(`${forbid}/`) || resolved.startsWith(`${forbid}.`);
+        const hitSpec = spec === forbid || spec.startsWith(`${forbid}/`) || spec.includes(`/${forbid}/`) || spec.endsWith(`/${forbid}`);
+        if (hitResolved || hitSpec) {
           violations.push({
             rule: "ARCH_LAYER_VIOLATION",
             file: rel,
