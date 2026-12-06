@@ -35,7 +35,8 @@ export const PHASES = Object.freeze({
 
 const ALL_PHASES = Object.freeze(Object.values(PHASES));
 
-/** 转移表：from → 允许的 to 集合 */const ALLOWED = Object.freeze({
+/** 转移表：from → 允许的 to 集合 */
+const ALLOWED = Object.freeze({
   [PHASES.PLANNING]: Object.freeze([
     PHASES.PLANNING,
     // 保留直通 active：auto-approve 路径（requireApproval=false）就是
@@ -89,15 +90,6 @@ export function isPhase(value) {
 }
 
 /**
- * 暂停原因分层（改造 s2，对齐旧 supervisor 的 pauseReason 8 值）。
- *
- * 旧实现把「为什么停」编码成枚举而不是自由文本，因为**恢复策略依赖它**：
- * `review-fault` 的 resume 要重试原审查，其余只是回到暂停前状态。
- * mentor 之前只存自由字符串，等于把这条信息丢了。
- *
- * 取值来源：`index.mjs:353-362`（inventory §3.3）。
- */
-/**
  * nodeRuns 的合法状态词表（并行委派需要新增两态）。
  *
  * 为什么要有这张表：并行派发期间节点既不是 pending（已派出去）也不是 reported
@@ -120,6 +112,15 @@ export function isNodeRunStatus(value) {
   return typeof value === "string" && ALL_NODE_RUN_STATUS.includes(value);
 }
 
+/**
+ * 暂停原因分层（改造 s2，对齐旧 supervisor 的 pauseReason 8 值）。
+ *
+ * 旧实现把「为什么停」编码成枚举而不是自由文本，因为**恢复策略依赖它**：
+ * `review-fault` 的 resume 要重试原审查，其余只是回到暂停前状态。
+ * mentor 之前只存自由字符串，等于把这条信息丢了。
+ *
+ * 取值来源：`index.mjs:353-362`（inventory §3.3）。
+ */
 export const PAUSE_REASONS = Object.freeze({
   USER: "user", // 用户/模型主动暂停
   DECISION: "decision", // 等用户对某个决定表态

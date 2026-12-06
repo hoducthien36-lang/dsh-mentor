@@ -536,33 +536,47 @@ export function tryRegisterRoutes(source, store, disposers, runAction, cfg = nul
   };
 
   // 2026-11-13 修②：面板「当前任务」区原先直接渲染 store.get()，没判 phase，
- // 已归档任务（实测 task_mw2ih4ru，s3 停在 rework）会连同阶段进度一直被当成进行中显示。
- // 只改展示路径：默认选中落在终态时喂一个空视图；显式带 taskId 打开仍返回完整快照，
- // 工具层 runAction 用的是另一个 store 变量，不受影响（归档任务仍可操作/读取）。
- const stateHandler=async(payload)=>{
-  const safePayload=payload&&typeof payload==="object"&&!Array.isArray(payload)?payload:{};
-  // 只读状态查询严禁通过随机 sessionId 创建新磁盘会话目录或劫持全局 selected 指针
-  const scoped=typeof store.selectReadOnly==="function"
-    ?store.selectReadOnly(safePayload)
-    :await store.select(safePayload);
-  const explicit=Boolean(safePayload.taskId||safePayload.params?.taskId);
-  const current=scoped?.get?.();
-  const settled=Boolean(current&&["archived","completed"].includes(current.phase));
-  const view=!explicit&&settled?{get:()=>null,settings:scoped.settings}:scoped;
-  const value=runtimePayload(source,view,store,{...safePayload,compact:false});
-  if(!explicit&&current?.phase==="archived"&&Number.isFinite(current.archivedUndoUntil)&&current.archivedUndoUntil>Date.now()){
-   value.recentUndoArchive={taskId:current.id,revision:current.revision,objective:current.objective||"导师任务",until:current.archivedUndoUntil};
-  }
-  if(value&&value.workspaceRoot&&store.settings?.stateDir){
-   try{
-    const projectLessons=await listProjectLessons(store.settings.stateDir,{workspaceRoot:value.workspaceRoot});
-    if(projectLessons.candidates.length||projectLessons.accepted.length){
-     value.projectLessons=projectLessons;
+  // 已归档任务（实测 task_mw2ih4ru，s3 停在 rework）会连同阶段进度一直被当成进行中显示。
+  // 只改展示路径：默认选中落在终态时喂一个空视图；显式带 taskId 打开仍返回完整快照，
+  // 工具层 runAction 用的是另一个 store 变量，不受影响（归档任务仍可操作/读取）。
+  const stateHandler = async (payload) => {
+    const safePayload =
+      payload && typeof payload === "object" && !Array.isArray(payload) ? payload : {};
+    // 只读状态查询严禁通过随机 sessionId 创建新磁盘会话目录或劫持全局 selected 指针
+    const scoped =
+      typeof store.selectReadOnly === "function"
+        ? store.selectReadOnly(safePayload)
+        : await store.select(safePayload);
+    const explicit = Boolean(safePayload.taskId || safePayload.params?.taskId);
+    const current = scoped?.get?.();
+    const settled = Boolean(current && ["archived", "completed"].includes(current.phase));
+    const view = !explicit && settled ? { get: () => null, settings: scoped.settings } : scoped;
+    const value = runtimePayload(source, view, store, { ...safePayload, compact: false });
+    if (
+      !explicit &&
+      current?.phase === "archived" &&
+      Number.isFinite(current.archivedUndoUntil) &&
+      current.archivedUndoUntil > Date.now()
+    ) {
+      value.recentUndoArchive = {
+        taskId: current.id,
+        revision: current.revision,
+        objective: current.objective || "导师任务",
+        until: current.archivedUndoUntil,
+      };
     }
-   }catch{}
-  }
-  return {ok:true,value};
- };
+    if (value && value.workspaceRoot && store.settings?.stateDir) {
+      try {
+        const projectLessons = await listProjectLessons(store.settings.stateDir, {
+          workspaceRoot: value.workspaceRoot,
+        });
+        if (projectLessons.candidates.length || projectLessons.accepted.length) {
+          value.projectLessons = projectLessons;
+        }
+      } catch {}
+    }
+    return { ok: true, value };
+  };
   const FETCH_PATH = "/api/mentor/state";
   const RPC_CHANNEL = "/mentor";
 

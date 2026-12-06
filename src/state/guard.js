@@ -101,30 +101,119 @@ export function computeNextStep(task) {
     };
   }
 
-  if (![PHASES.PAUSED,PHASES.ARCHIVED,PHASES.COMPLETED].includes(task.phase)) {
-    const jobs=(task.reviewJobs??[]).filter(j=>j.planVersion===task.planVersion);
-    const pending=jobs.filter(j=>["queued","running"].includes(j.status));
-    const failed = jobs.filter(job => isRetryableReview(task, job));
+  if (![PHASES.PAUSED, PHASES.ARCHIVED, PHASES.COMPLETED].includes(task.phase)) {
+    const jobs = (task.reviewJobs ?? []).filter((j) => j.planVersion === task.planVersion);
+    const pending = jobs.filter((j) => ["queued", "running"].includes(j.status));
+    const failed = jobs.filter((job) => isRetryableReview(task, job));
     // 2026-11-07：自审兜底收紧后，主会话不能凭「审查失败」就自己判 pass。
     // 只有人工 /mentor waive 写过 waiver 的那条 job，才把 review_apply 放进可选动作。
-    const waived=(task.reviewWaivers??[]).some(w=>failed.some(j=>j.id===w.reviewJobId)&&w.planVersion===task.planVersion);
-    if(task.pendingCheckpoint) return {code:failed.length?"REVIEW_FAILED":"REVIEW_IN_PROGRESS",text:failed.length?("审查未完成：独立审查派发失败（见 reviewJobs[].error）。先 mentor_review_retry；仍起不来需人工执行 /mentor waive <理由> 放行，之后主会话才可兜底裁决（结果标记 selfReviewed）。"+(waived?" 已放行，可提交裁决。":"")):"正在进行"+(task.pendingCheckpoint.kind==="plan"?"计划审查":"整体验收")+"，可在审查页查看实际输出。",allowedActions:[...(failed.length?["mentor_review_retry",...(waived?["mentor_review_apply"]:[])]:[]),"mentor_task_pause","mentor_task_clear"]};
-    if(failed.length) return {code:"REVIEW_FAILED",text:"有审查失败，查看错误后重试；已完成的阶段保留。需要兜底时由人工 /mentor waive <理由> 放行。",allowedActions:[...(waived?["mentor_review_apply"]:[]),"mentor_review_retry","mentor_task_pause","mentor_task_clear"]};
+    const waived = (task.reviewWaivers ?? []).some(
+      (w) => failed.some((j) => j.id === w.reviewJobId) && w.planVersion === task.planVersion,
+    );
+
+    if (task.pendingCheckpoint) {
+      return {
+        code: failed.length ? "REVIEW_FAILED" : "REVIEW_IN_PROGRESS",
+        text: failed.length
+          ? "审查未完成：独立审查派发失败（见 reviewJobs[].error）。先 mentor_review_retry；仍起不来需人工执行 /mentor waive <理由> 放行，之后主会话才可兜底裁决（结果标记 selfReviewed）。" +
+            (waived ? " 已放行，可提交裁决。" : "")
+          : `正在进行${task.pendingCheckpoint.kind === "plan" ? "计划审查" : "整体验收"}，可在审查页查看实际输出。`,
+        allowedActions: [
+          ...(failed.length ? ["mentor_review_retry", ...(waived ? ["mentor_review_apply"] : [])] : []),
+          "mentor_task_pause",
+          "mentor_task_clear",
+        ],
+      };
+    }
+
+    if (failed.length) {
+      return {
+        code: "REVIEW_FAILED",
+        text: "有审查失败，查看错误后重试；已完成的阶段保留。需要兜底时由人工 /mentor waive <理由> 放行。",
+        allowedActions: [
+          ...(waived ? ["mentor_review_apply"] : []),
+          "mentor_review_retry",
+          "mentor_task_pause",
+          "mentor_task_clear",
+        ],
+      };
+    }
+
     const conflict = reviewOrderConflict(task);
-    if (conflict && [PHASES.ACTIVE, PHASES.REVIEWING].includes(task.phase))
-      return {code: ERR.REVIEW_ORDER, text: reviewOrderMessage(conflict), allowedActions:["mentor_plan_amend","mentor_task_pause","mentor_task_clear"]};
-    const runs=task.nodeRuns??[];
-    if(runs.some(r=>r.status==="awaiting-integration"))return {code:"INTEGRATE",text:"并行工作已返回，主会话需要核对汇总成果后提交阶段证据。",allowedActions:["mentor_stage_report","mentor_task_continue","mentor_task_pause","mentor_task_clear"]};
-    const ready=readyNodes(task.stages??[],runs);
-    const hasProvisional=runs.some(r=>r.status==="provisional");
-    if(!ready.length&&pending.length)return {code:"REVIEW_IN_PROGRESS",text:"独立审查正在进行，可在审查页查看输出。",allowedActions:["mentor_task_pause","mentor_task_clear"]};
-    if(!ready.length&&runs.some(r=>r.status==="running"))return {code:"WORK_IN_PROGRESS",text:"阶段执行中，可在智能体页查看当前活动。",allowedActions:["mentor_task_pause","mentor_task_clear"]};
-    const openBlocking = (task.findings ?? []).filter(f => f && f.severity === "blocking" && f.status !== "closed");
-    if(!pending.length&&!hasProvisional&&![PHASES.PLANNING,PHASES.AWAITING_APPROVAL].includes(task.phase)&&task.stages?.length&&task.stages.every(s=>runs.some(r=>r.stageId===s.id&&r.status==="accepted"))){
-      if(openBlocking.length){
-        return {code:"OPEN_BLOCKING_FINDINGS",text:`所有阶段虽已通过，但仍有 ${openBlocking.length} 条未闭环阻断项（如整体验收修订或 SARIF 阻断），请先响应修复或关闭后再请求整体验收。`,allowedActions:["mentor_finding_respond","mentor_plan_amend","mentor_rework_stage","mentor_task_pause","mentor_task_clear"]};
+    if (conflict && [PHASES.ACTIVE, PHASES.REVIEWING].includes(task.phase)) {
+      return {
+        code: ERR.REVIEW_ORDER,
+        text: reviewOrderMessage(conflict),
+        allowedActions: ["mentor_plan_amend", "mentor_task_pause", "mentor_task_clear"],
+      };
+    }
+
+    const runs = task.nodeRuns ?? [];
+    if (runs.some((r) => r.status === "awaiting-integration")) {
+      return {
+        code: "INTEGRATE",
+        text: "并行工作已返回，主会话需要核对汇总成果后提交阶段证据。",
+        allowedActions: [
+          "mentor_stage_report",
+          "mentor_task_continue",
+          "mentor_task_pause",
+          "mentor_task_clear",
+        ],
+      };
+    }
+
+    const ready = readyNodes(task.stages ?? [], runs);
+    const hasProvisional = runs.some((r) => r.status === "provisional");
+    if (!ready.length && pending.length) {
+      return {
+        code: "REVIEW_IN_PROGRESS",
+        text: "独立审查正在进行，可在审查页查看输出。",
+        allowedActions: ["mentor_task_pause", "mentor_task_clear"],
+      };
+    }
+    if (!ready.length && runs.some((r) => r.status === "running")) {
+      return {
+        code: "WORK_IN_PROGRESS",
+        text: "阶段执行中，可在智能体页查看当前活动。",
+        allowedActions: ["mentor_task_pause", "mentor_task_clear"],
+      };
+    }
+
+    const openBlocking = (task.findings ?? []).filter(
+      (f) => f && f.severity === "blocking" && f.status !== "closed",
+    );
+    const allStagesAccepted =
+      Boolean(task.stages?.length) &&
+      task.stages.every((s) => runs.some((r) => r.stageId === s.id && r.status === "accepted"));
+    if (
+      !pending.length &&
+      !hasProvisional &&
+      ![PHASES.PLANNING, PHASES.AWAITING_APPROVAL].includes(task.phase) &&
+      allStagesAccepted
+    ) {
+      if (openBlocking.length) {
+        return {
+          code: "OPEN_BLOCKING_FINDINGS",
+          text: `所有阶段虽已通过，但仍有 ${openBlocking.length} 条未闭环阻断项（如整体验收修订或 SARIF 阻断），请先响应修复或关闭后再请求整体验收。`,
+          allowedActions: [
+            "mentor_finding_respond",
+            "mentor_plan_amend",
+            "mentor_rework_stage",
+            "mentor_task_pause",
+            "mentor_task_clear",
+          ],
+        };
       }
-      return {code:"READY_TO_COMPLETE",text:"所有阶段已通过，请提交整体交付证据并请求独立整体验收。",allowedActions:["mentor_completion_request","mentor_task_continue","mentor_task_pause","mentor_task_clear"]};
+      return {
+        code: "READY_TO_COMPLETE",
+        text: "所有阶段已通过，请提交整体交付证据并请求独立整体验收。",
+        allowedActions: [
+          "mentor_completion_request",
+          "mentor_task_continue",
+          "mentor_task_pause",
+          "mentor_task_clear",
+        ],
+      };
     }
   }
   switch (task.phase) {

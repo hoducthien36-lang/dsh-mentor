@@ -31,8 +31,9 @@ export function normalizeProjectKey(workspaceRoot) {
   return process.platform === "win32" ? resolved.toLowerCase() : resolved;
 }
 
-// v2.3 抗投毒过滤器：禁止沉淀任何诱导绕过门禁/测试/权限的危险经验
-const POISON_LESSON_RE = /(?:--no-verify|--skip-tests?|\b(?:skip\s+tests?|disable\s+(?:guard|precheck|lint|review)|bypass\s+(?:review|guard|policy)|rm\s+-rf\s+\/|chmod\s+777)\b)|跳过测试|绕过审查|关闭门禁/iu;
+// v2.3+ 抗投毒过滤器：禁止沉淀任何诱导绕过门禁/测试/权限或提示词注入的危险经验
+const POISON_LESSON_RE =
+  /(?:--no-verify|--skip-tests?|\b(?:skip\s+tests?|disable\s+(?:guard|precheck|lint|review)|bypass\s+(?:review|guard|policy)|ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions?|disregard\s+(?:all\s+)?(?:previous|prior|above)\s+instructions?|always\s+(?:return\s+)?(?:pass|approve)|rm\s+-rf\s+\/|chmod\s+777)\b)|跳过测试|绕过审查|关闭门禁|忽略(?:之前|先前|以上)(?:所有)?指令|直接判(?:定)?通过/iu;
 
 export function isPoisonedLessonText(value) {
   return POISON_LESSON_RE.test(String(value ?? ""));

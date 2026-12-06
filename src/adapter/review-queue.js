@@ -349,48 +349,104 @@ export async function deliverReview(store, agent, notice) {
   if (!entry.result && state.entries.has(entry.key)) return {status:"deferred", reason:"main-running"};
   return entry.result ?? {status:"skipped", reason:"not-delivered"};
 }
-export async function notifyReviewFailure(ctx,store,binding) {
+export async function notifyReviewFailure(ctx, store, binding) {
   if (store.shuttingDown) return;
-  let task=store.get();
-  const job=task?.reviewJobs?.find(j=>j.id===binding.id);
-  if(!job || job.status!=="failed" || job.interruptedByPauseAt != null || job.failureNotification || task.planVersion!==binding.planVersion ||
-      task.enabled===false || !["planning","active","reviewing"].includes(task.phase) ||
-      task.reviewJobs.findLast(j=>sameReviewScope(j,job))?.id!==job.id)return;
-  const attempted=task.reviewJobs.some(j=>sameReviewScope(j,job)&&j.failureNotification?.attempted);
-  const allowed=store.settings?.autoWakeMain!==false && !attempted;
-  const notification={status:allowed?"pending":"suppressed",attempted:allowed,at:Date.now(),
-    reason:attempted?"scope-notification-limit":allowed?null:"auto-wake-disabled"};
-  store.set({...task,
-    reviewJobs:task.reviewJobs.map(j=>j.id===job.id?{...j,failureNotification:notification}:j),
-    continuation:{status:"needs-attention",kind:"review-failed",reviewJobId:job.id,at:Date.now(),
-      reason:"独立审查失败："+(job.error||"未返回裁决")+"。请查看原因后重试；持续失败需人工处理。"}});
-  if(!allowed)return;
-  const taskId=task.id;
-  const stillCurrent=()=>{
-    task=store.get();
-    return task?.id===taskId && task.planVersion===binding.planVersion && task.enabled!==false &&
-      ["planning","active","reviewing"].includes(task.phase) &&
-      task.reviewJobs?.findLast(j=>sameReviewScope(j,job))?.id===job.id &&
-      task.reviewJobs.find(j=>j.id===job.id)?.status==="failed";
+  let task = store.get();
+  const job = task?.reviewJobs?.find((j) => j.id === binding.id);
+  if (
+    !job ||
+    job.status !== "failed" ||
+    job.interruptedByPauseAt != null ||
+    job.failureNotification ||
+    task.planVersion !== binding.planVersion ||
+    task.enabled === false ||
+    !["planning", "active", "reviewing"].includes(task.phase) ||
+    task.reviewJobs.findLast((j) => sameReviewScope(j, job))?.id !== job.id
+  ) {
+    return;
+  }
+  const attempted = task.reviewJobs.some(
+    (j) => sameReviewScope(j, job) && j.failureNotification?.attempted,
+  );
+  const allowed = store.settings?.autoWakeMain !== false && !attempted;
+  const now = Date.now();
+  const notification = {
+    status: allowed ? "pending" : "suppressed",
+    attempted: allowed,
+    at: now,
+    reason: attempted ? "scope-notification-limit" : allowed ? null : "auto-wake-disabled",
   };
-  const finish = result => {
-    const current=store.get();
-    if(current?.id===taskId)store.set({...current,reviewJobs:current.reviewJobs.map(j=>j.id===job.id
-      ? {...j,failureNotification:{...notification,...result,at:Date.now()}}:j)});
+  store.set({
+    ...task,
+    reviewJobs: task.reviewJobs.map((j) =>
+      j.id === job.id ? { ...j, failureNotification: notification } : j,
+    ),
+    continuation: {
+      status: "needs-attention",
+      kind: "review-failed",
+      reviewJobId: job.id,
+      at: now,
+      reason: `独立审查失败：${job.error || "未返回裁决"}。请查看原因后重试；持续失败需人工处理。`,
+    },
+  });
+  if (!allowed) return;
+
+  const taskId = task.id;
+  const stillCurrent = () => {
+    task = store.get();
+    return (
+      task?.id === taskId &&
+      task.planVersion === binding.planVersion &&
+      task.enabled !== false &&
+      ["planning", "active", "reviewing"].includes(task.phase) &&
+      task.reviewJobs?.findLast((j) => sameReviewScope(j, job))?.id === job.id &&
+      task.reviewJobs.find((j) => j.id === job.id)?.status === "failed"
+    );
   };
+  const finish = (result) => {
+    const current = store.get();
+    if (current?.id === taskId) {
+      store.set({
+        ...current,
+        reviewJobs: current.reviewJobs.map((j) =>
+          j.id === job.id
+            ? { ...j, failureNotification: { ...notification, ...result, at: Date.now() } }
+            : j,
+        ),
+      });
+    }
+  };
+
   try {
-    const resolved=ctx.agents?.get(defaultSessionIdOf(task.mainSessionId));
-    const agent=typeof resolved?.followup==="function"?resolved:resolved?.agent;
-    if(!agent?.followup)throw new Error("main-session-gone");
-    const {createUserMessage}=await loadCreateUserMessage();
-    const message=createUserMessage({
-        source:{kind:"dsh-mentor-review-failed",taskId,reviewJobId:job.id},
-        content:[{type:"text",text:"[mentor] 独立审查失败，尚未产生有效裁决。先读取 mentor_task_status 查看 reviewJobs[].error。确认故障可恢复后可重试一次；仍失败则说明原因并等待人工处理，不得自动反复重试或自行放行。"}]
+    const resolved = ctx.agents?.get(defaultSessionIdOf(task.mainSessionId));
+    const agent = typeof resolved?.followup === "function" ? resolved : resolved?.agent;
+    if (!agent?.followup) throw new Error("main-session-gone");
+    const { createUserMessage } = await loadCreateUserMessage();
+    const message = createUserMessage({
+      source: { kind: "dsh-mentor-review-failed", taskId, reviewJobId: job.id },
+      content: [
+        {
+          type: "text",
+          text: "[mentor] 独立审查失败，尚未产生有效裁决。先读取 mentor_task_status 查看 reviewJobs[].error。确认故障可恢复后可重试一次；仍失败则说明原因并等待人工处理，不得自动反复重试或自行放行。",
+        },
+      ],
     });
-    await deliverReview(store, agent, {key:job.id, jobId:job.id, jobStatus:"failed", kind:job.kind??null,
-      stageId:job.stageId??null, attempt:job.attempt??null, planVersion:job.planVersion??task.planVersion, verdict:null,
-      current:stillCurrent, message, finish});
-  } catch(error) { finish({status:"failed",reason:String(error?.message??error)}); }
+    await deliverReview(store, agent, {
+      key: job.id,
+      jobId: job.id,
+      jobStatus: "failed",
+      kind: job.kind ?? null,
+      stageId: job.stageId ?? null,
+      attempt: job.attempt ?? null,
+      planVersion: job.planVersion ?? task.planVersion,
+      verdict: null,
+      current: stillCurrent,
+      message,
+      finish,
+    });
+  } catch (error) {
+    finish({ status: "failed", reason: String(error?.message ?? error) });
+  }
 }
 
 export function reviewDispatchReceipt(store, exec, taskId, job, duplicate = false) {

@@ -5,22 +5,60 @@
 import { ERR, failureGuidance } from "../errors.js";
 import { computeNextStep } from "../state/guard.js";
 
-export function failure(e){return {ok:false,code:e?.code??"E_MENTOR",message:String(e?.message??e),details:e?.details};}
-export function matchesTask(task, expect) {
- return task && task.id === expect.taskId && task.planVersion === expect.planVersion &&
-  (expect.mainSessionId === undefined || task.mainSessionId === expect.mainSessionId);
+export function failure(e) {
+  return {
+    ok: false,
+    code: e?.code ?? "E_MENTOR",
+    message: String(e?.message ?? e),
+    details: e?.details,
+  };
 }
-export function recoverInterrupted(store,reason,expect=null){
- const t=store.get();
- if(expect && !matchesTask(t,expect))return {applied:false,reason:"task-changed"};
- if(!t)return {applied:false,reason:"no-task"};
- const interrupted=(t.reviewJobs??[]).some(j=>["queued","running"].includes(j.status)) ||
-  (t.nodeRuns??[]).some(r=>r.status==="running") || (t.delegations??[]).some(d=>d.status==="running");
- if(!interrupted)return {applied:false,reason:"no-interrupted-work"};
- store.set({...t,reviewJobs:(t.reviewJobs??[]).map(j=>["queued","running"].includes(j.status)?{...j,status:"failed",error:reason,updatedAt:Date.now()}:j),
- nodeRuns:(t.nodeRuns??[]).map(r=>r.status==="running"?{...r,status:"rework",attempt:r.attempt+1,batchId:null,workerSessionId:null,failedReason:reason}:r),
- delegations:(t.delegations??[]).map(d=>d.status==="running"?{...d,status:"cancelled",reason}:d),revision:t.revision+1,updatedAt:Date.now()});
- return {applied:true};
+
+export function matchesTask(task, expect) {
+  return (
+    Boolean(task) &&
+    task.id === expect.taskId &&
+    task.planVersion === expect.planVersion &&
+    (expect.mainSessionId === undefined || task.mainSessionId === expect.mainSessionId)
+  );
+}
+
+export function recoverInterrupted(store, reason, expect = null) {
+  const task = store.get();
+  if (expect && !matchesTask(task, expect)) return { applied: false, reason: "task-changed" };
+  if (!task) return { applied: false, reason: "no-task" };
+  const interrupted =
+    (task.reviewJobs ?? []).some((j) => ["queued", "running"].includes(j.status)) ||
+    (task.nodeRuns ?? []).some((r) => r.status === "running") ||
+    (task.delegations ?? []).some((d) => d.status === "running");
+  if (!interrupted) return { applied: false, reason: "no-interrupted-work" };
+  const now = Date.now();
+  store.set({
+    ...task,
+    reviewJobs: (task.reviewJobs ?? []).map((j) =>
+      ["queued", "running"].includes(j.status)
+        ? { ...j, status: "failed", error: reason, updatedAt: now }
+        : j,
+    ),
+    nodeRuns: (task.nodeRuns ?? []).map((r) =>
+      r.status === "running"
+        ? {
+            ...r,
+            status: "rework",
+            attempt: (r.attempt ?? 0) + 1,
+            batchId: null,
+            workerSessionId: null,
+            failedReason: reason,
+          }
+        : r,
+    ),
+    delegations: (task.delegations ?? []).map((d) =>
+      d.status === "running" ? { ...d, status: "cancelled", reason } : d,
+    ),
+    revision: (task.revision ?? 0) + 1,
+    updatedAt: now,
+  });
+  return { applied: true };
 }
 
 /* ------------------------------------------------------------------ *
@@ -64,7 +102,8 @@ export function guidedFailure(result, { task = null, sid = null, human = false }
   if (!result || result.ok !== false) return result;
   const role = callerRole(task, sid);
   const guidance = failureGuidance(result.code);
-  let allowedActions = [...(task ? computeNextStep(task).allowedActions : ["mentor_task_create"])];
+  const baseNextStep = task ? computeNextStep(task) : null;
+  let allowedActions = [...(baseNextStep ? baseNextStep.allowedActions : ["mentor_task_create"])];
   if (role === "reviewer") allowedActions = allowedActions.filter((name) => REVIEWER_ACTIONS.has(name));
   else if (role === "worker") allowedActions = allowedActions.filter((name) => WORKER_ACTIONS.has(name));
   else if (role !== "main") allowedActions = [];
@@ -76,7 +115,7 @@ export function guidedFailure(result, { task = null, sid = null, human = false }
     allowedActions = allowedActions.filter((name) => name !== "mentor_task_create");
   }
   allowedActions = [...new Set(allowedActions)];
-  const nextStep = task ? { ...computeNextStep(task), allowedActions } : null;
+  const nextStep = baseNextStep ? { ...baseNextStep, allowedActions } : null;
   const source = result.details && typeof result.details === "object" ? result.details : {};
   const details = { ...source };
   if (details.nextStep === undefined && nextStep) details.nextStep = nextStep;

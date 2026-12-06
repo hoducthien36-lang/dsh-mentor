@@ -287,691 +287,693 @@ export function createWorkerOrchestrator({
   canPrecheckFastFinalize,
   tryFastFinalizeCompletion,
 } = {}) {
-function startTeam(ctx, store, agent) {
-  return scheduleTeam(ctx, store, agent, {
-    delegate: HANDLERS.mentor_delegate_nodes, checkpoint: requestCheckpoint,
-    report: stageReportGated, run: runDelegation, spawn: spawnReviewer, continue: continueMain,
-    canTryFastFinalize: (s) => canPrecheckFastFinalize(s, s.settings),
-    tryFastFinalize: (_ctx, s, _exec, check) => tryFastFinalizeCompletion(s, s.settings, { evidence: check?.evidence ?? "" }),
-  });
-}
-
-function deliverTeamNote(store, note) {
-  const initial = store.get();
-  const route = applyEvidenceDirection(store,note);
-  if (route?.running) {
-    const run=store.get().nodeRuns.find(r=>r.stageId===route.stageId);
-    mentorRuntimeOwners.get(store)?.get(run.workerSessionId)?.controller.abort(new Error("team-direction-changed"));
-  }
-  const targets = noteRecipients(store.get(),note);
-  if (!targets.length) return;
-  void loadCreateUserMessage().then(({ createUserMessage }) => {
-    const current = store.get();
-    if (current?.id !== initial.id || current.enabled === false || current.phase === "paused" || current.planVersion !== note.planVersion) return;
-    for (const stageId of targets) {
-      const local = teamContext(current, stageId);
-      const disagreement = local.hypotheses.find(h => h.id === note.hypothesisId && h.status === "conflicting");
-      if ((!disagreement || !disagreement.evidenceIds.includes(note.id)) &&
-          !local.notes.some(n => n.id === note.id)) continue;
-      const target = current.nodeRuns?.find(run => run.stageId === stageId && run.status === "running");
-      const owner = mentorRuntimeOwners.get(store)?.get(target?.workerSessionId);
-      if (!owner || owner.controller.signal.aborted) continue;
-      owner.handle?.agent?.steer?.(createUserMessage({
-        source: { kind: "dsh-mentor-peer", taskId: current.id, noteId: note.id },
-        content: [{ type: "text", text: disagreement
-          ? "同一假设出现了相反的观察。读取 mentor_team_context 的 hypotheses.observations，核对各自原始依据。需更正时用 mentor_team_note 的 replaces 指明旧观察。"
-          : "同事发布了相关证据："+JSON.stringify({noteId:note.id,stageId:note.stageId,text:note.text,evidence:note.evidence,receipts:note.receipts})+"。请核对并据此调整本阶段工作。" }],
-      }));
-    }
-  }).catch(error => process.stderr.write("[dsh-mentor] peer notification: " + String(error?.message ?? error) + "\n"));
-}
-
-function startManualDelegation(ctx, store, main, binding) {
-  const { taskId, batchId, planVersion } = binding;
-  async function notify(stageIds, final) {
-    const key = [taskId, batchId, final ? "complete" : "stage/" + stageIds[0]].join("/");
-    try {
-      const { createUserMessage } = await loadCreateUserMessage();
-      if (main.status === "running" && typeof main.whenIdle === "function") await main.whenIdle();
-      const task = store.get();
-      if (task?.id !== taskId || task.planVersion !== planVersion || task.enabled === false ||
-          store.settings?.autoWakeMain === false || ["archived", "completed"].includes(task.phase)) return;
-      const batch = task.delegations?.find(b => b.batchId === batchId);
-      if (!batch || batch.status === "cancelled") return;
-      if (task.phase === "paused" && !(final && task.pauseReason === "recovery-failed")) return;
-      const updates = (batch.results ?? []).filter(result => stageIds.includes(result.stageId)).flatMap(result => {
-        const run = task.nodeRuns.find(r => r.stageId === result.stageId);
-        if (result.ok && run?.batchId === batchId && run.attempt === result.attempt && run.status === "awaiting-integration")
-          return [result.stageId + " 已交付，核对成果后上报阶段"];
-        if (!result.ok && run?.status === "rework" && run.attempt === result.attempt + 1)
-          return [result.stageId + " 执行失败：" + result.reason];
-        return [];
-      });
-      if (!updates.length) return;
-      const text = "[mentor] 派工 " + batchId + (final ? " 已结束。" : " 有阶段返回。") + updates.join("；") +
-        (task.phase === "paused" ? "。任务已暂停，请向用户说明原因。" : "。其余独立阶段可以继续。");
-      await withFollowupTimeout(main.followup(createUserMessage({
-        source: { kind: "dsh-mentor-worker-result", taskId, batchId, planVersion, stageIds },
-        content: [{ type: "text", text }],
-      })), REVIEW_FOLLOWUP_TIMEOUT_MS);
-      if (store.get()?.id === taskId) recordWake(store, { key, queued: true });
-    } catch (error) {
-      if (store.get()?.id === taskId) recordWake(store, { key, queued: false, reason: String(error?.message ?? error) });
-    }
-  }
-
-  const published = new Set();
-  function onSuccess(worker) {
-    if (publishWorkerSuccess(store, binding, worker)) {
-      published.add(worker.stageId);
-      void notify([worker.stageId], false);
-    }
-  }
-  // This job belongs to the task. Ending the dispatching tool turn must not cancel its workers.
-  void runDelegation(ctx, store, { agent: main }, binding, onSuccess).then(() =>
-    notify(binding.stageIds.filter(id => !published.has(id)), true)
-  ).catch(error => {
-    const task = store.get();
-    const batch = task?.delegations?.find(b => b.batchId === batchId);
-    if (task?.id !== taskId || task.planVersion !== planVersion || batch?.status !== "running") return;
-    const reason = String(error?.message ?? error);
-    const results = binding.dispatchPlan.map(item => batch.results?.find(r => r.stageId === item.stageId) ??
-      { stageId: item.stageId, attempt: item.attempt, ok: false, reason });
-    const settled = HANDLERS.mentor_delegate_complete(store, { taskId, batchId, planVersion, results });
-    if (settled.ok) void notify(binding.stageIds.filter(id => !published.has(id)), true);
-  });
-}
-
-async function runDelegation(ctx, store, exec, value, onSuccess) {
-  const task = store.get();
-  const main = exec?.agent;
-  const planVersion = value.planVersion ?? task?.planVersion;
-  const dispatch = value.dispatchPlan ?? [];
-  let llm;
-  let subagent;
-  const results = [];
-  async function finish() {
-    const completed = HANDLERS.mentor_delegate_complete(store, {
-      taskId: value.taskId, batchId: value.batchId, planVersion, results,
+  function startTeam(ctx, store, agent) {
+    return scheduleTeam(ctx, store, agent, {
+      delegate: HANDLERS.mentor_delegate_nodes, checkpoint: requestCheckpoint,
+      report: stageReportGated, run: runDelegation, spawn: spawnReviewer, continue: continueMain,
+      canTryFastFinalize: (s) => canPrecheckFastFinalize(s, s.settings),
+      tryFastFinalize: (_ctx, s, _exec, check) => tryFastFinalizeCompletion(s, s.settings, { evidence: check?.evidence ?? "" }),
     });
-    if (completed.value?.phase === "paused" && completed.value.point === "R5") {
-      const stopping = cancelMentorRuntime(store, value.taskId, "worker-validation-failed");
-      recoverInterrupted(store, "助手执行失败，任务已暂停");
-      await stopping;
-    }
-    return completed;
   }
-  const useWorktree = store.settings?.workerIsolation === "worktree" && Boolean(task.workspaceRoot);
-  let wt = null;
-  let gitProbe = null;
-  let waveBase = null;
-  try {
-    assertRuntimeCurrent(store, value.taskId, planVersion);
-    if (!ctx?.agents?.create || !main?.session) throw new Error("host-agents-unavailable");
-    llm = await loadCreateUserMessage();
-    if (typeof llm.createUserMessage !== "function") throw new Error("llm-unavailable");
-    try { subagent = await import("@deepseek-ai/dsh-subagent"); } catch { /* metadata optional */ }
-    // v0.4/v2.1 M2：可选 Git worktree 物理隔离（纳入 setup try/catch，异常时必走 finish() 防团队批次永久卡死）
-    wt = useWorktree ? await import("../runtime/worktree.js") : null;
-    gitProbe = wt ? await wt.probeGitWorktree(task.workspaceRoot) : null;
-    if (wt && gitProbe?.available) {
-      if (Array.isArray(task.orphanedWorktrees) && task.orphanedWorktrees.length > 0) {
-        const pruned = await wt.pruneOrphanedWorktrees(gitProbe.repoRoot, task.orphanedWorktrees);
-        const curAfterPrune = store.get();
-        if (curAfterPrune?.id === task.id && curAfterPrune.planVersion === planVersion && !store.shuttingDown) {
-          store.set({ ...curAfterPrune, orphanedWorktrees: pruned.remaining });
-        }
-      }
-      const allowWaveShadow = store.settings?.allowDirtyWaveBase !== false;
-      if (allowWaveShadow || !(gitProbe.dirtyFiles?.length > 0)) {
-        const captured = await wt.captureWaveBaseCommit({ repoRoot: gitProbe.repoRoot, baseHead: gitProbe.baseHead });
-        if (captured.ok) waveBase = captured;
-      }
-    }
-  } catch (error) {
-    for (const item of dispatch) results.push({ stageId: item.stageId, attempt: item.attempt,
-      ok: false, started: false, reason: String(error?.message ?? error) });
-    const completed = await finish();
-    return { dispatched: 0, delegateReason: String(error?.message ?? error), delegationResult: completed.ok ? completed.value : completed };
-  }
-  const byId = new Map((task.stages ?? []).map((stage) => [stage.id, stage]));
-  const worktreeRecords = new Map();
-  const streamMergedFiles = [];
-  const streamAirlockOrder = [];
-  let outstanding = dispatch.length;
-  const settled = await Promise.all(dispatch.map(async (item) => {
-    const stage = byId.get(item.stageId);
-    const hasInputs = Boolean(stage?.receiptInputs?.length);
-    const collaboration = task.team?.enabled || hasInputs;
-    const attempt = item.attempt ?? (task.nodeRuns ?? []).find((run) => run.stageId === item.stageId)?.attempt ?? 1;
-    const sessionId = "mentor-worker-" + randomUUID();
-    let owner = null;
-    const abortWorker = () => owner?.controller.abort(exec?.signal?.reason ?? new Error("main-turn-stopped"));
-    const assertDirection = () => {
-      const curDir = store.get()?.team?.directions?.[item.stageId];
-      const origDir = task.team?.directions?.[item.stageId];
-      if (task.team?.enabled && (curDir?.at !== origDir?.at || curDir?.text !== origDir?.text || curDir?.hold !== origDir?.hold)) {
-        owner?.controller.abort(new Error("team-direction-changed"));
-        throw owner?.controller.signal.reason ?? new Error("team-direction-changed");
-      }
-    };
-    function assertWorkerCurrent() {
-      const current = assertRuntimeCurrent(store, task.id, planVersion);
-      const run = current.nodeRuns?.find(r => r.stageId === item.stageId);
-      if (run?.batchId !== value.batchId || run.attempt !== attempt || run.status !== "running")
-        throw new Error("stale-worker-attempt");
-      assertDirection();
-    }
-    let started = false;
-    let report = "";
-    let reportMissing = false;
-    let receipts = [];
-    let delivery;
-    let offeredInputs;
-    let consumedInputs;
-    let output;
-    let toolScope = null;
-    let workerWatchdog = null;
-    let activeWorktree = null;
-    let worktreeDiff = null;
-    try {
-      owner = ownMentorRun(store, task.id, sessionId, new AbortController());
-      owner.stageId = item.stageId;
-      if (exec?.signal?.aborted) abortWorker();
-      else exec?.signal?.addEventListener("abort", abortWorker, { once: true });
-      if (owner.controller.signal.aborted) throw owner.controller.signal.reason;
-      assertWorkerCurrent();
-      if (useWorktree && (stage?.writePaths?.length ?? 0) > 0) {
-        if (!gitProbe?.available) {
-          throw new Error("worktree-unavailable:" + (gitProbe?.reason ?? "unknown"));
-        }
-        if (gitProbe.dirtyFiles?.length > 0 && !waveBase?.ok) {
-          throw new Error("worktree-dirty-workspace: 主工作区存在未提交改动（" + gitProbe.dirtyFiles.slice(0, 5).join(", ") + "），请先提交或暂存后再使用 worktree 隔离");
-        }
-        const createdWt = await wt.createWorkerWorktree({
-          repoRoot: gitProbe.repoRoot,
-          batchId: value.batchId,
-          stageId: item.stageId,
-          attempt,
-          baseHead: gitProbe.baseHead,
-          waveBaseCommit: waveBase?.waveBaseCommit ?? null,
-        });
-        if (!createdWt.ok) throw new Error(createdWt.reason + ":" + (createdWt.detail ?? ""));
-        activeWorktree = createdWt;
-        try { store.authorizeWorktreeRoot?.(createdWt.worktreePath); } catch {}
-        worktreeRecords.set(item.stageId, { ...createdWt, stageId: item.stageId, attempt });
-      }
-      const worktreeSubdir = activeWorktree && task.workspaceRoot
-        ? path.relative(gitProbe.repoRoot, path.resolve(task.workspaceRoot))
-        : "";
-      const mappedWorktreeRoot = activeWorktree
-        ? (worktreeSubdir && !worktreeSubdir.startsWith("..") && !path.isAbsolute(worktreeSubdir)
-            ? path.join(activeWorktree.worktreePath, worktreeSubdir)
-            : activeWorktree.worktreePath)
-        : null;
-      const workerRoot = mappedWorktreeRoot ?? task.workspaceRoot ?? main.session.header?.cwd;
-      const workerOptions = reviewerAgentOptions(main, store.settings?.workerModel, {
-        attempt,
-        rigor: task.rigor?.tier ?? null,
-      }) ?? main.options;
-      // Record the worker session before agents.create so tools.view() inside setup resolves worker visibility accurately.
-      recordRuntimeWorker(store, task.id, value.batchId, item.stageId, attempt,
-        { sessionId, status: "queued", startedAt: Date.now(),
-          ...(store.settings?.workerModel && workerOptions ? { modelRoute: summarizeModelRoute(workerOptions, main) } : {}),
-          ...(activeWorktree ? { worktree: { branch: activeWorktree.branch, path: activeWorktree.worktreePath, baseHead: activeWorktree.baseHead, status: "active" } } : {}) });
-      const metadata = subagent?.childSessionMeta?.(main, (main.session.header?.delegationDepth ?? 0) + 1, false) ?? {};
-      owner.handle = await ctx.agents.create({ sessionId, parentAgent: main,
-        agentOptions: workerOptions, signal: owner.controller.signal,
-        meta: { ...metadata, ...(workerRoot ? { cwd: workerRoot } : {}) },
-        async setup(child, childAgent) {
-          const identity = { mode: "one-shot", provider: "dsh-mentor", label: "Mentor worker" };
-          childAgent.session.append("subagent/descriptor", subagent?.snapshotSubagentDescriptor?.(identity) ?? { version: 3, ...identity });
-          const wave0LockedFiles = task.contractPlan && !(task.contractPlan.wave0StageIds ?? []).includes(item.stageId)
-            ? (task.contractPlan.wave0LockedFiles ?? [])
-            : [];
-          toolScope = await configureWorkerTools(child, childAgent, main, {
-            root: workerRoot, writePaths: stage?.writePaths ?? [],
-            lockedReadOnlyPaths: wave0LockedFiles,
-            team: collaboration, signal: owner.controller.signal,
-          });
-          if (!collaboration) return;
-          const origin = { stageId: item.stageId, attempt };
-          const local = (name, description, parameters, handler) => child.tools.register(defineTool({
-            name, description, parameters,
-            output: { schema: { type: "string" }, render: (_args, value) => [{ type: "text", text: value }] },
-            execute(args, execution) {
-              try {
-                if (execution.agent !== childAgent) throw new MentorError(ERR.REVIEW_IDENTITY, "这是本阶段的工作入口");
-                if (owner.controller.signal.aborted) throw owner.controller.signal.reason;
-                const current = requireWorkerAttempt(store, task.id, planVersion, item.stageId, attempt, sessionId);
-                return JSON.stringify({ ok: true, value: handler(args, current) });
-              } catch (error) { return JSON.stringify(failure(error)); }
-            },
-          }));
-          local("mentor_team_context", "读取本阶段方向和同事的原始回执。", { query: S("可选说明或筛选关键词，可省略") }, (_args, current) => {
-            const context = teamContext(current, item.stageId);
-            if (!hasInputs) return context;
-            offeredInputs = handoffInputs(current,stage);
-            return {...context, receiptInputs:offeredInputs};
-          });
-          local("mentor_team_note", TOOLS.mentor_team_note.description, {
-            kind: TOOLS.mentor_team_note.parameters.kind, text: TOOLS.mentor_team_note.parameters.text,
-            evidence: TOOLS.mentor_team_note.parameters.evidence, nextCheck: TOOLS.mentor_team_note.parameters.nextCheck,
-            toStageId: TOOLS.mentor_team_note.parameters.toStageId,
-            receiptCriterionIds: TOOLS.mentor_team_note.parameters.receiptCriterionIds,
-            replaces: TOOLS.mentor_team_note.parameters.replaces,
-            hypothesisId: TOOLS.mentor_team_note.parameters.hypothesisId, outcome: TOOLS.mentor_team_note.parameters.outcome,
-          }, args => {
-            const ids = args.receiptCriterionIds ?? [];
-            const criteria = (task.criteria ?? []).filter(c => stage?.criterionIds?.includes(c.id) && ids.includes(c.id));
-            const receipts = captureReceipts(childAgent.session.snapshotEvents?.() ?? [],criteria,sessionId,workerRoot);
-            if (ids.some(id => !receipts.some(r => r.criterionId === id)))
-              throw new MentorError(ERR.EVIDENCE_UNKNOWN,"未找到本阶段当前尝试的指定宿主回执");
-            const note = recordTeamNote(store, args, {...origin,receipts});
-            deliverTeamNote(store, note);
-            return note;
-          });
-          local("mentor_team_deliver", "交付本阶段的实际结果。文件引用在本回合校验；只读阶段可直接使用本次已经发布的观察或产物。遇到阻塞时填写 blocked。", {
-            evidence: S("交付结果和复现依据；无法交付时可仅填 blocked"),
-            evidenceRefs: {
-              type: "array", description: "文件引用对象。全文用 {file,scope:'file'}，局部用 {file,snippet}，重名片段可加 line。",
-              items: { type: "object", additionalProperties: false, properties: {
-                file: S("工作区内的文件路径", true), scope: { type: "string", enum: ["file"] },
-                snippet: S("文件中实际出现的片段"), line: { type: "integer" }, criterionIds: {type:"array",items:{type:"string"}},
-              } },
-            },
-            noteIds: { type: "array", items: { type: "string" }, description: "仅选择本次发布的观察或产物编号。省略时只读阶段会携带本次全部观察与产物。" },
-            consumedReceiptIds: {type:"array",items:{type:"string"},description:"核对 receiptInputs 后原样提交 receiptId"},
-            blocked: S("无法完成时填写具体阻塞原因"),
-          }, (args, current) => {
-            if (args.blocked?.trim()) {
-              delivery = { blocked: args.blocked.trim().slice(0, 1200) };
-              return { blocked: true };
-            }
-            const readOnly = !stage?.writePaths?.length;
-            const ids = new Set(args.noteIds ?? []);
-            const observations = teamContext(current, item.stageId).notes.filter(note =>
-              ["observation", "artifact"].includes(note.kind) && note.stageId === item.stageId && note.attempt === attempt &&
-              (ids.size ? ids.has(note.id) : readOnly));
-            if (ids.size && observations.length !== ids.size) {
-              throw new MentorError(ERR.EVIDENCE_UNKNOWN, "只能引用本阶段本次尝试已发布的观察或产物");
-            }
-            const fileRefs = (args.evidenceRefs ?? []).map((ref) => {
-              if (!activeWorktree || !ref?.file || !path.isAbsolute(ref.file)) return ref;
-              const rel = path.relative(workerRoot, path.resolve(ref.file));
-              if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) {
-                return { ...ref, file: rel.replace(/\\/g, "/") };
-              }
-              return ref;
-            });
-            const idsToCheck = current.nodeRuns?.find(r => r.stageId === item.stageId)?.recheck?.criterionIds ?? stage?.criterionIds ?? [];
-            const runtimeProof = idsToCheck.length > 0 && idsToCheck.every(id => current.criteria.some(c => c.id === id && c.observe));
-            let acknowledged;
-            if (hasInputs) {
-              if (!offeredInputs) throw new MentorError(ERR.EVIDENCE_REQUIRED,"先通过本阶段 mentor_team_context 读取原始回执");
-              acknowledged = confirmedHandoff(offeredInputs,args.consumedReceiptIds);
-            }
-            if (!args.evidence?.trim() || (!fileRefs.length && !runtimeProof && (!readOnly || (!observations.length && !acknowledged)))) {
-              throw new MentorError(ERR.EVIDENCE_REQUIRED, "先发布带复现依据的观察，再提交只读结果；写入型阶段须附文件引用");
-            }
-            if (fileRefs.length) {
-              const root = workerRoot ?? current.workspaceRoot;
-              assertEvidenceSync(fileRefs, (file, maxBytes) => readEvidenceText(root, file, maxBytes), { root });
-            }
-            consumedInputs = acknowledged;
-            delivery = { evidence: args.evidence.trim(), evidenceRefs: fileRefs, observations };
-            return { recorded: true, files: fileRefs.length, observations: observations.map(note => note.id) };
-          });
-        },
-      });
-      assertWorkerCurrent();
-      recordRuntimeWorker(store, task.id, value.batchId, item.stageId, attempt,
-        { sessionId, status: "running", startedAt: Date.now() });
-      // Dispatch is guarded synchronously. Keep the watchdog for unexpected attempts recorded by the host.
-      workerWatchdog = startWorkerWatchdog({
-        getEvents: () => owner.handle?.agent?.session?.snapshotEvents?.() ?? [],
-        onViolation: (name) => {
-          recordRuntimeWorker(store, task.id, value.batchId, item.stageId, attempt,
-            { status: "failed", error: "worker-forbidden-tool:" + name });
-          owner.controller.abort(new Error("worker-forbidden-tool:" + name));
-        },
-        ...(store.settings?.enableStuckDetector !== false ? {
-          onStuck: (verdict) => {
-            const cur = store.get();
-            if (cur?.id === task.id) {
-              const log = [...(cur.stuckEvents ?? []), {
-                at: Date.now(),
-                role: "worker",
-                stageId: item.stageId,
-                pattern: verdict.pattern,
-                action: verdict.action,
-                repeatCount: verdict.repeatCount,
-                evidence: verdict.evidence,
-              }].slice(-20);
-              store.set({ ...cur, stuckEvents: log });
-            }
-            if (verdict.action === "steer" && typeof owner.handle?.agent?.steer === "function") {
-              try {
-                owner.handle.agent.steer(llm.createUserMessage({
-                  source: { kind: "dsh-mentor-worker-stuck", stageId: item.stageId, pattern: verdict.pattern },
-                  content: [{ type: "text", text: verdict.message }],
-                }));
-              } catch {}
-              return;
-            }
-            recordRuntimeWorker(store, task.id, value.batchId, item.stageId, attempt,
-              { status: "failed", error: "worker-stuck:" + verdict.pattern });
-            owner.controller.abort(new Error("worker-stuck:" + verdict.pattern));
-          },
-        } : {}),
-      });
-      const workerStartedAt = Date.now();
-      const criteria = (task.criteria ?? []).filter((criterion) => stage?.criterionIds?.includes(criterion.id));
-      const contractCardLine = task.contractPlan?.contractCard && !(task.contractPlan.wave0StageIds ?? []).includes(item.stageId)
-        ? "\n" + task.contractPlan.contractCard
-        : "";
-      const message = llm.createUserMessage({ source: { kind: "dsh-mentor-worker", taskId: task.id,
-        stageId: item.stageId, attempt, batchId: value.batchId, planVersion },
-        content: [{ type: "text", text: workerPrompt(stage, item.stageId) + contractCardLine + "\n任务目标：" + task.objective +
-          "\n本阶段验收标准：" + JSON.stringify(criteria) + "\n按 observe 执行实际检查，宿主自动绑定回执。文件可用 criterionIds 标出对应结论。" +
-          (hasInputs ? "\n调用 mentor_team_context 直接核对 receiptInputs，交付时用 consumedReceiptIds 引用实际读到的回执。" : "") +
-          (collaboration ? "\n阶段上下文：" + JSON.stringify(teamContext(store.get(), item.stageId)) +
-            "\n可发布观察、证伪方法和定向交接。依据新证据调整本阶段做法，发现阻塞时交回具体原因。结束前调用 mentor_team_deliver 提交证据；未经核对的情况明确标注。" : "") +
-          (task.nodeRuns?.find(r => r.stageId === item.stageId)?.recheck ? "\n本轮是自动返工，先读取现有结果并核对目标值，已达到目标的文件无需再次改写。" : "") +
-          "\n其他智能体可能同时工作。写入时优先使用项目内绝对路径，只修改声明的文件，不覆盖其他人的修改。回报文件、依据和未完成项；你不能替主任务验收。" }],
-      });
-      await withFollowupTimeout(owner.handle.agent.followup(message), REVIEW_FOLLOWUP_TIMEOUT_MS);
-      started = true;
-      await waitMentorRun(owner.handle.agent, store.settings?.workerTimeoutMs ?? 1200000, owner.controller.signal);
-      assertWorkerCurrent();
-      const events = owner.handle.agent.session?.snapshotEvents?.() ?? [];
-      receipts = captureReceipts(events, criteria, sessionId, workerRoot);
-      report = finalText(events) || delivery?.evidence || "";
-      if (delivery?.blocked) throw new Error(delivery.blocked);
-      if (hasInputs && !consumedInputs) throw new MentorError(ERR.EVIDENCE_REQUIRED,"接收助手没有确认使用指定的上游回执");
-      const error = runtimeTurnFailure(events);
-      if (error) throw new Error(error);
-      if (!report.trim()) {
-        // 2026-11-07 真机：worker 干完活但没输出任何文本（只调工具）时会被判
-        // worker-ended-without-report，尽管声明的写域产物确实被创建。不能因此
-        // 把「做完的事」当失败，也不能放过空跑：用写域产物在运行期内是否被更新
-        // 作为客观判据，二者都没有才判失败。
-        const produced = (stage?.writePaths ?? []).filter((rel) => {
-          try {
-            const base = workerRoot;
-            if (!base) return false;
-            return statSync(path.resolve(base, rel)).mtimeMs >= workerStartedAt - 2000;
-          } catch {
-            return false;
-          }
-        });
-        if (!produced.length) throw new Error("worker-ended-without-report");
-        report = `(worker 未输出文本报告；已核实声明写域产物在本次运行期内被更新：${produced.join(", ")})`;
-        reportMissing = true;
-      }
-      if (activeWorktree) {
-        worktreeDiff = await wt.captureWorktreeDiff({ worktreePath: activeWorktree.worktreePath, stageId: item.stageId, attempt });
-        if (!worktreeDiff.ok) throw new Error(worktreeDiff.reason + ":" + (worktreeDiff.detail ?? ""));
-        // v2.1 Gap 4：在隔离 worktree 合并前执行局部语法/批准前置校验，坏代码零污染主工作区
-        if (worktreeDiff.hasChanges && store.settings?.enableWorkerLocalPrecheck !== false) {
-          const localSyntax = await runAutoSyntaxPrechecks({
-            workspaceRoot: workerRoot,
-            changedFiles: worktreeDiff.changedFiles ?? [],
-          });
-          if (localSyntax && localSyntax.ok === false) {
-            const failedLabels = (localSyntax.results ?? []).filter((r) => !r?.ok).map((r) => r.label || r.command).slice(0, 4).join("、");
-            throw new Error(`worker-local-syntax-failed: ${failedLabels || "worktree 局部语法校验失败"}`);
-          }
-          if (Array.isArray(stage?.prechecks) && stage.prechecks.length > 0 && store.settings?.enablePrechecks !== false) {
-            const localPre = await runStagePrechecks({
-              workspaceRoot: workerRoot,
-              prechecks: stage.prechecks,
-              timeoutMs: store.settings?.precheckTimeoutMs,
-              runner: store.settings?.precheckRunner,
-              repoPolicy: task.repoPolicy ?? null,
-            });
-            if (localPre && localPre.ok === false) {
-              const failedLabels = (localPre.results ?? []).filter((r) => !r?.ok).map((r) => r.label || r.command).slice(0, 4).join("、");
-              throw new Error(`worker-local-precheck-failed: ${failedLabels || "worktree 局部前置单测未通过"}`);
-            }
-          }
-        }
-        assertWorkerCurrent();
-        worktreeRecords.set(item.stageId, { ...activeWorktree, stageId: item.stageId, attempt, ...worktreeDiff });
-      }
-      output = { stageId: item.stageId, attempt, sessionId, ok: true, started, report, ...(delivery ? { delivery } : {}),
-        ...(reportMissing ? { reportMissing: true } : {}),
-        ...(activeWorktree ? { worktree: { branch: activeWorktree.branch, changedFiles: worktreeDiff?.changedFiles ?? [], diffStat: worktreeDiff?.diffStat ?? "", status: "captured" } } : {}),
-        toolFilter: toolScope ? `${toolScope.mode}(allow=${toolScope.allow.length})+write:${toolScope.writeGuard}` : "scope-unknown" };
-    } catch (error) {
-      output = { stageId: item.stageId, attempt, sessionId, ok: false, started, report,
-        phase: started ? "execution" : "creation", reason: String(error?.message ?? error),
-        toolFilter: toolScope ? `${toolScope.mode}(allow=${toolScope.allow.length})+write:${toolScope.writeGuard}` : "scope-unknown" };
-    } finally {
-      workerWatchdog?.stop();
-      exec?.signal?.removeEventListener("abort", abortWorker);
-      if (owner) await releaseMentorRun(store, sessionId, owner);
-    }
-    if (owner?.controller.signal.reason?.message === "team-direction-changed") {
-      output = { stageId: item.stageId, attempt, sessionId, ok: false, started, reason: "team-direction-changed" };
-    }
-    recordRuntimeWorker(store, task.id, value.batchId, item.stageId, attempt,
-      { sessionId, planVersion, receipts, ...(consumedInputs && {consumedInputs}), status: output.ok ? "completed" : "failed", completedAt: Date.now(), error: output.reason, report: output.report?.slice(-24000),
-        ...(output.worktree ? { worktree: output.worktree } : {}) });
-    outstanding--;
-    // v2.1 Gap 4：Worktree 流式合并释放（不再死等慢拖尾 Worker！通过仓库 FIFO 锁实时合入并立刻回调 onSuccess）
-    if (outstanding && output.ok && activeWorktree && gitProbe?.available && store.settings?.enableWorktreeStreamingMerge !== false) {
-      const rec = worktreeRecords.get(item.stageId);
-      if (rec) {
-        const isStreamActive = () => {
-          const cur = store.get();
-          if (!cur || cur.id !== task.id || cur.planVersion !== planVersion) return false;
-          if (cur.enabled === false || ["paused", "archived", "completed"].includes(cur.phase)) return false;
-          const batch = cur.delegations?.find((b) => b.batchId === value.batchId);
-          return batch?.status === "running";
-        };
-        const sm = await wt.mergeWorktreeSequential({
-          repoRoot: gitProbe.repoRoot,
-          baseHead: gitProbe.baseHead,
-          expectedTreeSha: waveBase?.waveTreeSha ?? null,
-          allowedTreeShas: () => [waveBase?.waveTreeSha, store.get()?.waveTreeSha].filter(Boolean),
-          items: [rec],
-          canMerge: isStreamActive,
-          enableStructuralMerge: store.settings?.enableStructuralMerge !== false,
-        });
-        const r0 = sm.results?.[0];
-        if (r0 && ["merged", "no-changes"].includes(r0.status)) {
-          rec.streamMerged = true;
-          if (r0.status === "merged") {
-            streamMergedFiles.push(...(r0.changedFiles ?? []));
-            if (r0.airlock?.reversible && r0.airlock.patch) {
-              streamAirlockOrder.push({ stageId: item.stageId, patch: r0.airlock.patch });
-            }
-          }
-          output.worktree = { ...(output.worktree ?? {}), branch: r0.branch, status: r0.status, ...(r0.mergeStrategy ? { mergeStrategy: r0.mergeStrategy } : {}) };
-          // 先立刻持久化最新 waveTreeSha、气闸补丁与 worker 终态，再异步清理 worktree，
-          // 防止兄弟 worker 在 cleanupWorktree 窗口内抢锁合入时读到旧 waveTreeSha 误报 worktree-workspace-drifted
-          const curStream = store.get();
-          if (curStream?.id === task.id && curStream.planVersion === planVersion && !store.shuttingDown) {
-            const airlockPatch = r0.airlock?.reversible && r0.airlock.patch && Buffer.byteLength(r0.airlock.patch, "utf8") <= 65_536
-              ? { airlockPatches: { ...(curStream.airlockPatches ?? {}), [item.stageId]: { stageId: item.stageId, attempt, preTreeSha: r0.airlock.preTreeSha ?? null, patch: r0.airlock.patch, at: Date.now() } } }
-              : {};
-            store.set({
-              ...curStream,
-              ...(sm.postTreeSha ? { waveTreeSha: sm.postTreeSha } : {}),
-              ...airlockPatch,
-            });
-            recordRuntimeWorker(store, task.id, value.batchId, item.stageId, attempt,
-              { sessionId: output.sessionId, status: "completed", error: null, worktree: output.worktree });
-          }
-          const cl = await wt.cleanupWorktree({ repoRoot: gitProbe.repoRoot, worktreePath: rec.worktreePath, branch: rec.branch, keepBranch: false });
-          if (!cl.ok && cl.orphanedPath) {
-            const curAfterClean = store.get();
-            if (curAfterClean?.id === task.id && curAfterClean.planVersion === planVersion && !store.shuttingDown) {
-              store.set({
-                ...curAfterClean,
-                orphanedWorktrees: [...new Set([...(curAfterClean.orphanedWorktrees ?? []), cl.orphanedPath])],
-              });
-            }
-          }
-          onSuccess?.(output);
-        } else if (r0) {
-          rec.streamMergeFailed = true;
-          output.ok = false;
-          output.reason = `worktree-${r0.status}: ${r0.detail || r0.branch}`;
-          output.worktree = { ...(output.worktree ?? {}), branch: r0.branch, status: r0.status, ...(r0.detail ? { detail: r0.detail } : {}) };
-          recordRuntimeWorker(store, task.id, value.batchId, item.stageId, attempt,
-            { sessionId: output.sessionId, status: "failed", error: output.reason, worktree: output.worktree });
-        }
-      }
-    } else if (outstanding && output.ok && !activeWorktree) {
-      onSuccess?.(output);
-    }
-    return output;
-  }));
 
-  // v0.4/v2.1：批尾顺序合并闸门（跳过已流式合入的 worktree）+ 保护性清理
-  if (worktreeRecords.size > 0 && gitProbe?.available) {
-    const isBatchActive = () => {
-      const cur = store.get();
-      if (!cur || cur.id !== task.id || cur.planVersion !== planVersion) return false;
-      if (cur.enabled === false || ["paused", "archived", "completed"].includes(cur.phase)) return false;
-      const batch = cur.delegations?.find((b) => b.batchId === value.batchId);
-      return batch?.status === "running";
-    };
-    const toMerge = [];
-    for (const item of settled) {
-      const rec = worktreeRecords.get(item.stageId);
-      if (item.ok && rec && !rec.streamMerged && !rec.streamMergeFailed) toMerge.push(rec);
-    }
-    const mergeOutcome = toMerge.length
-      ? await wt.mergeWorktreeSequential({
-          repoRoot: gitProbe.repoRoot,
-          baseHead: gitProbe.baseHead,
-          expectedTreeSha: waveBase?.waveTreeSha ?? null,
-          // P0-3：Team 并发多批次合入时允许匹配最新 Mentor 已合入树哈希，避免合法兄弟批次误报 workspace-drifted
-          allowedTreeShas: () => [waveBase?.waveTreeSha, store.get()?.waveTreeSha].filter(Boolean),
-          items: toMerge,
-          canMerge: isBatchActive,
-          enableStructuralMerge: store.settings?.enableStructuralMerge !== false,
-        })
-      : { ok: true, results: [] };
-    const mergeByStage = new Map(mergeOutcome.results.map((r) => [r.stageId, r]));
-    const mergedFilesAll = [...streamMergedFiles];
-    const mergedAirlockOrder = [...streamAirlockOrder];
-    const newAirlocks = {};
-    const MAX_AIRLOCK_PATCH_BYTES = 65_536;
-    for (const item of settled) {
-      const m = mergeByStage.get(item.stageId);
-      if (!m) continue;
-      item.worktree = {
-        ...(item.worktree ?? {}),
-        branch: m.branch,
-        status: m.status,
-        ...(m.mergeStrategy ? { mergeStrategy: m.mergeStrategy } : {}),
-        ...(m.detail ? { detail: m.detail } : {}),
-      };
-      if (!["merged", "no-changes"].includes(m.status)) {
-        item.ok = false;
-        item.reason = `worktree-${m.status}: ${m.detail || m.branch}`;
-      } else if (m.status === "merged") {
-        mergedFilesAll.push(...(m.changedFiles ?? []));
-        if (m.airlock?.reversible && m.airlock.patch) {
-          mergedAirlockOrder.push({ stageId: item.stageId, patch: m.airlock.patch });
-          // P1-6：限制单条落盘气闸补丁 <= 64KB，防 mentor-task.json 体积膨胀
-          if (Buffer.byteLength(m.airlock.patch, "utf8") <= MAX_AIRLOCK_PATCH_BYTES) {
-            newAirlocks[item.stageId] = {
-              stageId: item.stageId,
-              attempt: item.attempt,
-              preTreeSha: m.airlock.preTreeSha ?? null,
-              patch: m.airlock.patch,
-              at: Date.now(),
-            };
-          }
-        }
+  function deliverTeamNote(store, note) {
+    const initial = store.get();
+    const route = applyEvidenceDirection(store,note);
+    if (route?.running) {
+      const run = store.get()?.nodeRuns?.find((r) => r.stageId === route.stageId);
+      if (run?.workerSessionId) {
+        mentorRuntimeOwners.get(store)?.get(run.workerSessionId)?.controller.abort(new Error("team-direction-changed"));
       }
-      recordRuntimeWorker(store, task.id, value.batchId, item.stageId, item.attempt,
-        { sessionId: item.sessionId, status: item.ok ? "completed" : "failed", error: item.reason, worktree: item.worktree });
     }
-    // H5.3 + P1-6：合波后全工作区集成门禁；若语法校验失败，逆序回滚可逆气闸补丁并保留 worker 分支防丢成果
-    let postWaveIntegrationFailed = false;
-    if (mergeOutcome.ok && mergedFilesAll.length > 0 && store.settings?.enablePostWaveIntegration !== false && task.workspaceRoot) {
+    const targets = noteRecipients(store.get(),note);
+    if (!targets.length) return;
+    void loadCreateUserMessage().then(({ createUserMessage }) => {
+      const current = store.get();
+      if (current?.id !== initial.id || current.enabled === false || current.phase === "paused" || current.planVersion !== note.planVersion) return;
+      for (const stageId of targets) {
+        const local = teamContext(current, stageId);
+        const disagreement = local.hypotheses.find(h => h.id === note.hypothesisId && h.status === "conflicting");
+        if ((!disagreement || !disagreement.evidenceIds.includes(note.id)) &&
+            !local.notes.some(n => n.id === note.id)) continue;
+        const target = current.nodeRuns?.find(run => run.stageId === stageId && run.status === "running");
+        const owner = mentorRuntimeOwners.get(store)?.get(target?.workerSessionId);
+        if (!owner || owner.controller.signal.aborted) continue;
+        owner.handle?.agent?.steer?.(createUserMessage({
+          source: { kind: "dsh-mentor-peer", taskId: current.id, noteId: note.id },
+          content: [{ type: "text", text: disagreement
+            ? "同一假设出现了相反的观察。读取 mentor_team_context 的 hypotheses.observations，核对各自原始依据。需更正时用 mentor_team_note 的 replaces 指明旧观察。"
+            : "同事发布了相关证据："+JSON.stringify({noteId:note.id,stageId:note.stageId,text:note.text,evidence:note.evidence,receipts:note.receipts})+"。请核对并据此调整本阶段工作。" }],
+        }));
+      }
+    }).catch(error => process.stderr.write("[dsh-mentor] peer notification: " + String(error?.message ?? error) + "\n"));
+  }
+
+  function startManualDelegation(ctx, store, main, binding) {
+    const { taskId, batchId, planVersion } = binding;
+    async function notify(stageIds, final) {
+      const key = [taskId, batchId, final ? "complete" : "stage/" + stageIds[0]].join("/");
       try {
-        const postWaveSyntax = await runAutoSyntaxPrechecks({
-          workspaceRoot: task.workspaceRoot,
-          changedFiles: [...new Set(mergedFilesAll)],
+        const { createUserMessage } = await loadCreateUserMessage();
+        if (main.status === "running" && typeof main.whenIdle === "function") await main.whenIdle();
+        const task = store.get();
+        if (task?.id !== taskId || task.planVersion !== planVersion || task.enabled === false ||
+            store.settings?.autoWakeMain === false || ["archived", "completed"].includes(task.phase)) return;
+        const batch = task.delegations?.find(b => b.batchId === batchId);
+        if (!batch || batch.status === "cancelled") return;
+        if (task.phase === "paused" && !(final && task.pauseReason === "recovery-failed")) return;
+        const updates = (batch.results ?? []).filter(result => stageIds.includes(result.stageId)).flatMap(result => {
+          const run = task.nodeRuns.find(r => r.stageId === result.stageId);
+          if (result.ok && run?.batchId === batchId && run.attempt === result.attempt && run.status === "awaiting-integration")
+            return [result.stageId + " 已交付，核对成果后上报阶段"];
+          if (!result.ok && run?.status === "rework" && run.attempt === result.attempt + 1)
+            return [result.stageId + " 执行失败：" + result.reason];
+          return [];
         });
-        if (postWaveSyntax && postWaveSyntax.ok === false) {
-          postWaveIntegrationFailed = true;
-          for (const revItem of [...mergedAirlockOrder].reverse()) {
-            try { await wt.revertAirlockPatch({ repoRoot: gitProbe.repoRoot, patch: revItem.patch, stageId: revItem.stageId }); } catch {}
-            delete newAirlocks[revItem.stageId];
+        if (!updates.length) return;
+        const text = "[mentor] 派工 " + batchId + (final ? " 已结束。" : " 有阶段返回。") + updates.join("；") +
+          (task.phase === "paused" ? "。任务已暂停，请向用户说明原因。" : "。其余独立阶段可以继续。");
+        await withFollowupTimeout(main.followup(createUserMessage({
+          source: { kind: "dsh-mentor-worker-result", taskId, batchId, planVersion, stageIds },
+          content: [{ type: "text", text }],
+        })), REVIEW_FOLLOWUP_TIMEOUT_MS);
+        if (store.get()?.id === taskId) recordWake(store, { key, queued: true });
+      } catch (error) {
+        if (store.get()?.id === taskId) recordWake(store, { key, queued: false, reason: String(error?.message ?? error) });
+      }
+    }
+
+    const published = new Set();
+    function onSuccess(worker) {
+      if (publishWorkerSuccess(store, binding, worker)) {
+        published.add(worker.stageId);
+        void notify([worker.stageId], false);
+      }
+    }
+    // This job belongs to the task. Ending the dispatching tool turn must not cancel its workers.
+    void runDelegation(ctx, store, { agent: main }, binding, onSuccess).then(() =>
+      notify(binding.stageIds.filter(id => !published.has(id)), true)
+    ).catch(error => {
+      const task = store.get();
+      const batch = task?.delegations?.find(b => b.batchId === batchId);
+      if (task?.id !== taskId || task.planVersion !== planVersion || batch?.status !== "running") return;
+      const reason = String(error?.message ?? error);
+      const results = binding.dispatchPlan.map(item => batch.results?.find(r => r.stageId === item.stageId) ??
+        { stageId: item.stageId, attempt: item.attempt, ok: false, reason });
+      const settled = HANDLERS.mentor_delegate_complete(store, { taskId, batchId, planVersion, results });
+      if (settled.ok) void notify(binding.stageIds.filter(id => !published.has(id)), true);
+    });
+  }
+
+  async function runDelegation(ctx, store, exec, value, onSuccess) {
+    const task = store.get();
+    const main = exec?.agent;
+    const planVersion = value.planVersion ?? task?.planVersion;
+    const dispatch = value.dispatchPlan ?? [];
+    let llm;
+    let subagent;
+    const results = [];
+    async function finish() {
+      const completed = HANDLERS.mentor_delegate_complete(store, {
+        taskId: value.taskId, batchId: value.batchId, planVersion, results,
+      });
+      if (completed.value?.phase === "paused" && completed.value.point === "R5") {
+        const stopping = cancelMentorRuntime(store, value.taskId, "worker-validation-failed");
+        recoverInterrupted(store, "助手执行失败，任务已暂停");
+        await stopping;
+      }
+      return completed;
+    }
+    const useWorktree = store.settings?.workerIsolation === "worktree" && Boolean(task.workspaceRoot);
+    let wt = null;
+    let gitProbe = null;
+    let waveBase = null;
+    try {
+      assertRuntimeCurrent(store, value.taskId, planVersion);
+      if (!ctx?.agents?.create || !main?.session) throw new Error("host-agents-unavailable");
+      llm = await loadCreateUserMessage();
+      if (typeof llm.createUserMessage !== "function") throw new Error("llm-unavailable");
+      try { subagent = await import("@deepseek-ai/dsh-subagent"); } catch { /* metadata optional */ }
+      // v0.4/v2.1 M2：可选 Git worktree 物理隔离（纳入 setup try/catch，异常时必走 finish() 防团队批次永久卡死）
+      wt = useWorktree ? await import("../runtime/worktree.js") : null;
+      gitProbe = wt ? await wt.probeGitWorktree(task.workspaceRoot) : null;
+      if (wt && gitProbe?.available) {
+        if (Array.isArray(task.orphanedWorktrees) && task.orphanedWorktrees.length > 0) {
+          const pruned = await wt.pruneOrphanedWorktrees(gitProbe.repoRoot, task.orphanedWorktrees);
+          const curAfterPrune = store.get();
+          if (curAfterPrune?.id === task.id && curAfterPrune.planVersion === planVersion && !store.shuttingDown) {
+            store.set({ ...curAfterPrune, orphanedWorktrees: pruned.remaining });
           }
-          for (const item of settled) {
-            const m = mergeByStage.get(item.stageId);
-            if (m && m.status === "merged") {
-              m.status = "post-wave-reverted";
-              m.keepBranch = true;
-              item.ok = false;
-              const failedLabels = (postWaveSyntax.results ?? []).filter((r) => !r?.ok).map((r) => r.label || r.command).slice(0, 4).join("、");
-              item.reason = `post-wave-integration-failed: ${failedLabels || "合波后全工作区语法校验失败，已逆转补丁并保留分支"}`;
-              item.worktree = { ...(item.worktree ?? {}), status: "post-wave-reverted" };
-              recordRuntimeWorker(store, task.id, value.batchId, item.stageId, item.attempt,
-                { sessionId: item.sessionId, status: "failed", error: item.reason, worktree: item.worktree });
+        }
+        const allowWaveShadow = store.settings?.allowDirtyWaveBase !== false;
+        if (allowWaveShadow || !(gitProbe.dirtyFiles?.length > 0)) {
+          const captured = await wt.captureWaveBaseCommit({ repoRoot: gitProbe.repoRoot, baseHead: gitProbe.baseHead });
+          if (captured.ok) waveBase = captured;
+        }
+      }
+    } catch (error) {
+      for (const item of dispatch) results.push({ stageId: item.stageId, attempt: item.attempt,
+        ok: false, started: false, reason: String(error?.message ?? error) });
+      const completed = await finish();
+      return { dispatched: 0, delegateReason: String(error?.message ?? error), delegationResult: completed.ok ? completed.value : completed };
+    }
+    const byId = new Map((task.stages ?? []).map((stage) => [stage.id, stage]));
+    const worktreeRecords = new Map();
+    const streamMergedFiles = [];
+    const streamAirlockOrder = [];
+    let outstanding = dispatch.length;
+    const settled = await Promise.all(dispatch.map(async (item) => {
+      const stage = byId.get(item.stageId);
+      const hasInputs = Boolean(stage?.receiptInputs?.length);
+      const collaboration = task.team?.enabled || hasInputs;
+      const attempt = item.attempt ?? (task.nodeRuns ?? []).find((run) => run.stageId === item.stageId)?.attempt ?? 1;
+      const sessionId = "mentor-worker-" + randomUUID();
+      let owner = null;
+      const abortWorker = () => owner?.controller.abort(exec?.signal?.reason ?? new Error("main-turn-stopped"));
+      const assertDirection = () => {
+        const curDir = store.get()?.team?.directions?.[item.stageId];
+        const origDir = task.team?.directions?.[item.stageId];
+        if (task.team?.enabled && (curDir?.at !== origDir?.at || curDir?.text !== origDir?.text || curDir?.hold !== origDir?.hold)) {
+          owner?.controller.abort(new Error("team-direction-changed"));
+          throw owner?.controller.signal.reason ?? new Error("team-direction-changed");
+        }
+      };
+      function assertWorkerCurrent() {
+        const current = assertRuntimeCurrent(store, task.id, planVersion);
+        const run = current.nodeRuns?.find(r => r.stageId === item.stageId);
+        if (run?.batchId !== value.batchId || run.attempt !== attempt || run.status !== "running")
+          throw new Error("stale-worker-attempt");
+        assertDirection();
+      }
+      let started = false;
+      let report = "";
+      let reportMissing = false;
+      let receipts = [];
+      let delivery;
+      let offeredInputs;
+      let consumedInputs;
+      let output;
+      let toolScope = null;
+      let workerWatchdog = null;
+      let activeWorktree = null;
+      let worktreeDiff = null;
+      try {
+        owner = ownMentorRun(store, task.id, sessionId, new AbortController());
+        owner.stageId = item.stageId;
+        if (exec?.signal?.aborted) abortWorker();
+        else exec?.signal?.addEventListener("abort", abortWorker, { once: true });
+        if (owner.controller.signal.aborted) throw owner.controller.signal.reason;
+        assertWorkerCurrent();
+        if (useWorktree && (stage?.writePaths?.length ?? 0) > 0) {
+          if (!gitProbe?.available) {
+            throw new Error("worktree-unavailable:" + (gitProbe?.reason ?? "unknown"));
+          }
+          if (gitProbe.dirtyFiles?.length > 0 && !waveBase?.ok) {
+            throw new Error("worktree-dirty-workspace: 主工作区存在未提交改动（" + gitProbe.dirtyFiles.slice(0, 5).join(", ") + "），请先提交或暂存后再使用 worktree 隔离");
+          }
+          const createdWt = await wt.createWorkerWorktree({
+            repoRoot: gitProbe.repoRoot,
+            batchId: value.batchId,
+            stageId: item.stageId,
+            attempt,
+            baseHead: gitProbe.baseHead,
+            waveBaseCommit: waveBase?.waveBaseCommit ?? null,
+          });
+          if (!createdWt.ok) throw new Error(createdWt.reason + ":" + (createdWt.detail ?? ""));
+          activeWorktree = createdWt;
+          try { store.authorizeWorktreeRoot?.(createdWt.worktreePath); } catch {}
+          worktreeRecords.set(item.stageId, { ...createdWt, stageId: item.stageId, attempt });
+        }
+        const worktreeSubdir = activeWorktree && task.workspaceRoot
+          ? path.relative(gitProbe.repoRoot, path.resolve(task.workspaceRoot))
+          : "";
+        const mappedWorktreeRoot = activeWorktree
+          ? (worktreeSubdir && !worktreeSubdir.startsWith("..") && !path.isAbsolute(worktreeSubdir)
+              ? path.join(activeWorktree.worktreePath, worktreeSubdir)
+              : activeWorktree.worktreePath)
+          : null;
+        const workerRoot = mappedWorktreeRoot ?? task.workspaceRoot ?? main.session.header?.cwd;
+        const workerOptions = reviewerAgentOptions(main, store.settings?.workerModel, {
+          attempt,
+          rigor: task.rigor?.tier ?? null,
+        }) ?? main.options;
+        // Record the worker session before agents.create so tools.view() inside setup resolves worker visibility accurately.
+        recordRuntimeWorker(store, task.id, value.batchId, item.stageId, attempt,
+          { sessionId, status: "queued", startedAt: Date.now(),
+            ...(store.settings?.workerModel && workerOptions ? { modelRoute: summarizeModelRoute(workerOptions, main) } : {}),
+            ...(activeWorktree ? { worktree: { branch: activeWorktree.branch, path: activeWorktree.worktreePath, baseHead: activeWorktree.baseHead, status: "active" } } : {}) });
+        const metadata = subagent?.childSessionMeta?.(main, (main.session.header?.delegationDepth ?? 0) + 1, false) ?? {};
+        owner.handle = await ctx.agents.create({ sessionId, parentAgent: main,
+          agentOptions: workerOptions, signal: owner.controller.signal,
+          meta: { ...metadata, ...(workerRoot ? { cwd: workerRoot } : {}) },
+          async setup(child, childAgent) {
+            const identity = { mode: "one-shot", provider: "dsh-mentor", label: "Mentor worker" };
+            childAgent.session.append("subagent/descriptor", subagent?.snapshotSubagentDescriptor?.(identity) ?? { version: 3, ...identity });
+            const wave0LockedFiles = task.contractPlan && !(task.contractPlan.wave0StageIds ?? []).includes(item.stageId)
+              ? (task.contractPlan.wave0LockedFiles ?? [])
+              : [];
+            toolScope = await configureWorkerTools(child, childAgent, main, {
+              root: workerRoot, writePaths: stage?.writePaths ?? [],
+              lockedReadOnlyPaths: wave0LockedFiles,
+              team: collaboration, signal: owner.controller.signal,
+            });
+            if (!collaboration) return;
+            const origin = { stageId: item.stageId, attempt };
+            const local = (name, description, parameters, handler) => child.tools.register(defineTool({
+              name, description, parameters,
+              output: { schema: { type: "string" }, render: (_args, value) => [{ type: "text", text: value }] },
+              execute(args, execution) {
+                try {
+                  if (execution.agent !== childAgent) throw new MentorError(ERR.REVIEW_IDENTITY, "这是本阶段的工作入口");
+                  if (owner.controller.signal.aborted) throw owner.controller.signal.reason;
+                  const current = requireWorkerAttempt(store, task.id, planVersion, item.stageId, attempt, sessionId);
+                  return JSON.stringify({ ok: true, value: handler(args, current) });
+                } catch (error) { return JSON.stringify(failure(error)); }
+              },
+            }));
+            local("mentor_team_context", "读取本阶段方向和同事的原始回执。", { query: S("可选说明或筛选关键词，可省略") }, (_args, current) => {
+              const context = teamContext(current, item.stageId);
+              if (!hasInputs) return context;
+              offeredInputs = handoffInputs(current,stage);
+              return {...context, receiptInputs:offeredInputs};
+            });
+            local("mentor_team_note", TOOLS.mentor_team_note.description, {
+              kind: TOOLS.mentor_team_note.parameters.kind, text: TOOLS.mentor_team_note.parameters.text,
+              evidence: TOOLS.mentor_team_note.parameters.evidence, nextCheck: TOOLS.mentor_team_note.parameters.nextCheck,
+              toStageId: TOOLS.mentor_team_note.parameters.toStageId,
+              receiptCriterionIds: TOOLS.mentor_team_note.parameters.receiptCriterionIds,
+              replaces: TOOLS.mentor_team_note.parameters.replaces,
+              hypothesisId: TOOLS.mentor_team_note.parameters.hypothesisId, outcome: TOOLS.mentor_team_note.parameters.outcome,
+            }, args => {
+              const ids = args.receiptCriterionIds ?? [];
+              const criteria = (task.criteria ?? []).filter(c => stage?.criterionIds?.includes(c.id) && ids.includes(c.id));
+              const receipts = captureReceipts(childAgent.session.snapshotEvents?.() ?? [],criteria,sessionId,workerRoot);
+              if (ids.some(id => !receipts.some(r => r.criterionId === id)))
+                throw new MentorError(ERR.EVIDENCE_UNKNOWN,"未找到本阶段当前尝试的指定宿主回执");
+              const note = recordTeamNote(store, args, {...origin,receipts});
+              deliverTeamNote(store, note);
+              return note;
+            });
+            local("mentor_team_deliver", "交付本阶段的实际结果。文件引用在本回合校验；只读阶段可直接使用本次已经发布的观察或产物。遇到阻塞时填写 blocked。", {
+              evidence: S("交付结果和复现依据；无法交付时可仅填 blocked"),
+              evidenceRefs: {
+                type: "array", description: "文件引用对象。全文用 {file,scope:'file'}，局部用 {file,snippet}，重名片段可加 line。",
+                items: { type: "object", additionalProperties: false, properties: {
+                  file: S("工作区内的文件路径", true), scope: { type: "string", enum: ["file"] },
+                  snippet: S("文件中实际出现的片段"), line: { type: "integer" }, criterionIds: {type:"array",items:{type:"string"}},
+                } },
+              },
+              noteIds: { type: "array", items: { type: "string" }, description: "仅选择本次发布的观察或产物编号。省略时只读阶段会携带本次全部观察与产物。" },
+              consumedReceiptIds: {type:"array",items:{type:"string"},description:"核对 receiptInputs 后原样提交 receiptId"},
+              blocked: S("无法完成时填写具体阻塞原因"),
+            }, (args, current) => {
+              if (args.blocked?.trim()) {
+                delivery = { blocked: args.blocked.trim().slice(0, 1200) };
+                return { blocked: true };
+              }
+              const readOnly = !stage?.writePaths?.length;
+              const ids = new Set(args.noteIds ?? []);
+              const observations = teamContext(current, item.stageId).notes.filter(note =>
+                ["observation", "artifact"].includes(note.kind) && note.stageId === item.stageId && note.attempt === attempt &&
+                (ids.size ? ids.has(note.id) : readOnly));
+              if (ids.size && observations.length !== ids.size) {
+                throw new MentorError(ERR.EVIDENCE_UNKNOWN, "只能引用本阶段本次尝试已发布的观察或产物");
+              }
+              const fileRefs = (args.evidenceRefs ?? []).map((ref) => {
+                if (!activeWorktree || !ref?.file || !path.isAbsolute(ref.file)) return ref;
+                const rel = path.relative(workerRoot, path.resolve(ref.file));
+                if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) {
+                  return { ...ref, file: rel.replace(/\\/g, "/") };
+                }
+                return ref;
+              });
+              const idsToCheck = current.nodeRuns?.find(r => r.stageId === item.stageId)?.recheck?.criterionIds ?? stage?.criterionIds ?? [];
+              const runtimeProof = idsToCheck.length > 0 && idsToCheck.every(id => current.criteria.some(c => c.id === id && c.observe));
+              let acknowledged;
+              if (hasInputs) {
+                if (!offeredInputs) throw new MentorError(ERR.EVIDENCE_REQUIRED,"先通过本阶段 mentor_team_context 读取原始回执");
+                acknowledged = confirmedHandoff(offeredInputs,args.consumedReceiptIds);
+              }
+              if (!args.evidence?.trim() || (!fileRefs.length && !runtimeProof && (!readOnly || (!observations.length && !acknowledged)))) {
+                throw new MentorError(ERR.EVIDENCE_REQUIRED, "先发布带复现依据的观察，再提交只读结果；写入型阶段须附文件引用");
+              }
+              if (fileRefs.length) {
+                const root = workerRoot ?? current.workspaceRoot;
+                assertEvidenceSync(fileRefs, (file, maxBytes) => readEvidenceText(root, file, maxBytes), { root });
+              }
+              consumedInputs = acknowledged;
+              delivery = { evidence: args.evidence.trim(), evidenceRefs: fileRefs, observations };
+              return { recorded: true, files: fileRefs.length, observations: observations.map(note => note.id) };
+            });
+          },
+        });
+        assertWorkerCurrent();
+        recordRuntimeWorker(store, task.id, value.batchId, item.stageId, attempt,
+          { sessionId, status: "running", startedAt: Date.now() });
+        // Dispatch is guarded synchronously. Keep the watchdog for unexpected attempts recorded by the host.
+        workerWatchdog = startWorkerWatchdog({
+          getEvents: () => owner.handle?.agent?.session?.snapshotEvents?.() ?? [],
+          onViolation: (name) => {
+            recordRuntimeWorker(store, task.id, value.batchId, item.stageId, attempt,
+              { status: "failed", error: "worker-forbidden-tool:" + name });
+            owner.controller.abort(new Error("worker-forbidden-tool:" + name));
+          },
+          ...(store.settings?.enableStuckDetector !== false ? {
+            onStuck: (verdict) => {
+              const cur = store.get();
+              if (cur?.id === task.id) {
+                const log = [...(cur.stuckEvents ?? []), {
+                  at: Date.now(),
+                  role: "worker",
+                  stageId: item.stageId,
+                  pattern: verdict.pattern,
+                  action: verdict.action,
+                  repeatCount: verdict.repeatCount,
+                  evidence: verdict.evidence,
+                }].slice(-20);
+                store.set({ ...cur, stuckEvents: log });
+              }
+              if (verdict.action === "steer" && typeof owner.handle?.agent?.steer === "function") {
+                try {
+                  owner.handle.agent.steer(llm.createUserMessage({
+                    source: { kind: "dsh-mentor-worker-stuck", stageId: item.stageId, pattern: verdict.pattern },
+                    content: [{ type: "text", text: verdict.message }],
+                  }));
+                } catch {}
+                return;
+              }
+              recordRuntimeWorker(store, task.id, value.batchId, item.stageId, attempt,
+                { status: "failed", error: "worker-stuck:" + verdict.pattern });
+              owner.controller.abort(new Error("worker-stuck:" + verdict.pattern));
+            },
+          } : {}),
+        });
+        const workerStartedAt = Date.now();
+        const criteria = (task.criteria ?? []).filter((criterion) => stage?.criterionIds?.includes(criterion.id));
+        const contractCardLine = task.contractPlan?.contractCard && !(task.contractPlan.wave0StageIds ?? []).includes(item.stageId)
+          ? "\n" + task.contractPlan.contractCard
+          : "";
+        const message = llm.createUserMessage({ source: { kind: "dsh-mentor-worker", taskId: task.id,
+          stageId: item.stageId, attempt, batchId: value.batchId, planVersion },
+          content: [{ type: "text", text: workerPrompt(stage, item.stageId) + contractCardLine + "\n任务目标：" + task.objective +
+            "\n本阶段验收标准：" + JSON.stringify(criteria) + "\n按 observe 执行实际检查，宿主自动绑定回执。文件可用 criterionIds 标出对应结论。" +
+            (hasInputs ? "\n调用 mentor_team_context 直接核对 receiptInputs，交付时用 consumedReceiptIds 引用实际读到的回执。" : "") +
+            (collaboration ? "\n阶段上下文：" + JSON.stringify(teamContext(store.get(), item.stageId)) +
+              "\n可发布观察、证伪方法和定向交接。依据新证据调整本阶段做法，发现阻塞时交回具体原因。结束前调用 mentor_team_deliver 提交证据；未经核对的情况明确标注。" : "") +
+            (task.nodeRuns?.find(r => r.stageId === item.stageId)?.recheck ? "\n本轮是自动返工，先读取现有结果并核对目标值，已达到目标的文件无需再次改写。" : "") +
+            "\n其他智能体可能同时工作。写入时优先使用项目内绝对路径，只修改声明的文件，不覆盖其他人的修改。回报文件、依据和未完成项；你不能替主任务验收。" }],
+        });
+        await withFollowupTimeout(owner.handle.agent.followup(message), REVIEW_FOLLOWUP_TIMEOUT_MS);
+        started = true;
+        await waitMentorRun(owner.handle.agent, store.settings?.workerTimeoutMs ?? 1200000, owner.controller.signal);
+        assertWorkerCurrent();
+        const events = owner.handle.agent.session?.snapshotEvents?.() ?? [];
+        receipts = captureReceipts(events, criteria, sessionId, workerRoot);
+        report = finalText(events) || delivery?.evidence || "";
+        if (delivery?.blocked) throw new Error(delivery.blocked);
+        if (hasInputs && !consumedInputs) throw new MentorError(ERR.EVIDENCE_REQUIRED,"接收助手没有确认使用指定的上游回执");
+        const error = runtimeTurnFailure(events);
+        if (error) throw new Error(error);
+        if (!report.trim()) {
+          // 2026-11-07 真机：worker 干完活但没输出任何文本（只调工具）时会被判
+          // worker-ended-without-report，尽管声明的写域产物确实被创建。不能因此
+          // 把「做完的事」当失败，也不能放过空跑：用写域产物在运行期内是否被更新
+          // 作为客观判据，二者都没有才判失败。
+          const produced = (stage?.writePaths ?? []).filter((rel) => {
+            try {
+              const base = workerRoot;
+              if (!base) return false;
+              return statSync(path.resolve(base, rel)).mtimeMs >= workerStartedAt - 2000;
+            } catch {
+              return false;
+            }
+          });
+          if (!produced.length) throw new Error("worker-ended-without-report");
+          report = `(worker 未输出文本报告；已核实声明写域产物在本次运行期内被更新：${produced.join(", ")})`;
+          reportMissing = true;
+        }
+        if (activeWorktree) {
+          worktreeDiff = await wt.captureWorktreeDiff({ worktreePath: activeWorktree.worktreePath, stageId: item.stageId, attempt });
+          if (!worktreeDiff.ok) throw new Error(worktreeDiff.reason + ":" + (worktreeDiff.detail ?? ""));
+          // v2.1 Gap 4：在隔离 worktree 合并前执行局部语法/批准前置校验，坏代码零污染主工作区
+          if (worktreeDiff.hasChanges && store.settings?.enableWorkerLocalPrecheck !== false) {
+            const localSyntax = await runAutoSyntaxPrechecks({
+              workspaceRoot: workerRoot,
+              changedFiles: worktreeDiff.changedFiles ?? [],
+            });
+            if (localSyntax && localSyntax.ok === false) {
+              const failedLabels = (localSyntax.results ?? []).filter((r) => !r?.ok).map((r) => r.label || r.command).slice(0, 4).join("、");
+              throw new Error(`worker-local-syntax-failed: ${failedLabels || "worktree 局部语法校验失败"}`);
+            }
+            if (Array.isArray(stage?.prechecks) && stage.prechecks.length > 0 && store.settings?.enablePrechecks !== false) {
+              const localPre = await runStagePrechecks({
+                workspaceRoot: workerRoot,
+                prechecks: stage.prechecks,
+                timeoutMs: store.settings?.precheckTimeoutMs,
+                runner: store.settings?.precheckRunner,
+                repoPolicy: task.repoPolicy ?? null,
+              });
+              if (localPre && localPre.ok === false) {
+                const failedLabels = (localPre.results ?? []).filter((r) => !r?.ok).map((r) => r.label || r.command).slice(0, 4).join("、");
+                throw new Error(`worker-local-precheck-failed: ${failedLabels || "worktree 局部前置单测未通过"}`);
+              }
+            }
+          }
+          assertWorkerCurrent();
+          worktreeRecords.set(item.stageId, { ...activeWorktree, stageId: item.stageId, attempt, ...worktreeDiff });
+        }
+        output = { stageId: item.stageId, attempt, sessionId, ok: true, started, report, ...(delivery ? { delivery } : {}),
+          ...(reportMissing ? { reportMissing: true } : {}),
+          ...(activeWorktree ? { worktree: { branch: activeWorktree.branch, changedFiles: worktreeDiff?.changedFiles ?? [], diffStat: worktreeDiff?.diffStat ?? "", status: "captured" } } : {}),
+          toolFilter: toolScope ? `${toolScope.mode}(allow=${toolScope.allow.length})+write:${toolScope.writeGuard}` : "scope-unknown" };
+      } catch (error) {
+        output = { stageId: item.stageId, attempt, sessionId, ok: false, started, report,
+          phase: started ? "execution" : "creation", reason: String(error?.message ?? error),
+          toolFilter: toolScope ? `${toolScope.mode}(allow=${toolScope.allow.length})+write:${toolScope.writeGuard}` : "scope-unknown" };
+      } finally {
+        workerWatchdog?.stop();
+        exec?.signal?.removeEventListener("abort", abortWorker);
+        if (owner) await releaseMentorRun(store, sessionId, owner);
+      }
+      if (owner?.controller.signal.reason?.message === "team-direction-changed") {
+        output = { stageId: item.stageId, attempt, sessionId, ok: false, started, reason: "team-direction-changed" };
+      }
+      recordRuntimeWorker(store, task.id, value.batchId, item.stageId, attempt,
+        { sessionId, planVersion, receipts, ...(consumedInputs && {consumedInputs}), status: output.ok ? "completed" : "failed", completedAt: Date.now(), error: output.reason, report: output.report?.slice(-24000),
+          ...(output.worktree ? { worktree: output.worktree } : {}) });
+      outstanding--;
+      // v2.1 Gap 4：Worktree 流式合并释放（不再死等慢拖尾 Worker！通过仓库 FIFO 锁实时合入并立刻回调 onSuccess）
+      if (outstanding && output.ok && activeWorktree && gitProbe?.available && store.settings?.enableWorktreeStreamingMerge !== false) {
+        const rec = worktreeRecords.get(item.stageId);
+        if (rec) {
+          const isStreamActive = () => {
+            const cur = store.get();
+            if (!cur || cur.id !== task.id || cur.planVersion !== planVersion) return false;
+            if (cur.enabled === false || ["paused", "archived", "completed"].includes(cur.phase)) return false;
+            const batch = cur.delegations?.find((b) => b.batchId === value.batchId);
+            return batch?.status === "running";
+          };
+          const sm = await wt.mergeWorktreeSequential({
+            repoRoot: gitProbe.repoRoot,
+            baseHead: gitProbe.baseHead,
+            expectedTreeSha: waveBase?.waveTreeSha ?? null,
+            allowedTreeShas: () => [waveBase?.waveTreeSha, store.get()?.waveTreeSha].filter(Boolean),
+            items: [rec],
+            canMerge: isStreamActive,
+            enableStructuralMerge: store.settings?.enableStructuralMerge !== false,
+          });
+          const r0 = sm.results?.[0];
+          if (r0 && ["merged", "no-changes"].includes(r0.status)) {
+            rec.streamMerged = true;
+            if (r0.status === "merged") {
+              streamMergedFiles.push(...(r0.changedFiles ?? []));
+              if (r0.airlock?.reversible && r0.airlock.patch) {
+                streamAirlockOrder.push({ stageId: item.stageId, patch: r0.airlock.patch });
+              }
+            }
+            output.worktree = { ...(output.worktree ?? {}), branch: r0.branch, status: r0.status, ...(r0.mergeStrategy ? { mergeStrategy: r0.mergeStrategy } : {}) };
+            // 先立刻持久化最新 waveTreeSha、气闸补丁与 worker 终态，再异步清理 worktree，
+            // 防止兄弟 worker 在 cleanupWorktree 窗口内抢锁合入时读到旧 waveTreeSha 误报 worktree-workspace-drifted
+            const curStream = store.get();
+            if (curStream?.id === task.id && curStream.planVersion === planVersion && !store.shuttingDown) {
+              const airlockPatch = r0.airlock?.reversible && r0.airlock.patch && Buffer.byteLength(r0.airlock.patch, "utf8") <= 65_536
+                ? { airlockPatches: { ...(curStream.airlockPatches ?? {}), [item.stageId]: { stageId: item.stageId, attempt, preTreeSha: r0.airlock.preTreeSha ?? null, patch: r0.airlock.patch, at: Date.now() } } }
+                : {};
+              store.set({
+                ...curStream,
+                ...(sm.postTreeSha ? { waveTreeSha: sm.postTreeSha } : {}),
+                ...airlockPatch,
+              });
+              recordRuntimeWorker(store, task.id, value.batchId, item.stageId, attempt,
+                { sessionId: output.sessionId, status: "completed", error: null, worktree: output.worktree });
+            }
+            const cl = await wt.cleanupWorktree({ repoRoot: gitProbe.repoRoot, worktreePath: rec.worktreePath, branch: rec.branch, keepBranch: false });
+            if (!cl.ok && cl.orphanedPath) {
+              const curAfterClean = store.get();
+              if (curAfterClean?.id === task.id && curAfterClean.planVersion === planVersion && !store.shuttingDown) {
+                store.set({
+                  ...curAfterClean,
+                  orphanedWorktrees: [...new Set([...(curAfterClean.orphanedWorktrees ?? []), cl.orphanedPath])],
+                });
+              }
+            }
+            onSuccess?.(output);
+          } else if (r0) {
+            rec.streamMergeFailed = true;
+            output.ok = false;
+            output.reason = `worktree-${r0.status}: ${r0.detail || r0.branch}`;
+            output.worktree = { ...(output.worktree ?? {}), branch: r0.branch, status: r0.status, ...(r0.detail ? { detail: r0.detail } : {}) };
+            recordRuntimeWorker(store, task.id, value.batchId, item.stageId, attempt,
+              { sessionId: output.sessionId, status: "failed", error: output.reason, worktree: output.worktree });
+          }
+        }
+      } else if (outstanding && output.ok && !activeWorktree) {
+        onSuccess?.(output);
+      }
+      return output;
+    }));
+
+    // v0.4/v2.1：批尾顺序合并闸门（跳过已流式合入的 worktree）+ 保护性清理
+    if (worktreeRecords.size > 0 && gitProbe?.available) {
+      const isBatchActive = () => {
+        const cur = store.get();
+        if (!cur || cur.id !== task.id || cur.planVersion !== planVersion) return false;
+        if (cur.enabled === false || ["paused", "archived", "completed"].includes(cur.phase)) return false;
+        const batch = cur.delegations?.find((b) => b.batchId === value.batchId);
+        return batch?.status === "running";
+      };
+      const toMerge = [];
+      for (const item of settled) {
+        const rec = worktreeRecords.get(item.stageId);
+        if (item.ok && rec && !rec.streamMerged && !rec.streamMergeFailed) toMerge.push(rec);
+      }
+      const mergeOutcome = toMerge.length
+        ? await wt.mergeWorktreeSequential({
+            repoRoot: gitProbe.repoRoot,
+            baseHead: gitProbe.baseHead,
+            expectedTreeSha: waveBase?.waveTreeSha ?? null,
+            // P0-3：Team 并发多批次合入时允许匹配最新 Mentor 已合入树哈希，避免合法兄弟批次误报 workspace-drifted
+            allowedTreeShas: () => [waveBase?.waveTreeSha, store.get()?.waveTreeSha].filter(Boolean),
+            items: toMerge,
+            canMerge: isBatchActive,
+            enableStructuralMerge: store.settings?.enableStructuralMerge !== false,
+          })
+        : { ok: true, results: [] };
+      const mergeByStage = new Map(mergeOutcome.results.map((r) => [r.stageId, r]));
+      const mergedFilesAll = [...streamMergedFiles];
+      const mergedAirlockOrder = [...streamAirlockOrder];
+      const newAirlocks = {};
+      const MAX_AIRLOCK_PATCH_BYTES = 65_536;
+      for (const item of settled) {
+        const m = mergeByStage.get(item.stageId);
+        if (!m) continue;
+        item.worktree = {
+          ...(item.worktree ?? {}),
+          branch: m.branch,
+          status: m.status,
+          ...(m.mergeStrategy ? { mergeStrategy: m.mergeStrategy } : {}),
+          ...(m.detail ? { detail: m.detail } : {}),
+        };
+        if (!["merged", "no-changes"].includes(m.status)) {
+          item.ok = false;
+          item.reason = `worktree-${m.status}: ${m.detail || m.branch}`;
+        } else if (m.status === "merged") {
+          mergedFilesAll.push(...(m.changedFiles ?? []));
+          if (m.airlock?.reversible && m.airlock.patch) {
+            mergedAirlockOrder.push({ stageId: item.stageId, patch: m.airlock.patch });
+            // P1-6：限制单条落盘气闸补丁 <= 64KB，防 mentor-task.json 体积膨胀
+            if (Buffer.byteLength(m.airlock.patch, "utf8") <= MAX_AIRLOCK_PATCH_BYTES) {
+              newAirlocks[item.stageId] = {
+                stageId: item.stageId,
+                attempt: item.attempt,
+                preTreeSha: m.airlock.preTreeSha ?? null,
+                patch: m.airlock.patch,
+                at: Date.now(),
+              };
             }
           }
         }
-      } catch {}
-    }
-    const newlyOrphaned = [];
-    for (const [stageId, rec] of worktreeRecords.entries()) {
-      if (rec.streamMerged) continue;
-      const m = mergeByStage.get(stageId);
-      if (m && ["merged", "no-changes"].includes(m.status)) {
-        const cl = await wt.cleanupWorktree({ repoRoot: gitProbe.repoRoot, worktreePath: rec.worktreePath, branch: rec.branch, keepBranch: false });
-        if (!cl.ok && cl.orphanedPath) newlyOrphaned.push(cl.orphanedPath);
-        continue;
+        recordRuntimeWorker(store, task.id, value.batchId, item.stageId, item.attempt,
+          { sessionId: item.sessionId, status: item.ok ? "completed" : "failed", error: item.reason, worktree: item.worktree });
       }
-      if (m && m.keepBranch && rec.commitSha) {
-        // 冲突或中止但改动已安全提交至分支：移除工作目录并保留分支供人工处理
-        const cl = await wt.cleanupWorktree({ repoRoot: gitProbe.repoRoot, worktreePath: rec.worktreePath, branch: rec.branch, keepBranch: true });
-        if (!cl.ok && cl.orphanedPath) newlyOrphaned.push(cl.orphanedPath);
-        continue;
+      // H5.3 + P1-6：合波后全工作区集成门禁；若语法校验失败，逆序回滚可逆气闸补丁并保留 worker 分支防丢成果
+      let postWaveIntegrationFailed = false;
+      if (mergeOutcome.ok && mergedFilesAll.length > 0 && store.settings?.enablePostWaveIntegration !== false && task.workspaceRoot) {
+        try {
+          const postWaveSyntax = await runAutoSyntaxPrechecks({
+            workspaceRoot: task.workspaceRoot,
+            changedFiles: [...new Set(mergedFilesAll)],
+          });
+          if (postWaveSyntax && postWaveSyntax.ok === false) {
+            postWaveIntegrationFailed = true;
+            for (const revItem of [...mergedAirlockOrder].reverse()) {
+              try { await wt.revertAirlockPatch({ repoRoot: gitProbe.repoRoot, patch: revItem.patch, stageId: revItem.stageId }); } catch {}
+              delete newAirlocks[revItem.stageId];
+            }
+            for (const item of settled) {
+              const m = mergeByStage.get(item.stageId);
+              if (m && m.status === "merged") {
+                m.status = "post-wave-reverted";
+                m.keepBranch = true;
+                item.ok = false;
+                const failedLabels = (postWaveSyntax.results ?? []).filter((r) => !r?.ok).map((r) => r.label || r.command).slice(0, 4).join("、");
+                item.reason = `post-wave-integration-failed: ${failedLabels || "合波后全工作区语法校验失败，已逆转补丁并保留分支"}`;
+                item.worktree = { ...(item.worktree ?? {}), status: "post-wave-reverted" };
+                recordRuntimeWorker(store, task.id, value.batchId, item.stageId, item.attempt,
+                  { sessionId: item.sessionId, status: "failed", error: item.reason, worktree: item.worktree });
+              }
+            }
+          }
+        } catch {}
       }
-      // 失败/超时/取消的 worker：仅当 worktree 确认零改动时清理，否则完整保留目录与分支防丢数据
-      const dirty = await wt.hasWorktreeChanges(rec.worktreePath, rec.waveBaseCommit || rec.baseHead);
-      if (!dirty) {
-        const cl = await wt.cleanupWorktree({ repoRoot: gitProbe.repoRoot, worktreePath: rec.worktreePath, branch: rec.branch, keepBranch: false });
-        if (!cl.ok && cl.orphanedPath) newlyOrphaned.push(cl.orphanedPath);
-      } else {
-        const failedItem = settled.find((s) => s.stageId === stageId);
-        if (failedItem) {
-          failedItem.worktree = { ...(failedItem.worktree ?? {}), branch: rec.branch, status: "preserved", preservedPath: rec.worktreePath };
-          recordRuntimeWorker(store, task.id, value.batchId, failedItem.stageId, failedItem.attempt,
-            { sessionId: failedItem.sessionId, status: "failed", error: failedItem.reason, worktree: failedItem.worktree });
+      const newlyOrphaned = [];
+      for (const [stageId, rec] of worktreeRecords.entries()) {
+        if (rec.streamMerged) continue;
+        const m = mergeByStage.get(stageId);
+        if (m && ["merged", "no-changes"].includes(m.status)) {
+          const cl = await wt.cleanupWorktree({ repoRoot: gitProbe.repoRoot, worktreePath: rec.worktreePath, branch: rec.branch, keepBranch: false });
+          if (!cl.ok && cl.orphanedPath) newlyOrphaned.push(cl.orphanedPath);
+          continue;
+        }
+        if (m && m.keepBranch && rec.commitSha) {
+          // 冲突或中止但改动已安全提交至分支：移除工作目录并保留分支供人工处理
+          const cl = await wt.cleanupWorktree({ repoRoot: gitProbe.repoRoot, worktreePath: rec.worktreePath, branch: rec.branch, keepBranch: true });
+          if (!cl.ok && cl.orphanedPath) newlyOrphaned.push(cl.orphanedPath);
+          continue;
+        }
+        // 失败/超时/取消的 worker：仅当 worktree 确认零改动时清理，否则完整保留目录与分支防丢数据
+        const dirty = await wt.hasWorktreeChanges(rec.worktreePath, rec.waveBaseCommit || rec.baseHead);
+        if (!dirty) {
+          const cl = await wt.cleanupWorktree({ repoRoot: gitProbe.repoRoot, worktreePath: rec.worktreePath, branch: rec.branch, keepBranch: false });
+          if (!cl.ok && cl.orphanedPath) newlyOrphaned.push(cl.orphanedPath);
+        } else {
+          const failedItem = settled.find((s) => s.stageId === stageId);
+          if (failedItem) {
+            failedItem.worktree = { ...(failedItem.worktree ?? {}), branch: rec.branch, status: "preserved", preservedPath: rec.worktreePath };
+            recordRuntimeWorker(store, task.id, value.batchId, failedItem.stageId, failedItem.attempt,
+              { sessionId: failedItem.sessionId, status: "failed", error: failedItem.reason, worktree: failedItem.worktree });
+          }
         }
       }
+      const curAfterWave = store.get();
+      if (curAfterWave?.id === task.id) {
+        store.set({
+          ...curAfterWave,
+          ...(!postWaveIntegrationFailed && mergeOutcome.postTreeSha ? { waveTreeSha: mergeOutcome.postTreeSha } : {}),
+          ...(Object.keys(newAirlocks).length ? { airlockPatches: { ...(curAfterWave.airlockPatches ?? {}), ...newAirlocks } } : {}),
+          ...(newlyOrphaned.length ? { orphanedWorktrees: [...new Set([...(curAfterWave.orphanedWorktrees ?? []), ...newlyOrphaned])] } : {}),
+        });
+      }
     }
-    const curAfterWave = store.get();
-    if (curAfterWave?.id === task.id) {
-      store.set({
-        ...curAfterWave,
-        ...(!postWaveIntegrationFailed && mergeOutcome.postTreeSha ? { waveTreeSha: mergeOutcome.postTreeSha } : {}),
-        ...(Object.keys(newAirlocks).length ? { airlockPatches: { ...(curAfterWave.airlockPatches ?? {}), ...newAirlocks } } : {}),
-        ...(newlyOrphaned.length ? { orphanedWorktrees: [...new Set([...(curAfterWave.orphanedWorktrees ?? []), ...newlyOrphaned])] } : {}),
-      });
-    }
-  }
 
-  results.push(...settled);
-  const completed = await finish();
-  if (store.get()?.id === task.id) recordDelegation(store, {
-    ok: settled.every((item) => item.ok), batchId: value.batchId, planVersion,
-    stageIds: value.stageIds, workers: settled.map(({ stageId, attempt, ok, sessionId, reason }) => ({ stageId, attempt, ok, sessionId, reason })),
-  });
-  return { dispatched: settled.filter((item) => item.started).length, workers: settled,
-    delegationResult: completed?.ok === true ? completed.value : completed };
-}
+    results.push(...settled);
+    const completed = await finish();
+    if (store.get()?.id === task.id) recordDelegation(store, {
+      ok: settled.every((item) => item.ok), batchId: value.batchId, planVersion,
+      stageIds: value.stageIds, workers: settled.map(({ stageId, attempt, ok, sessionId, reason }) => ({ stageId, attempt, ok, sessionId, reason })),
+    });
+    return { dispatched: settled.filter((item) => item.started).length, workers: settled,
+      delegationResult: completed?.ok === true ? completed.value : completed };
+  }
 
   return { startTeam, deliverTeamNote, startManualDelegation, runDelegation };
 }

@@ -2,6 +2,25 @@
 
 All notable changes to `dsh-mentor` are documented in this file.
 
+## [Unreleased]
+
+### Architecture, Cold-Start & Full 106-File Byte-Level Hardening (Phase 3 + Waves A–C)
+- **Cold-Start Isolation & Layer-0 Deduplication (Phase 3)**:
+  - Isolated 20 heavyweight cold-path modules behind dynamic `import()` (`eagerModulesFromEntry`: `88/90 → 69/91`, cold import `-16.5%`) and consolidated pure zero-dependency helpers into Layer-0 `src/common.js`.
+  - Added automated architecture fitness test suite (`test/v25-architecture-fitness.test.mjs`, `AF-01`..`AF-06`) locking 0 static ESM cycles, strict layer boundaries, cold-module isolation, 0-dep manifest, 27 tools, `<1,400`-line `lib/index.js`, KV-Cache Token-0 prefix, and client build parity.
+- **Wave A — Blocking Security, Sandbox & Pipeline Fixes**:
+  - Fixed Cordis 4 throwing getters on un-injected optional services (`ctx.tokenMeter` / `ctx.compaction`) via `resolveService(ctx, key)` and isolated `spawnReviewer` `finally` telemetry so `releaseMentorRun` and `notifyReviewFailure` always run (`lib/index.js`).
+  - Hardened `src/review/probe-sandbox.js`: moved `__mentorPack` inside timed `vm.Script` with captured built-ins, locked global `Promise` and static combinators (`SandboxPolicyError`), enforced fail-closed `target-file-unreadable` when `readFileContent` is supplied, and implemented key-order-independent `assert.deepEqual`.
+  - Recognized nested DSH `ev.data.message.isError` / `toolCallId` in `src/review/coverage-ledger.js`; enforced `evaluateCommandPolicy` (P0 + `repoPolicy`) in both `validateStagePrechecks` and `runStagePrechecks` (`src/runtime/prechecks.js`); tightened P4 `hasShellMeta`, remote pipe exec, and protected system paths in `src/runtime/policy-cascade.js`.
+  - Replaced blind `git add -A` in `src/runtime/worktree.js` with `stageFilteredWorkspaceToIndex` (filtering secrets and benign caches) and migrated `hasWorktreeChanges` to `runSafeGit`; fixed glob/root `protectedPaths` overlap & recursive symlink checks in `src/plan/preflight-linter.js`; fixed negative-span self-contradiction in `src/plan/ambiguity-gate.js`; fixed async TOCTOU, Show speculative rollback, and stream-merged post-wave tracking across `src/adapter/stage-pipeline.js`, `lifecycle-actions.js`, and `worker-runtime.js`.
+- **Wave B — High/Medium Defect Sweep, `fsync` Unification & 16 Dead Imports Purged**:
+  - Purged all 16 unused named imports across `src/` (`unusedImports === 0`), unified `src/runtime/atomic-json.js` onto `fsync`-backed `atomicWriteJson`, and serialized per-path `writeState` writes in `src/persist/store.js`.
+  - Hardened `rule-compiler.js` (anti-injection `.mentor/guards.json` filter), `common.js` (`canonicalJson` `.toJSON()` + ReDoS unbounded wildcard cap), `evidence-reader.js` (Windows NTFS ADS `::$DATA` & trailing-dot sensitivity), `sarif.js` (suppressions/`kind`/glob stage matching), `review.js` (strict replay idempotency), `hazard-extractor.js` (`++i;` & hunk clamping), `main-guard.js` (glob `protectedPaths` & multi-session taint), `otel-export.js` (token aliases & empty conformal bound), `taint-guard.js` (deferred taint & script egress), `task-passport.js` (fail-closed unsigned verification), `activity.js` (UTF-8 `<4B` chunking), and `structural-merge.js` (comment prologue & duplicate import binding rejection).
+- **Wave C — Client UI, Formatting Beautification, Manifest/Docs Sync & Regression Lock**:
+  - Resolved `.mt-focus` CSS collision, light-mode `.mt-chip` contrast, React 18/19 `inert` compatibility, zero-dimension `makeSheetScene` rAF guard, topological mind-map wave column sorting, React-controlled composer quoting, passive-safe wheel listener, and hot-UI/live disposer leaks across `src/client/01..07`, `lib/hot-ui.js`, and rebuilt `lib/client.js`.
+  - Beautified minified/oddly-indented code in `src/rpc/command.js`, `src/adapter/config-and-tools.js`, `action-guidance.js`, `http-routes.js`, `review-queue.js`, `slash-commands.js` (plus per-binary `validateCliTestSpec` subcommand/flag allowlists & unified `mutate`/`f2p`), `worker-runtime.js`, `src/state/machine.js`, `guard.js`, `src/runtime/progress-view.js` (added `"provisional"` labels), `team.js`, and `src/review/evidence-reader.js`; aligned `package.json` `dsh.engines.dsh` (`>=0.2.1`) and synced `README.md`.
+  - Added `test/v25-audit-hardening.test.mjs` (`AH-01`..`AH-09`), bringing the full suite to **72 test files / 796 tests passing**.
+
 ## [2.4.1] - 2026-12-05
 
 ### Security & Hardening (Full-Codebase 99-File Audit · 61/61 Issues Resolved)

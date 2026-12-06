@@ -295,15 +295,7 @@ export const TOOLS = {
       evidenceIds: A("关联证据 id 数组（必须是本任务真实存在的 report / review / finding id，否则拒收）"),
     },
   },
-  mentor_finding_close: {
-    description:
-      "强制关闭一条整改项（用户侧出口）。不需要 responded 状态、不需要审查复核，用于 reviewer 迟迟不给 markedResolved 导致任务被 blocking finding 挡死的情况。已关闭时幂等返回。",
-    parameters: {
-      taskId: TASK_ID(),
-      findingId: S("整改项 id", true),
-      reason: S("关闭理由（会记入 finding.closeReason）"),
-    },
-  },
+  // 强制关闭（mentor_finding_close）仅由人工 /mentor close 与面板按钮触发，不向模型注册此工具。
   mentor_review_apply: {
     description:
       "应用一次审查裁决（pass 或 revise）。revise 须带新 findings 或引用尚未解决的 existingFindingIds，不能只因旧问题未关闭而重复新建问题。可用 markedResolved 显式复核关闭已响应的整改项（仅限 pass）。findings 里的结构化项若带 quotes，会用被审阶段最近一次 evidence 逐字校验引文，失真即拒收（E_QUOTE_NOT_FOUND）。",
@@ -398,13 +390,35 @@ export const TOOLS = {
       "重新启用导师：只把 enabled 置 true，不会自动恢复任务。对应旧 supervisor 的 task-on。若任务仍在 paused，需再调 mentor_task_resume。",
     parameters: { taskId: TASK_ID() },
   },
+  mentor_review_retry: {
+    description: "重新派发失败或超时的独立审查（可选 fastTriage=true 强制走低延迟快审模型）",
+    parameters: {
+      taskId: TASK_ID(),
+      reviewJobId: S("失败审查编号"),
+      fastTriage: prop("boolean")("true 时优先切到同家族快模型重跑"),
+    },
+  },
+  mentor_workspace_set: {
+    description: "为旧任务绑定正确项目目录；不能在工作或审查运行中更换",
+    parameters: {
+      taskId: TASK_ID(),
+      workspaceRoot: S("项目绝对目录", true),
+    },
+  },
+  mentor_review_waive: {
+    description:
+      "人工放行本版计划里已失败的独立审查，之后主会话才能兜底裁决（会写入 reviewWaivers，裁决结果标记 selfReviewed）。只有人能调：模型侧调用一律被拒。",
+    parameters: {
+      taskId: TASK_ID(),
+      reason: S("放行理由（必填，会记进 waivers 与 review）", true),
+      reviewJobId: S("要放行的失败审查编号；缺省取当前版本最近一条 failed"),
+    },
+  },
+  mentor_task_continue: {
+    description: "重试向主会话投递续跑提示",
+    parameters: { taskId: TASK_ID() },
+  },
 };
 
-/** 已注册的工具名（供测试与诊断使用） */
-// 强制关闭只由人工 /mentor close 执行，不向模型注册此工具。
-delete TOOLS.mentor_finding_close;
-TOOLS.mentor_review_retry={description:"重新派发失败或超时的独立审查（可选 fastTriage=true 强制走低延迟快审模型）",parameters:{taskId:TASK_ID(),reviewJobId:S("失败审查编号"),fastTriage:prop("boolean")("true 时优先切到同家族快模型重跑")}};
-TOOLS.mentor_workspace_set={description:"为旧任务绑定正确项目目录；不能在工作或审查运行中更换",parameters:{taskId:TASK_ID(),workspaceRoot:S("项目绝对目录",true)}};
-TOOLS.mentor_review_waive={description:"人工放行本版计划里已失败的独立审查，之后主会话才能兜底裁决（会写入 reviewWaivers，裁决结果标记 selfReviewed）。只有人能调：模型侧调用一律被拒。",parameters:{taskId:TASK_ID(),reason:S("放行理由（必填，会记进 waivers 与 review）",true),reviewJobId:S("要放行的失败审查编号；缺省取当前版本最近一条 failed")}};
-TOOLS.mentor_task_continue={description:"重试向主会话投递续跑提示",parameters:{taskId:TASK_ID()}};
+/** 已注册的工具名（供测试与诊断使用；严格锁定 27 个静态前缀工具） */
 export const TOOL_NAMES = Object.freeze(Object.keys(TOOLS));

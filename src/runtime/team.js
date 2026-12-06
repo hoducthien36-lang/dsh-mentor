@@ -186,26 +186,52 @@ export function noteRecipients(task, note) {
   return [...ids];
 }
 
-export function applyEvidenceDirection(store,note) {
+export function applyEvidenceDirection(store, note) {
   if (!note.hypothesisId) return null;
-  const task=store.get(), hypothesis=teamContext(task).hypotheses.find(h=>h.id===note.hypothesisId);
-  const rule=hypothesis?.onRefuted;
-  if (!rule || note.toStageId && note.toStageId!==rule.stageId) return null;
-  const run=currentRuns(task).get(rule.stageId);
-  if (["awaiting-integration","reported","provisional","accepted"].includes(run?.status)) return null;
-  const prior=task.team.directions?.[rule.stageId];
-  if (prior?.evidenceNoteId===note.id || task.team.routes?.some(r=>r.noteId===note.id)) return null;
-  const retract = prior?.hypothesisId===hypothesis.id && hypothesis.status!=="refutes";
-  const refuted = hypothesis.status==="refutes" && note.outcome==="refutes" &&
-    note.receipts?.some(r=>r.criterionId===rule.criterionId) && (!prior || prior.hypothesisId===hypothesis.id);
+  const task = store.get();
+  const hypothesis = teamContext(task).hypotheses.find((h) => h.id === note.hypothesisId);
+  const rule = hypothesis?.onRefuted;
+  if (!rule || (note.toStageId && note.toStageId !== rule.stageId)) return null;
+  const run = currentRuns(task).get(rule.stageId);
+  if (["awaiting-integration", "reported", "provisional", "accepted"].includes(run?.status)) {
+    return null;
+  }
+  const prior = task.team.directions?.[rule.stageId];
+  if (prior?.evidenceNoteId === note.id || task.team.routes?.some((r) => r.noteId === note.id)) {
+    return null;
+  }
+  const retract = prior?.hypothesisId === hypothesis.id && hypothesis.status !== "refutes";
+  const refuted =
+    hypothesis.status === "refutes" &&
+    note.outcome === "refutes" &&
+    note.receipts?.some((r) => r.criterionId === rule.criterionId) &&
+    (!prior || prior.hypothesisId === hypothesis.id);
   if (!refuted && !retract) return null;
-  const direction = retract ? "原撤线依据发生变化，按原计划复核："+hypothesis.nextCheck : rule.direction;
-  const change=changeDirection(store,{stageId:rule.stageId,direction,hold:!retract && rule.action==="hold"});
-  const current=store.get(), entry={...change.entry,evidenceNoteId:note.id,hypothesisId:hypothesis.id};
-  const route={stageId:rule.stageId,noteId:note.id,hypothesisId:hypothesis.id,planVersion:task.planVersion,
-    action:retract?"recheck":rule.action,direction,at:entry.at};
-  updateTeam(store,{directions:{...current.team.directions,[rule.stageId]:entry},routes:[...(current.team.routes??[]),route].slice(-60)});
-  return {...route,running:change.running};
+
+  const direction = retract
+    ? `原撤线依据发生变化，按原计划复核：${hypothesis.nextCheck}`
+    : rule.direction;
+  const change = changeDirection(store, {
+    stageId: rule.stageId,
+    direction,
+    hold: !retract && rule.action === "hold",
+  });
+  const current = store.get();
+  const entry = { ...change.entry, evidenceNoteId: note.id, hypothesisId: hypothesis.id };
+  const route = {
+    stageId: rule.stageId,
+    noteId: note.id,
+    hypothesisId: hypothesis.id,
+    planVersion: task.planVersion,
+    action: retract ? "recheck" : rule.action,
+    direction,
+    at: entry.at,
+  };
+  updateTeam(store, {
+    directions: { ...current.team.directions, [rule.stageId]: entry },
+    routes: [...(current.team.routes ?? []), route].slice(-60),
+  });
+  return { ...route, running: change.running };
 }
 
 export function teamAttention(task) {
