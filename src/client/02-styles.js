@@ -59,10 +59,6 @@
   color: var(--dsw-alias-label-secondary, #8e98a8);
 }
 /* 二次确认态：变成实心红，视觉上明确「这一下就删了」 */
-.mt-work-team{display:grid;gap:8px;padding-top:10px;border-top:1px solid var(--mt-line);overflow-wrap:anywhere}
-.mt-work-team-input{display:grid;gap:8px;padding-top:6px}
-.mt-work-team-input textarea{width:100%;min-height:60px;resize:vertical;font:inherit;color:var(--mt-ink);background:var(--mt-surface);border:1px solid var(--mt-line-strong);border-radius:8px;padding:7px 9px;outline:none;transition:border-color .15s}
-.mt-work-team-input textarea:focus{border-color:var(--mt-brand)}
 .mt-clear-confirm {
   background: #dc2626;
   border-color: #dc2626;
@@ -590,7 +586,7 @@
   flex: none;
   opacity: .45;
 }
-.mt-focus {
+.mt-bar .mt-focus {
   flex: 1 1 auto;
   min-width: 0;
   overflow: hidden;
@@ -1028,7 +1024,8 @@
 .mt-lesson-row{display:flex;align-items:flex-start;justify-content:space-between;gap:8px;padding:6px 0;border-bottom:1px solid var(--mt-line);font-size:12px;line-height:1.45;color:var(--mt-ink)}
 .mt-lesson-row:last-child{border-bottom:0}
 .mt-lesson-ops{display:inline-flex;align-items:center;gap:8px;flex:none}
-.mt-handoff-cmd{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 8px;border:1px solid var(--mt-line);border-radius:6px;background:var(--mt-subtle);font-size:12px;color:var(--mt-ink)}
+.mt-handoff-cmd{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 8px;border:1px solid var(--mt-line);border-radius:6px;background:var(--mt-glass-surface);font-size:12px;color:var(--mt-ink)}
+.mt-work .mt-chip{background:color-mix(in srgb,var(--mt-ink) 6%,transparent);color:var(--mt-ink2);border:1px solid var(--mt-line)}
 .mt-handoff-cmd code{font-family:'Cascadia Mono',Consolas,monospace;font-size:11.5px;color:var(--mt-ink);overflow-wrap:anywhere}
 
 /* Light motion */
@@ -1077,6 +1074,7 @@
 /* Composer focus view */
 .mt-work.mt-focus,.mt-work.mt-work-empty-card{
   border-radius:16px;box-shadow:0 3px 12px rgba(0,0,0,.05);
+  white-space:normal;text-overflow:clip;flex:initial;
 }
 .mt-focus .mt-work-top{padding:0 14px;gap:8px;min-height:46px}
 .mt-focus .mt-work-expand{min-height:46px;gap:12px}

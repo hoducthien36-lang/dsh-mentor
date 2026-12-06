@@ -223,7 +223,9 @@
         scene?.layer.remove();state.scene=null;
         if(scene)globalThis.__mtDiag={...(globalThis.__mtDiag||{}),motion:{renderer:'genie-live-glass-crisp',result:panel.dataset.motion,frames:scene.frames,elapsedMs:Math.round(performance.now()-scene.started),buildMs:Math.round(scene.buildMs),maxFrameGapMs:Math.round(scene.maxGap),slowFrames:scene.slowFrames,reversals:scene.reversals}};
       };
-      const systemReduced=window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      const systemReduced = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+        ? Boolean(window.matchMedia('(prefers-reduced-motion: reduce)')?.matches)
+        : false;
       globalThis.__mtDiag={...(globalThis.__mtDiag||{}),motionPolicy:policy,systemReducedMotion:systemReduced};
       if(policy!=='paper'){
         if(state.scene){state.scene.layer.remove();state.scene=null;cancelAnimationFrame(state.frame);}
@@ -242,6 +244,12 @@
         panel.dataset.motion=open?'opening':'closing';return;
       }
       if(previous===null||previous===open){settle();return;}
+      const panelRect = panel.getBoundingClientRect?.();
+      const dockRect = button.getBoundingClientRect?.();
+      if (!panelRect || !dockRect || panelRect.width <= 0 || panelRect.height <= 0 || dockRect.width <= 0 || dockRect.height <= 0) {
+        settle();
+        return;
+      }
       const scene=makeSheetScene(panel,button,open);state.scene=scene;
       panel.style.visibility='hidden';panel.style.pointerEvents='none';panel.dataset.motion=open?'opening':'closing';
       drawSheet(scene);
@@ -266,12 +274,18 @@
     const panel = React.useRef(null);
     const { position, compact } = useComposerPosition(anchor);
     usePaperMotion(panel,open,position,appearance.motion);
+    // React 18 / 19 双兼容的声明式 inert 同步（避免 React 19 下 inert="" 被判 falsy）
+    React.useLayoutEffect(() => {
+      const el = panel.current;
+      if (!el) return;
+      try { el.inert = !open; } catch {}
+    }, [open, position]);
     const panelAlpha = String((100 - appearance.transparency) / 100);
     const panelBlur = Number.isFinite(appearance.blur) ? Math.max(0, appearance.blur) : 0;
     const backdrop = panelBlur > 0 ? 'blur(' + panelBlur + 'px) saturate(1.8)' : 'none';
     return h(React.Fragment, null,
       h('span', {ref:anchor, hidden:true, 'data-mentor-anchor':''}),
-      position ? portalTo(h('section', {...props, ref:panel, inert:open?undefined:'', 'aria-hidden':!open, 'data-appearance-theme':appearance.theme,
+      position ? portalTo(h('section', {...props, ref:panel, 'aria-hidden':!open, 'data-appearance-theme':appearance.theme,
         ...(compact ? {'data-compact':'1'} : {}),
         style:{...position,visibility:'hidden',transformOrigin:'50% 50%','--mt-panel-alpha':panelAlpha,'--mt-panel-blur':panelBlur+'px',backgroundColor:'rgba(var(--mt-panel-rgb,250,250,252), '+panelAlpha+')',backdropFilter:backdrop,WebkitBackdropFilter:backdrop}}, children), document.body) : null);
   }

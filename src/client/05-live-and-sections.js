@@ -592,6 +592,12 @@
     const [receiptPreview, setReceiptPreview] = React.useState(null);
     const [exportNotice, setExportNotice] = React.useState('');
     const taskIdKey = task.taskId || task.id || '';
+    const activeTaskKeyRef = React.useRef(taskIdKey);
+    activeTaskKeyRef.current = taskIdKey;
+    const copyTimerRef = React.useRef(null);
+    React.useEffect(() => () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    }, []);
     React.useEffect(() => { setRollbackPreview(null); setReceiptPreview(null); setExportNotice(''); }, [taskIdKey]);
     const stages = (task.stages || []).filter(Boolean);
     const runs = (task.nodeRuns || []).filter(Boolean);
@@ -621,29 +627,38 @@
     const checkpoints = task.stageCheckpoints && typeof task.stageCheckpoints === 'object' ? task.stageCheckpoints : null;
     const previewRollback = async (stageId) => {
       if (rollbackBusy || busy) return;
+      const submittedKey = activeTaskKeyRef.current;
       setRollbackBusy(true);
       try {
         const res = await runControl('mentor_stage_rollback', { stageId, dryRun: true });
-        if (res && res.ok !== false) setRollbackPreview(res.value || res);
+        if (activeTaskKeyRef.current === submittedKey && res && res.ok !== false) setRollbackPreview(res.value || res);
       } finally {
         setRollbackBusy(false);
       }
     };
     const confirmRollback = async (stageId, force = false) => {
       if (rollbackBusy || busy) return;
+      const submittedKey = activeTaskKeyRef.current;
       setRollbackBusy(true);
       try {
         const res = await runControl('mentor_stage_rollback', { stageId, dryRun: false, ...(force ? { force: true } : {}) });
-        if (res && res.ok === true) setRollbackPreview(null);
+        if (activeTaskKeyRef.current === submittedKey && res && res.ok === true) setRollbackPreview(null);
       } finally {
         setRollbackBusy(false);
       }
+    };
+    const scheduleCopyReset = () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopyState('idle');
+      }, 2500);
     };
     const copyTakeover = async () => {
       if (!takeoverCmd) return;
       if (!navigator?.clipboard?.writeText) {
         setCopyState('failed');
-        setTimeout(() => setCopyState('idle'), 2500);
+        scheduleCopyReset();
         return;
       }
       try {
@@ -652,7 +667,7 @@
       } catch {
         setCopyState('failed');
       }
-      setTimeout(() => setCopyState('idle'), 2500);
+      scheduleCopyReset();
     };
     const handleLesson = async (action, fingerprint) => {
       if (!fingerprint || lessonPending || busy) return;
@@ -662,22 +677,26 @@
     };
     const copyReceipt = async () => {
       if (busy) return;
+      const submittedKey = activeTaskKeyRef.current;
       const res = await runControl('mentor_receipt_build');
+      if (activeTaskKeyRef.current !== submittedKey) return;
       const md = res?.value?.markdown || '';
       if (!md) { setExportNotice(res?.error?.message || '生成收据失败'); return; }
       setReceiptPreview(md);
       try {
         if (navigator?.clipboard?.writeText) {
           await navigator.clipboard.writeText(md);
-          setExportNotice('已复制 PR 验证收据');
+          if (activeTaskKeyRef.current === submittedKey) setExportNotice('已复制 PR 验证收据');
           return;
         }
       } catch {}
-      setExportNotice('已生成 PR 验证收据（可在下方复制）');
+      if (activeTaskKeyRef.current === submittedKey) setExportNotice('已生成 PR 验证收据（可在下方复制）');
     };
     const exportPassport = async () => {
       if (busy) return;
+      const submittedKey = activeTaskKeyRef.current;
       const res = await runControl('mentor_passport_export');
+      if (activeTaskKeyRef.current !== submittedKey) return;
       if (res?.ok && res.value) {
         setExportNotice('已导出任务护照 ' + String(res.value.integrityDigest || '').slice(0, 12));
       } else {
@@ -686,7 +705,9 @@
     };
     const exportTrace = async () => {
       if (busy) return;
+      const submittedKey = activeTaskKeyRef.current;
       const res = await runControl('mentor_trace_export');
+      if (activeTaskKeyRef.current !== submittedKey) return;
       if (res?.ok && res.value) {
         setExportNotice('已导出 ' + (res.value.schemaVersion || 'ATIF') + ' 轨迹');
       } else {
@@ -753,7 +774,7 @@
                   h('button', {key:x.kind, type:'button', className:'mt-btn-link', disabled:busy, onClick:()=>runControl(x.action)}, x.actionLabel || x.label)))))
         : null,
       (v21Chips.length || canSwitchProfile)
-        ? h('div', {className:'mt-v21-strip', 'data-v21-strip':'1', style:{display:'flex',flexWrap:'wrap',alignItems:'center',justifyContent:'space-between',gap:'6px',margin:'0 0 8px',fontSize:'11px',color:'var(--mt-muted)'}},
+        ? h('div', {className:'mt-v21-strip', 'data-v21-strip':'1', style:{display:'flex',flexWrap:'wrap',alignItems:'center',justifyContent:'space-between',gap:'6px',margin:'0 0 8px',fontSize:'11px',color:'var(--mt-ink2)'}},
             h('div', {style:{display:'flex',flexWrap:'wrap',gap:'6px'}, title:v21Chips.join(' · ')},
               visibleV21Chips.map((chip, idx) => h('span', {key:idx, className:'mt-chip'}, chip)),
               hiddenV21Count > 0

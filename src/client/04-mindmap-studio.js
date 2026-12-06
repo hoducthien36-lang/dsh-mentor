@@ -123,7 +123,9 @@
     // 计算每列所需的行槽高度（有末梢分支的列给足垂直空间防重叠）
     let maxColHeight = MM_ROOT_H;
     const colSlotHeights = new Map();
-    for (const [col, list] of colsMap.entries()) {
+    const sortedCols = [...colsMap.keys()].sort((a, b) => a - b);
+    for (const col of sortedCols) {
+      const list = colsMap.get(col);
       const heights = list.map((st) => {
         const lf = leavesByStage.get(st.id);
         const leafH = lf ? lf.length * MM_LEAF_H + (lf.length - 1) * MM_LEAF_GAP : 0;
@@ -145,7 +147,8 @@
     const nodes = [];
     const leaves = [];
 
-    for (const [col, list] of colsMap.entries()) {
+    for (const col of sortedCols) {
+      const list = colsMap.get(col);
       const heights = colSlotHeights.get(col);
       const colH = heights.reduce((a, b) => a + b, 0) + Math.max(0, list.length - 1) * MM_ROW_GAP;
       let cursorY = Math.round((totalHeight - colH) / 2);
@@ -347,28 +350,38 @@
 
   function quoteTextToComposer(text) {
     const value = String(text ?? '').trim();
-    if (!value) return false;
+    if (!value) return { ok: false, mode: 'empty' };
     try {
       if (typeof document !== 'undefined') {
-        const input = document.querySelector('textarea, [contenteditable="true"][role="textbox"]');
+        const candidates = [
+          ...document.querySelectorAll('[data-composer-seat] textarea, [data-composer-seat] [contenteditable="true"], textarea, [contenteditable="true"][role="textbox"]'),
+        ].filter((el) => !el.closest?.('.mt-work'));
+        const input = candidates[0] || null;
         if (input) {
           if ('value' in input) {
             const sep = input.value && !input.value.endsWith('\n') ? '\n' : '';
-            input.value = input.value + sep + value;
+            const nextVal = input.value + sep + value;
+            const proto = typeof HTMLTextAreaElement !== 'undefined' && input instanceof HTMLTextAreaElement
+              ? HTMLTextAreaElement.prototype
+              : (typeof HTMLInputElement !== 'undefined' ? HTMLInputElement.prototype : null);
+            const nativeSetter = proto ? Object.getOwnPropertyDescriptor(proto, 'value')?.set : null;
+            if (nativeSetter) nativeSetter.call(input, nextVal);
+            else input.value = nextVal;
             input.dispatchEvent(new Event('input', { bubbles: true }));
           } else {
             input.textContent = (input.textContent || '') + '\n' + value;
+            input.dispatchEvent(new Event('input', { bubbles: true }));
           }
           input.focus?.();
-          return true;
+          return { ok: true, mode: 'composer' };
         }
       }
       if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
         void navigator.clipboard.writeText(value);
-        return true;
+        return { ok: true, mode: 'clipboard' };
       }
     } catch {}
-    return false;
+    return { ok: false, mode: 'failed' };
   }
 
   function MindMapView({ task, claims, checkpoints, busy, rollbackBusy, onPreviewRollback }) {
@@ -398,6 +411,7 @@
       setPan((prev) => (prev.x === 0 && prev.y === 0 ? prev : { x: 0, y: 0 }));
       setTimelineExpanded(false);
       setRewindOpen(false);
+      setRewindPostmortem('');
     }, [taskKey, stages.length]);
 
     React.useEffect(() => {
@@ -477,16 +491,25 @@
     };
     const stepZoom = (delta) => setManualZoom((cur) => {
       const base = cur === null ? autoZoom : cur;
-      return Math.max(0.55, Math.min(1.55, Math.round((base + delta) * 100) / 100));
+      return Math.max(0.45, Math.min(1.55, Math.round((base + delta) * 100) / 100));
     });
     const resetView = () => { setManualZoom(null); setPan({ x: 0, y: 0 }); };
 
-    const handleWheel = (ev) => {
-      if (!ev.ctrlKey && !ev.metaKey) return;
-      ev.preventDefault?.();
-      const delta = ev.deltaY < 0 ? 0.1 : -0.1;
-      stepZoom(delta);
-    };
+    React.useEffect(() => {
+      const el = viewportRef.current;
+      if (!el || typeof el.addEventListener !== 'function') return undefined;
+      const onWheel = (ev) => {
+        if (!ev.ctrlKey && !ev.metaKey) return;
+        ev.preventDefault?.();
+        const delta = ev.deltaY < 0 ? 0.1 : -0.1;
+        setManualZoom((cur) => {
+          const base = cur === null ? autoZoom : cur;
+          return Math.max(0.45, Math.min(1.55, Math.round((base + delta) * 100) / 100));
+        });
+      };
+      el.addEventListener('wheel', onWheel, { passive: false });
+      return () => el.removeEventListener('wheel', onWheel);
+    }, [autoZoom]);
     const handlePointerDown = (ev) => {
       if (ev.target && ev.target.closest && ev.target.closest('button,input,textarea')) return;
       dragRef.current = { x: ev.clientX, y: ev.clientY, px: pan.x, py: pan.y };
@@ -502,7 +525,7 @@
     };
     const handleKeyDown = (ev) => {
       if (ev.target && ['INPUT', 'TEXTAREA'].includes(ev.target.tagName)) return;
-      if (ev.key === 'f' || ev.key === 'F') { resetView(); return; }
+      if (!ev.ctrlKey && !ev.metaKey && !ev.altKey && (ev.key === 'f' || ev.key === 'F')) { resetView(); return; }
       if (['ArrowRight', 'ArrowLeft', 'ArrowUp', 'ArrowDown', 'Home', 'Escape'].includes(ev.key)) {
         ev.preventDefault?.();
         setSelectedId((cur) => mindMapKeyboardNav(layout, cur, ev.key));
@@ -547,10 +570,10 @@
         className: 'mt-mm-viewport',
         ref: viewportRef,
         'data-panning': panning ? '1' : undefined,
-        onWheel: handleWheel,
         onPointerDown: handlePointerDown,
         onPointerMove: handlePointerMove,
         onPointerUp: handlePointerUp,
+        onPointerCancel: handlePointerUp,
         onPointerLeave: handlePointerUp,
       },
         h('div', {
@@ -705,8 +728,8 @@
                   type: 'button',
                   className: 'mt-chip-btn',
                   onClick: () => {
-                    const ok = quoteTextToComposer(quotePayload);
-                    flashToast(ok ? '已引用到输入框' : '已复制节点摘要');
+                    const res = quoteTextToComposer(quotePayload);
+                    flashToast(res.mode === 'composer' ? '已引用到输入框' : res.mode === 'clipboard' ? '已复制节点摘要' : '未找到输入框且无法写入剪贴板');
                   },
                 }, '引用到输入框'),
                 h('button', {

@@ -336,6 +336,9 @@
   let hotUiDispose = null;
   /** 版本自检轮询的 dispose */
   let selfCheckDispose = null;
+  /** 实时状态轮询与插槽注册的 dispose（重入 apply 时先释放，防监听器与插槽泄漏） */
+  let liveDispose = null;
+  const slotDisposers = [];
   const listeners = new Set();
 
   function subscribe(fn) {

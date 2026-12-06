@@ -578,7 +578,7 @@
     }
     if (ls && ls.getItem(UPDATER.optOutKey) === "0") return null;
 
-    const baseline = loadedRev();
+    let baseline = loadedRev();
     let stopped = false;
     let hinted = false;
 
@@ -588,7 +588,9 @@
         const r = await fetch("/", { cache: "no-store" });
         if (!r || !r.ok) return;
         const served = parseServedRev(await r.text());
-        if (!served || served === baseline) return;
+        if (!served) return;
+        if (!baseline) { baseline = served; return; }
+        if (served === baseline) return;
         // 已经为这个版本重载过就别再刷，避免宿主每次给新 digest 时死循环
         let seen = null;
         try {
@@ -644,7 +646,8 @@
   function apply(ctx) {
     // 诊断层 2：DSH 真的调用了 apply(ctx)。
     try {
-      document.documentElement.setAttribute("data-mt-apply", "1");    } catch {}
+      document.documentElement.setAttribute("data-mt-apply", "1");
+    } catch {}
 
     pluginCtx = ctx;
 
@@ -740,7 +743,11 @@
       return;
     }
 
-    const stopLive = startLive(ctx);
+    liveDispose?.();
+    liveDispose = startLive(ctx);
+    for (const fn of slotDisposers.splice(0)) {
+      try { fn?.(); } catch {}
+    }
 
     diag.hasInject = typeof slots.inject === "function";
     diag.hasRegister = typeof slots.register === "function";
@@ -748,7 +755,7 @@
     try {
       // 会话头部的工具条：导师模式开关 + Clear（Clear 必须随时可点，
       // 所以放这里而不是状态条操作栏里 —— 后者折叠时整块不渲染）
-      slots.inject("conversation.session.header.utilities", () =>
+      const offToggle = slots.inject("conversation.session.header.utilities", () =>
         slots.register(
           {
             name: "conversation.session.header.utilities",
@@ -761,6 +768,7 @@
           ),
         ),
       );
+      if (typeof offToggle === "function") slotDisposers.push(offToggle);
       diag.registeredToggle = true;
     } catch (e) {
       reportMountFailure("toggle", e);
@@ -778,7 +786,7 @@
       // 输入框区域的挂载点。DSH 该区域有 12 个 slot，实测：
       //   conversation.composer.dock → 可注册、组件会被调用（activity pill 所在 dock）
       //   conversation.composer.bar  → 注册后整个 dsh-client-ui-conversation 包加载失败，不可用
-      slots.inject("conversation.composer.dock", () =>
+      const offBar = slots.inject("conversation.composer.dock", () =>
         slots.register(
           {
             name: "conversation.composer.dock",
@@ -789,6 +797,7 @@
           makeHotSlot("ComposerBar", ComposerBar),
         ),
       );
+      if (typeof offBar === "function") slotDisposers.push(offBar);
       diag.registeredBar = true;
     } catch (e) {
       reportMountFailure("bar", e);
@@ -845,7 +854,10 @@
     diag.result = "done";
     flushDiag();
     return () => {
-      stopLive();
+      liveDispose?.(); liveDispose = null;
+      for (const fn of slotDisposers.splice(0)) {
+        try { fn?.(); } catch {}
+      }
       updaterDispose?.(); updaterDispose = null;
       hotUiDispose?.(); hotUiDispose = null;
       selfCheckDispose?.(); selfCheckDispose = null;
