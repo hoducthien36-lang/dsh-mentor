@@ -839,12 +839,22 @@
               : null)
         : null,
       rollbackPreview
-        ? h('div', {className:'mt-callout', style:{marginBottom:'10px'}, 'data-rollback-preview':'1'},
-            h('div', {className:'mt-callout-row'},
-              h('span', {className:'mt-callout-text'}, '回滚预览（' + (rollbackPreview.stageId || '') + '）：将恢复 ' + (rollbackPreview.toRestore?.length || 0) + ' 个文件、删除 ' + (rollbackPreview.toDelete?.length || 0) + ' 个新建文件' + (rollbackPreview.externalConflicts?.length ? '（⚠ 有外部改动冲突）' : '')),
-              h('span', {className:'mt-callout-actions'},
-                h('button', {type:'button', className:'mt-btn-link', disabled:busy||rollbackBusy, onClick:()=>confirmRollback(rollbackPreview.stageId, Boolean(rollbackPreview.externalConflicts?.length))}, rollbackPreview.externalConflicts?.length ? '强制覆盖回滚' : '确认回滚'),
-                h('button', {type:'button', className:'mt-btn-text', onClick:()=>setRollbackPreview(null)}, '取消'))))
+        ? (() => {
+            const rbHardBlocked = Boolean(rollbackPreview.truncated || rollbackPreview.missingBackups?.length);
+            const rbNeedsForce = Boolean(rollbackPreview.externalConflicts?.length || rollbackPreview.externalCheckWarning);
+            const rbReasons = [];
+            if (rollbackPreview.truncated) rbReasons.push('⛔ 快照已截断，禁止自动回滚');
+            if (rollbackPreview.missingBackups?.length) rbReasons.push('⛔ 缺少 ' + rollbackPreview.missingBackups.length + ' 个文件备份（' + rollbackPreview.missingBackups.slice(0, 3).join('、') + '）');
+            if (rollbackPreview.externalConflicts?.length) rbReasons.push('⚠ 有外部改动冲突');
+            else if (rollbackPreview.externalCheckWarning) rbReasons.push('⚠ ' + rollbackPreview.externalCheckWarning);
+            const rbReasonText = rbReasons.length ? '（' + rbReasons.join('；') + '）' : '';
+            return h('div', {className:'mt-callout' + (rbHardBlocked ? ' mt-callout-err' : ''), style:{marginBottom:'10px'}, 'data-rollback-preview':'1'},
+              h('div', {className:'mt-callout-row'},
+                h('span', {className:'mt-callout-text'}, '回滚预览（' + (rollbackPreview.stageId || '') + '）：将恢复 ' + (rollbackPreview.toRestore?.length || 0) + ' 个文件、删除 ' + (rollbackPreview.toDelete?.length || 0) + ' 个新建文件' + rbReasonText),
+                h('span', {className:'mt-callout-actions'},
+                  h('button', {type:'button', className:'mt-btn-link', disabled:busy||rollbackBusy||rbHardBlocked, onClick:()=>confirmRollback(rollbackPreview.stageId, rbNeedsForce)}, rbHardBlocked ? '不可自动回滚' : (rbNeedsForce ? '强制覆盖回滚' : '确认回滚')),
+                  h('button', {type:'button', className:'mt-btn-text', onClick:()=>setRollbackPreview(null)}, '取消'))));
+          })()
         : null,
       h('details', {className:'mt-focus-disclosure', key:taskId},
         h('summary', null, '执行详情'),

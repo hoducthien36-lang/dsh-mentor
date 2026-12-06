@@ -735,15 +735,16 @@ export async function runAutoSyntaxPrechecks({
   if (!cwdCheck.ok) {
     return { ok: true, total: 0, passed: 0, failed: 0, durationMs: 0, cacheHits: 0, cacheSavedMs: 0, results: [], auto: true };
   }
-  const activeFiles = (Array.isArray(changedFiles) ? changedFiles : [])
+  const allSupported = (Array.isArray(changedFiles) ? changedFiles : [])
     .map((f) => (typeof f === "string" ? { path: f, status: "modified" } : f))
     .filter((f) => f && f.status !== "deleted" && typeof f.path === "string" && f.path.trim())
     .map((f) => f.path.replace(/\\/gu, "/"))
-    .filter((p) => isSupportedAutoSyntaxPath(p))
-    .slice(0, MAX_AUTO_SYNTAX_FILES);
+    .filter((p) => isSupportedAutoSyntaxPath(p));
+  const activeFiles = allSupported.slice(0, MAX_AUTO_SYNTAX_FILES);
+  const truncated = allSupported.length > activeFiles.length;
 
   if (!activeFiles.length) {
-    return { ok: true, total: 0, passed: 0, failed: 0, durationMs: 0, cacheHits: 0, cacheSavedMs: 0, results: [], auto: true };
+    return { ok: true, total: 0, passed: 0, failed: 0, durationMs: 0, cacheHits: 0, cacheSavedMs: 0, results: [], auto: true, truncated: false };
   }
 
   const startedAt = Date.now();
@@ -1017,6 +1018,7 @@ export async function runAutoSyntaxPrechecks({
     cacheSavedMs,
     results,
     auto: true,
+    truncated,
   };
 }
 

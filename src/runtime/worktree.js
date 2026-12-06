@@ -327,9 +327,15 @@ export async function captureWorktreeDiff({ worktreePath, stageId, attempt = 1 }
     return { ok: false, reason: "worktree-stage-failed", detail: add.stderr.trim() };
   }
   const names = await runSafeGit(worktreePath, worktreePath, ["-c", "core.quotepath=false", "diff", "--no-ext-diff", "--no-textconv", "--cached", "--name-only", "-z"]);
-  const changedFiles = names.ok
-    ? names.stdout.split("\0").map((s) => s.trim()).filter(Boolean)
-    : [];
+  if (!names.ok) {
+    return {
+      ok: false,
+      reason: "worktree-diff-names-failed",
+      detail: names.stderr.trim() || "无法读取 worktree 已暂存改动文件列表",
+      preserveWorktree: true,
+    };
+  }
+  const changedFiles = names.stdout.split("\0").map((s) => s.trim()).filter(Boolean);
   if (!changedFiles.length) {
     return { ok: true, hasChanges: false, changedFiles: [], diffStat: "", patch: "", commitSha: null };
   }

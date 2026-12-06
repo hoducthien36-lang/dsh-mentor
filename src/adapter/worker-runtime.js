@@ -305,16 +305,47 @@ export async function finalizeWorktreeWavePostChecks({
 }) {
   let postWaveCheckStatus = enablePostWaveIntegration === false ? "disabled" : "not-run";
   let postWaveCheckError = null;
+  const POST_WAVE_SYNTAX_CHUNK = 20;
 
   if (enablePostWaveIntegration !== false && mergedFilesAll.length > 0 && workspaceRoot) {
     try {
-      const postWaveSyntax = await runSyntaxCheck({
-        workspaceRoot,
-        changedFiles: [...new Set(mergedFilesAll)],
-      });
-      if (postWaveSyntax && postWaveSyntax.ok === true) {
+      const uniqueMergedFiles = [...new Set(mergedFilesAll)];
+      const aggregatedResults = [];
+      let allChunksPassed = true;
+      let failedSyntaxResult = null;
+
+      // 按 20 文件分批覆盖全部已合入文件，避免 >20 文件时尾部文件被截断漏检而误判 passed
+      for (let offset = 0; offset < uniqueMergedFiles.length; offset += POST_WAVE_SYNTAX_CHUNK) {
+        const chunk = uniqueMergedFiles.slice(offset, offset + POST_WAVE_SYNTAX_CHUNK);
+        const postWaveSyntax = await runSyntaxCheck({
+          workspaceRoot,
+          changedFiles: chunk,
+        });
+        if (!postWaveSyntax || typeof postWaveSyntax.ok !== "boolean") {
+          allChunksPassed = false;
+          postWaveCheckStatus = "error";
+          postWaveCheckError = "post-wave-syntax-invalid-result";
+          break;
+        }
+        if (Array.isArray(postWaveSyntax.results)) {
+          aggregatedResults.push(...postWaveSyntax.results);
+        }
+        if (postWaveSyntax.ok === false) {
+          allChunksPassed = false;
+          failedSyntaxResult = { ok: false, results: aggregatedResults };
+          break;
+        }
+        if (postWaveSyntax.truncated === true) {
+          allChunksPassed = false;
+          postWaveCheckStatus = "error";
+          postWaveCheckError = "post-wave-syntax-truncated";
+          break;
+        }
+      }
+
+      if (allChunksPassed) {
         postWaveCheckStatus = "passed";
-      } else if (postWaveSyntax && postWaveSyntax.ok === false) {
+      } else if (failedSyntaxResult) {
         postWaveCheckStatus = "failed";
         const revertedStages = new Set();
         const revertFailedByStage = new Map();
@@ -343,7 +374,7 @@ export async function finalizeWorktreeWavePostChecks({
             revertFailedByStage.set(revItem.stageId, revRes?.detail || revRes?.reason || "revert-failed");
           }
         }
-        const failedLabels = (postWaveSyntax.results ?? [])
+        const failedLabels = (failedSyntaxResult.results ?? [])
           .filter((r) => !r?.ok)
           .map((r) => r.label || r.command)
           .slice(0, 4)
@@ -364,13 +395,31 @@ export async function finalizeWorktreeWavePostChecks({
             onRecordWorker?.(item, "failed");
           }
         }
-      } else {
-        postWaveCheckStatus = "error";
-        postWaveCheckError = "post-wave-syntax-invalid-result";
       }
     } catch (err) {
       postWaveCheckStatus = "error";
       postWaveCheckError = String(err?.message ?? err);
+    }
+  }
+
+  // 若启用了合波后校验但未能完成（抛错/返回非法结果/截断/缺 workspaceRoot），绝不能让已合入助手继续报 ok=true，
+  // 必须保留现场与恢复分支，并把可重试原因透传到助手与整批回执。
+  if (
+    enablePostWaveIntegration !== false &&
+    mergedFilesAll.length > 0 &&
+    (postWaveCheckStatus === "error" || postWaveCheckStatus === "not-run")
+  ) {
+    const detail = postWaveCheckError || (!workspaceRoot ? "missing-workspace-root" : "post-wave-check-not-run");
+    for (const item of settled) {
+      const m = allMergedByStage.get(item.stageId);
+      if (m && m.status === "merged") {
+        m.status = "post-wave-check-error";
+        m.keepBranch = true;
+        item.ok = false;
+        item.reason = `post-wave-integration-error（合波后语法校验未完成，已保留工作区现场与恢复分支，请修复后重试校验：${detail}）`;
+        item.worktree = { ...(item.worktree ?? {}), status: "post-wave-check-error" };
+        onRecordWorker?.(item, "failed");
+      }
     }
   }
 

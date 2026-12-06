@@ -162,16 +162,18 @@ export function buildReviewCoverageLedger(task, job, events = []) {
     if (args?.mode === "diff" || args?.mode === "blind-diff") {
       if (res.returnedFiles.length > 0) {
         for (const f of res.returnedFiles) addInspected(f);
-      } else if (args.file) {
+      } else if (args.file && res.hasBody) {
         addInspected(args.file);
       } else {
-        // 不指定文件的 diff 回执为空或缺少可确认文件名单时，记为覆盖范围未知，绝不虚报 100%
+        // diff 回执为空或缺少可确认文件名单时，记为覆盖范围未知，绝不虚报覆盖率
         unknownCoverageCalls += 1;
       }
     } else if (res.returnedFiles.length > 0) {
       for (const f of res.returnedFiles) addInspected(f);
-    } else if (args?.file) {
+    } else if (args?.file && res.hasBody) {
       addInspected(args.file);
+    } else {
+      unknownCoverageCalls += 1;
     }
   }
 

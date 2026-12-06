@@ -272,7 +272,7 @@ test("V24-04 (Coverage Ledger + Denial Resampling): 文件覆盖率账本精确�
   const interactiveJob = { id: "j1", kind: "stage", stageId: "s1", inlineEligible: false };
   const covPartial = buildReviewCoverageLedger(taskStub, interactiveJob, [
     { type: "tool/call", data: { callId: "c1", name: "mentor_evidence_read", arguments: { file: "src/a.js" } } },
-    { type: "tool/result", data: { callId: "c1", isError: false } },
+    { type: "tool/result", data: { callId: "c1", isError: false, result: JSON.stringify({ file: "src/a.js", excerpt: [{ line: 1, text: "ok" }] }) } },
   ]);
   assert.equal(covPartial.coveragePct, 50);
   assert.deepEqual(covPartial.uninspectedFiles, ["src/b.js"]);
@@ -1231,7 +1231,7 @@ test("V24-11 (Full-Codebase Audit B-01..B-02 & H-01..H-20 Regression Lock): 2 �
       { kind: "stage", stageId: "s1" },
       [
         { type: "tool/call", data: { callId: "c1", name: "mentor_evidence_read", arguments: JSON.stringify({ file: "src/a.js" }) } },
-        { type: "tool/result", data: { callId: "c1", isError: false } },
+        { type: "tool/result", data: { callId: "c1", isError: false, result: JSON.stringify({ file: "src/a.js", excerpt: [{ line: 1, text: "ok" }] }) } },
         { type: "tool/call", data: { callId: "c2", name: "mentor_evidence_read", arguments: JSON.stringify({ file: "src/b.js" }) } },
         { type: "tool/result", data: { callId: "c2", isError: true } },
       ],

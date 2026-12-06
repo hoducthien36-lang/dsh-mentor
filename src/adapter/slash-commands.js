@@ -200,12 +200,19 @@ export function createSlashCommandHandler({ store, ctx, cfg, VERSION, runAction 
       const scoped = await store.forAgent(agent);
       const dryRun = verbRest.includes("--dry-run") || verbRest.includes("--preview");
       const force = verbRest.includes("--force");
+      const allowTaskFallback = verbRest.includes("--allow-task-fallback") || verbRest.includes("--task-fallback");
       const stageId = verbRest.find((t) => !t.startsWith("--")) || undefined;
-      const r = await runAction("mentor_stage_rollback", { ...(stageId ? { stageId } : {}), dryRun, force }, { agent, store: scoped }, store, ctx, cfg, true);
+      const r = await runAction("mentor_stage_rollback", { ...(stageId ? { stageId } : {}), dryRun, force, allowTaskFallback }, { agent, store: scoped }, store, ctx, cfg, true);
       if (!r.ok) return { kind: "error", text: r.message, data: r };
       const v = r.value;
+      const previewWarnings = [
+        ...(v.truncated ? ["⛔ 快照已截断，禁止自动回滚"] : []),
+        ...(v.missingBackups?.length ? [`⛔ 缺少备份文件：${v.missingBackups.slice(0, 5).join("、")}`] : []),
+        ...(v.externalConflicts?.length ? [`⚠ 外部修改冲突：${v.externalConflicts.join("、")}`] : []),
+        ...(!v.externalConflicts?.length && v.externalCheckWarning ? [`⚠ ${v.externalCheckWarning}`] : []),
+      ];
       const text = v.dryRun
-        ? `回滚预览（${v.stageId}）：将恢复 ${v.toRestore.length} 个文件、删除 ${v.toDelete.length} 个新建文件${v.externalConflicts.length ? `；⚠ 外部修改冲突：${v.externalConflicts.join("、")}` : ""}。确认执行请去掉 --dry-run。`
+        ? `回滚预览（${v.stageId}）：将恢复 ${v.toRestore.length} 个文件、删除 ${v.toDelete.length} 个新建文件${previewWarnings.length ? `；${previewWarnings.join("；")}` : ""}。${v.truncated || v.missingBackups?.length ? "当前不可执行自动回滚。" : "确认执行请去掉 --dry-run。"}`
         : `已精准回滚阶段 ${v.stageId}：恢复 ${v.restoredFiles.length} 个文件、移除 ${v.deletedFiles.length} 个新建文件（未修改其他文件 mtime）。`;
       return { kind: "success", text, data: v };
     }

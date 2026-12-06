@@ -16,9 +16,9 @@ import { apply } from "../lib/index.js";
 import { runCounterexampleProbe, verifyFindingCounterexamples } from "../src/review/probe-sandbox.js";
 import { buildReviewCoverageLedger } from "../src/review/coverage-ledger.js";
 import { evaluateCommandPolicy } from "../src/runtime/policy-cascade.js";
-import { validateStagePrechecks, runStagePrechecks } from "../src/runtime/prechecks.js";
+import { validateStagePrechecks, runStagePrechecks, runAutoSyntaxPrechecks } from "../src/runtime/prechecks.js";
 import * as worktreeMod from "../src/runtime/worktree.js";
-import { captureWaveBaseCommit, hasWorktreeChanges, mergeWorktreeSequential, revertStructuralMerge } from "../src/runtime/worktree.js";
+import { captureWaveBaseCommit, captureWorktreeDiff, hasWorktreeChanges, mergeWorktreeSequential, revertStructuralMerge } from "../src/runtime/worktree.js";
 import { finalizeWorktreeWavePostChecks } from "../src/adapter/worker-runtime.js";
 import { captureWorkspaceSnapshot, rollbackToSnapshot, computeStageDiffAudit } from "../src/runtime/workspace-diff.js";
 import { createAdminActions } from "../src/adapter/admin-actions.js";
@@ -138,7 +138,7 @@ test("AH-03: coverage-ledger excludes failed DSH tool/result nested under ev.dat
     { type: "tool/call", data: { callId: "c1", name: "mentor_evidence_read", arguments: JSON.stringify({ file: "src/a.js" }) } },
     { type: "tool/result", data: { message: { toolCallId: "c1", isError: true } } },
     { type: "tool/call", data: { callId: "c2", name: "mentor_evidence_read", arguments: JSON.stringify({ file: "src/b.js" }) } },
-    { type: "tool/result", data: { message: { toolCallId: "c2", isError: false } } },
+    { type: "tool/result", data: { message: { toolCallId: "c2", isError: false, content: [{ type: "text", text: JSON.stringify({ file: "src/b.js", excerpt: [{ line: 1, text: "ok" }] }) }] } } },
   ];
   const ledger = buildReviewCoverageLedger(task, job, events);
   assert.deepEqual(ledger.inspectedFiles, ["src/b.js"]);
@@ -518,7 +518,8 @@ test("AH-12: finalizeWorktreeWavePostChecks runs on partial merges (A merged, B 
       return out.includes(name);
     };
 
-    // Case 1: Syntax checker THROWS -> status="error", exception NOT swallowed, branch wt-a MUST remain
+    // Case 1: Syntax checker THROWS -> status="error", exception NOT swallowed, worker marked failed with retryable reason, branch wt-a MUST remain
+    const errRecorded = [];
     const settledErr = [{ stageId: "sA", attempt: 1, sessionId: "wA", ok: true, reason: null, worktree: { branch: "wt-a", status: "merged" } }];
     const resErr = await finalizeWorktreeWavePostChecks({
       wt: worktreeMod,
@@ -533,10 +534,44 @@ test("AH-12: finalizeWorktreeWavePostChecks runs on partial merges (A merged, B 
       mergedAirlockOrder: [{ kind: "patch", stageId: "sA", patch: aPatch }],
       deferredStreamBranches: [{ stageId: "sA", branch: "wt-a" }],
       runSyntaxCheck: async () => { throw new Error("syntax-runner-crashed"); },
+      onRecordWorker: (item, status) => errRecorded.push({ stageId: item.stageId, status, reason: item.reason, wtStatus: item.worktree?.status }),
     });
     assert.equal(resErr.postWaveCheckStatus, "error");
     assert.equal(resErr.canDeleteMergedBranches, false);
+    assert.equal(settledErr[0].ok, false, "worker must NOT stay ok=true when post-wave syntax check throws");
+    assert.equal(settledErr.every((w) => w.ok), false, "batch must NOT report ok=true when syntax check throws");
+    assert.equal(settledErr[0].worktree.status, "post-wave-check-error");
+    assert.match(settledErr[0].reason, /post-wave-integration-error[\s\S]*syntax-runner-crashed/u);
+    assert.equal(errRecorded.some((r) => r.stageId === "sA" && r.status === "failed" && r.wtStatus === "post-wave-check-error"), true);
     assert.equal(branchExists("wt-a"), true, "recovery branch wt-a must NOT be deleted when syntax check throws");
+
+    // Case 1b: 21 JS files merged with syntax error in the 21st file -> chunked real runAutoSyntaxPrechecks MUST catch it!
+    const twentyOneFiles = [];
+    for (let i = 1; i <= 21; i += 1) {
+      const rel = `f${String(i).padStart(2, "0")}.js`;
+      const content = i === 21 ? "export const broken = (\n" : `export const v${i} = ${i};\n`;
+      fs.writeFileSync(path.join(repo, rel), content, "utf8");
+      twentyOneFiles.push(rel);
+    }
+    const settled21 = [{ stageId: "sA", attempt: 1, sessionId: "wA", ok: true, reason: null, worktree: { branch: "wt-a", status: "merged" } }];
+    const res21 = await finalizeWorktreeWavePostChecks({
+      wt: worktreeMod,
+      repoRoot: repo,
+      workspaceRoot: repo,
+      enablePostWaveIntegration: true,
+      settled: settled21,
+      worktreeRecords: new Map([["sA", { stageId: "sA", branch: "wt-a", streamMerged: true }]]),
+      mergeByStage: new Map(),
+      allMergedByStage: new Map([["sA", { stageId: "sA", branch: "wt-a", status: "merged" }]]),
+      mergedFilesAll: twentyOneFiles,
+      mergedAirlockOrder: [],
+      deferredStreamBranches: [{ stageId: "sA", branch: "wt-a" }],
+      runSyntaxCheck: runAutoSyntaxPrechecks,
+    });
+    assert.equal(res21.postWaveCheckStatus, "failed", "21st file syntax error must NOT be silently skipped by 20-file cap");
+    assert.equal(settled21[0].ok, false);
+    assert.equal(branchExists("wt-a"), true, "recovery branch wt-a must remain when 21st file fails syntax check");
+    for (const rel of twentyOneFiles) fs.rmSync(path.join(repo, rel), { force: true });
 
     // Case 2: Partial merge (A stream-merged, B conflicted/failed), syntax check FAILS on A -> A reverted & marked failed, wt-a preserved
     let checkedFiles = null;
@@ -788,6 +823,15 @@ test("AH-16: coverage-ledger ignores pending tool/call without tool/result, reje
   assert.equal(emptyDiffLedger.coveragePct, 0);
   assert.equal(emptyDiffLedger.coverageUnknown, true);
   assert.equal(emptyDiffLedger.unknownCoverageCalls, 1);
+
+  // 5) Explicit file="src/a.js" with EMPTY tool/result body must ALSO not claim coverage; marks coverageUnknown=true
+  const emptyFileLedger = buildReviewCoverageLedger(task, job, [
+    { type: "tool/call", data: { callId: "c_file_empty", name: "mentor_evidence_read", arguments: { file: "src/a.js" } } },
+    { type: "tool/result", data: { callId: "c_file_empty", isError: false } },
+  ]);
+  assert.deepEqual(emptyFileLedger.inspectedFiles, []);
+  assert.equal(emptyFileLedger.coveragePct, 0);
+  assert.equal(emptyFileLedger.coverageUnknown, true);
 });
 
 test("AH-17: rollback & rewind refuse silent __task__ widening when no stage started, and rollbackToSnapshot fails closed when currentSnapshot is missing without force", async () => {
@@ -873,4 +917,45 @@ test("AH-18: truncated non-Git manifest snapshot aborts rollback BEFORE deleting
     fs.rmSync(ws, { recursive: true, force: true });
     fs.rmSync(stateDir, { recursive: true, force: true });
   }
+});
+
+test("AH-19: captureWorktreeDiff fails closed on git query errors, /mentor rollback forwards --allow-task-fallback, and rollback UI blocks truncated/unbacked previews", async () => {
+  // 1) captureWorktreeDiff on a non-git directory must fail closed (never return ok:true, hasChanges:false)
+  const nonGit = fs.mkdtempSync(path.join(os.tmpdir(), "mentor-ah19-nongit-"));
+  try {
+    fs.writeFileSync(path.join(nonGit, "work.js"), "export const w = 1;\n", "utf8");
+    const cap = await captureWorktreeDiff({ worktreePath: nonGit, stageId: "s1", attempt: 1 });
+    assert.equal(cap.ok, false);
+    assert.notEqual(cap.hasChanges, false);
+  } finally {
+    fs.rmSync(nonGit, { recursive: true, force: true });
+  }
+
+  // 2) /mentor rollback forwards --allow-task-fallback, --force, and --dry-run
+  const calls = [];
+  const fakeScoped = { get: () => ({ id: "t1", phase: "active" }) };
+  const runCmd = createSlashCommandHandler({
+    store: { shuttingDown: false, forAgent: async () => fakeScoped },
+    ctx: {},
+    cfg: { stateDir: "" },
+    VERSION: "2.4.1",
+    runAction: async (action, params) => {
+      calls.push({ action, params });
+      return { ok: true, value: { stageId: "s1", dryRun: true, toRestore: [], toDelete: [], externalConflicts: [], truncated: true } };
+    },
+  });
+  const res = await runCmd({}, "rollback s1 --allow-task-fallback --force --dry-run");
+  assert.equal(res.kind, "success");
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].action, "mentor_stage_rollback");
+  assert.equal(calls[0].params.allowTaskFallback, true);
+  assert.equal(calls[0].params.force, true);
+  assert.equal(calls[0].params.dryRun, true);
+  assert.match(res.text, /快照已截断/u);
+
+  // 3) Built lib/client.js rollback preview handles truncated, missingBackups, and externalCheckWarning
+  const clientSrc = fs.readFileSync(new URL("../lib/client.js", import.meta.url), "utf8");
+  assert.match(clientSrc, /rbHardBlocked\s*=\s*Boolean\(rollbackPreview\.truncated\s*\|\|\s*rollbackPreview\.missingBackups\?\.length\)/u);
+  assert.match(clientSrc, /rbNeedsForce\s*=\s*Boolean\(rollbackPreview\.externalConflicts\?\.length\s*\|\|\s*rollbackPreview\.externalCheckWarning\)/u);
+  assert.match(clientSrc, /不可自动回滚/u);
 });
