@@ -9,6 +9,7 @@
 
 import { createHash, randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
+import { hostname } from "node:os";
 import path from "node:path";
 
 import { ERR, MentorError } from "../errors.js";
@@ -148,7 +149,11 @@ async function quarantineFile(filePath, quarantineDir) {
  * @param {{expectedRevision?:number}} [options]
  */
 const writeStateChains = new Map();
-const STATE_LOCK_STALE_MS = 10_000;
+// 锁心跳：持有期间周期性刷新锁文件 mtime，慢写/进程暂停不再被其他进程当成死锁。
+const STATE_LOCK_HEARTBEAT_MS = 2_000;
+// 仅用于「锁内容不可解析」的残锁（崩溃在 open 与写入之间）：超过该写入宽限才回收。
+// 可校验持有者的锁一律按持有者存活判定，绝不按年龄强删。
+const STATE_LOCK_CORRUPT_GRACE_MS = 5_000;
 const STATE_LOCK_RETRY_MS = [10, 20, 40, 80, 120, 200, 300, 400];
 
 function serializeStateWrite(filePath, fn) {
@@ -164,21 +169,113 @@ function serializeStateWrite(filePath, fn) {
   return next;
 }
 
+/** 解析锁文件持有者；内容不可解析（崩溃在写入前）返回 null。 */
+function parseStateLockOwner(raw) {
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") return null;
+    const token = typeof parsed.token === "string" && parsed.token ? parsed.token : null;
+    if (!token) return null;
+    return {
+      token,
+      pid: Number.isInteger(parsed.pid) ? parsed.pid : null,
+      owner: typeof parsed.owner === "string" ? parsed.owner : null,
+      at: typeof parsed.at === "number" ? parsed.at : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** 持有者进程是否仍存活（同机 pid 校验；EPERM 表示存在但无权发信号，也算存活）。 */
+function stateLockOwnerAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
+}
+
+async function readStateLock(lockPath) {
+  try {
+    const [raw, st] = await Promise.all([fs.readFile(lockPath, "utf8"), fs.stat(lockPath)]);
+    return { owner: parseStateLockOwner(raw), mtimeMs: st.mtimeMs };
+  } catch (err) {
+    if (err?.code === "ENOENT") return null;
+    return { owner: null, mtimeMs: 0, unreadable: true };
+  }
+}
+
 /**
- * 跨进程文件级写锁（O_CREAT | O_EXCL 原子建锁 + 陈旧死锁自动回收），
+ * 回收陈旧锁：先确认持有者已不存在（或残锁内容不可解析且过了写入宽限），
+ * 再用 rename 原子摘走并回读校验「仍是同一把锁」（token 一致/仍不可解析），一致才丢弃；
+ * 若摘走瞬间已换成别人的新锁，原样放回，绝不误删。
+ */
+async function reclaimStaleStateLock(lockPath, snapshot) {
+  const claiming = `${lockPath}.reclaim.${process.pid}.${randomUUID().slice(0, 8)}`;
+  try {
+    await fs.rename(lockPath, claiming);
+  } catch (err) {
+    if (err?.code === "ENOENT") return "gone";
+    throw err;
+  }
+  let currentRaw = null;
+  try { currentRaw = await fs.readFile(claiming, "utf8"); } catch {}
+  const currentOwner = currentRaw === null ? null : parseStateLockOwner(currentRaw);
+  const sameLock = snapshot.owner ? currentOwner?.token === snapshot.owner.token : currentOwner === null;
+  if (sameLock) {
+    await fs.rm(claiming, { force: true }).catch(() => {});
+    return "reclaimed";
+  }
+  await fs.rename(claiming, lockPath).catch(() => {});
+  return "changed";
+}
+
+/**
+ * 释放本进程持有的锁：同样先 rename 摘走再核对 token，只删除确认是自己那把锁的文件；
+ * 绝不按字符串包含或盲删路径，避免误删另一进程刚建的新锁。
+ */
+async function releaseOwnedStateLock(lockPath, token) {
+  const claiming = `${lockPath}.release.${process.pid}.${randomUUID().slice(0, 8)}`;
+  try {
+    await fs.rename(lockPath, claiming);
+  } catch {
+    return false;
+  }
+  let currentRaw = null;
+  try { currentRaw = await fs.readFile(claiming, "utf8"); } catch {}
+  const currentOwner = currentRaw === null ? null : parseStateLockOwner(currentRaw);
+  if (currentOwner?.token === token) {
+    await fs.rm(claiming, { force: true }).catch(() => {});
+    return true;
+  }
+  await fs.rename(claiming, lockPath).catch(() => {});
+  return false;
+}
+
+/**
+ * 跨进程文件级写锁（O_CREAT | O_EXCL 原子建锁 + 所有权校验回收），
  * 防止共用同一 stateDir 的两个宿主实例并发写盘互相覆盖。
+ *
+ * 2026-12-15 修（复核 09）：原实现只看锁文件 mtime 超 10 秒就删锁，慢磁盘/暂停进程会被第二个写者
+ * 同时进入临界区。现在锁内容记录持有者 {pid, owner(hostname:pid), token, at}，持有期间每 2 秒
+ * 刷新一次 mtime 续期；等待方只按「持有者 pid 是否存活」判定陈旧，不再按年龄强删；回收与释放
+ * 都必须用 rename+token 回读确认删除的就是同一把锁。
  */
 async function withStateFileLock(filePath, fn) {
   const dir = path.dirname(filePath);
   await fs.mkdir(dir, { recursive: true });
   const lockPath = `${filePath}.lock`;
   const token = `${process.pid}:${Date.now()}:${randomUUID().slice(0, 8)}`;
+  const owner = `${hostname()}:${process.pid}`;
   let acquired = false;
   for (let attempt = 0; attempt <= STATE_LOCK_RETRY_MS.length; attempt += 1) {
     try {
       const fh = await fs.open(lockPath, "wx");
       try {
-        await fh.writeFile(JSON.stringify({ pid: process.pid, token, at: Date.now() }), "utf8");
+        await fh.writeFile(JSON.stringify({ pid: process.pid, owner, token, at: Date.now() }), "utf8");
       } finally {
         await fh.close();
       }
@@ -186,14 +283,18 @@ async function withStateFileLock(filePath, fn) {
       break;
     } catch (err) {
       if (err?.code !== "EEXIST") throw err;
-      try {
-        const st = await fs.stat(lockPath);
-        if (Date.now() - st.mtimeMs > STATE_LOCK_STALE_MS) {
-          await fs.rm(lockPath, { force: true }).catch(() => {});
-          continue;
+      const snapshot = await readStateLock(lockPath);
+      if (!snapshot) continue; // 刚被释放
+      if (snapshot.owner) {
+        // 可校验持有者：pid 仍存活 → 一律等待（无论持有多久），只有确证进程已退出才回收
+        if (!stateLockOwnerAlive(snapshot.owner.pid)) {
+          const outcome = await reclaimStaleStateLock(lockPath, snapshot);
+          if (outcome !== "changed") continue;
         }
-      } catch (statErr) {
-        if (statErr?.code === "ENOENT") continue;
+      } else if (!snapshot.unreadable && Date.now() - (snapshot.mtimeMs || 0) > STATE_LOCK_CORRUPT_GRACE_MS) {
+        // 内容不可解析（崩溃在 open 与写入之间）且已超过建锁写入宽限：按同一把残锁回收
+        const outcome = await reclaimStaleStateLock(lockPath, snapshot);
+        if (outcome !== "changed") continue;
       }
       if (attempt < STATE_LOCK_RETRY_MS.length) {
         await sleepMs(STATE_LOCK_RETRY_MS[attempt]);
@@ -207,17 +308,28 @@ async function withStateFileLock(filePath, fn) {
       { filePath, lockPath },
     );
   }
+  // 续期：持有期间持续刷新 mtime，慢写/暂停不再被误判为陈旧
+  const heartbeat = setInterval(() => {
+    const now = new Date();
+    fs.utimes(lockPath, now, now).catch(() => {});
+  }, STATE_LOCK_HEARTBEAT_MS);
+  heartbeat.unref?.();
   try {
     return await fn();
   } finally {
-    try {
-      const raw = await fs.readFile(lockPath, "utf8").catch(() => "");
-      // 仅在锁文件明确包含本进程 token 时才释放，绝不误删另一进程刚 open("wx") 尚未写入的 0 字节新锁
-      if (raw && raw.includes(token)) {
-        await fs.rm(lockPath, { force: true }).catch(() => {});
-      }
-    } catch {}
+    clearInterval(heartbeat);
+    try { await releaseOwnedStateLock(lockPath, token); } catch {}
   }
+}
+
+export async function removeStateIfOwned(filePath, expectedFingerprint) {
+  return serializeStateWrite(filePath, () => withStateFileLock(filePath, async () => {
+    const disk = await readState(filePath);
+    if (disk.corrupt || (disk.state && (!expectedFingerprint || disk.fingerprint?.sha256 !== expectedFingerprint))) {
+      throw new MentorError(ERR.REVISION_CONFLICT, "磁盘状态已变化，拒绝删除");
+    }
+    if (disk.state) await fs.unlink(filePath);
+  }));
 }
 
 export async function writeState(filePath, state, options = {}) {

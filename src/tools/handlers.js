@@ -23,6 +23,8 @@ import { readEvidenceText, carryReportFiles } from "../review/evidence-reader.js
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import path from "node:path";
+import { canonicalJson } from "../common.js";
+import { createHash } from "node:crypto";
 
 import { assertEvidenceSync } from "../review/evidence-check.js";
 import { assertReportAllowed } from "../review/report-gate.js";
@@ -45,7 +47,7 @@ import {
 } from "../state/machine.js";
 import { objectiveCriteria, includeObjectiveCriteria } from "../plan/objective-criteria.js";
 import { BLOCK, allowedTransitions, assertWritable } from "../state/guard.js";
-import { setPhase, restorePhase } from "../runtime/phase-writer.js";
+import { setPhase, restorePhase, resolveArchivedRestoreTarget, normalizeResumeTarget } from "../runtime/phase-writer.js";
 import { buildStatePayload } from "../rpc/state.js";
 import { collectDependents, readyNodes, validatePlan, verificationPoint, stageAttemptRef, reviewOrderConflict, reviewOrderMessage } from "../plan/dag.js";
 import { evaluateSpeculationGuard } from "../runtime/trust-battery.js";
@@ -71,6 +73,320 @@ import {
  * 这里保留同名导出只为兼容既有 import，不再持有字面量。
  */
 export const PHASE_WRITE_BYPASS = ERR.PHASE_WRITE_BYPASS;
+
+/**
+ * 任务级独占操作登记表（复核 04）：回滚这类「先改磁盘、再写任务状态」的长临界区
+ * 需要排斥同一任务的派工（delegate_nodes/startTeam）、换任务（create/restore）与换计划（plan submit/amend）。
+ * 按 taskId 登记（进程内共享，跨 store 包装层仍可见），非回滚类操作在入口检查并报 E_WORK_PENDING。
+ * 只登记不阻塞读操作；dry-run 不登记。
+ */
+const activeExclusiveTaskOps = new Map();
+const EXCLUSIVE_OP_LABELS = { "stage-rollback": "阶段回滚", "passport-import": "护照导入" };
+export function beginExclusiveTaskOp(taskId, kind) {
+  const key = String(taskId ?? "");
+  if (!key) return null;
+  if (activeExclusiveTaskOps.has(key)) return null;
+  const token = `${kind}:${process.pid}:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`;
+  activeExclusiveTaskOps.set(key, { kind, token, at: Date.now() });
+  return token;
+}
+export function endExclusiveTaskOp(taskId, token) {
+  const key = String(taskId ?? "");
+  const cur = activeExclusiveTaskOps.get(key);
+  if (cur && cur.token === token) activeExclusiveTaskOps.delete(key);
+}
+export function activeExclusiveTaskOp(taskId) {
+  return activeExclusiveTaskOps.get(String(taskId ?? "")) ?? null;
+}
+
+/* ------------------------------------------------------------------ *
+ * 控制操作台账（panel 13）：
+ * operationId → {action, taskId, status, at, resultRevision}
+ *
+ * 超时只能结束客户端等待，不能撤销后台控制命令。控制命令入口（HTTP rpc 或
+ * 直接调用 handler）把操作 ID 登记进来；命令执行成功/失败后落最终状态与
+ * 结果 revision。客户端凭 operationId 查回 done 结果后才允许置 confirmed。
+ * ------------------------------------------------------------------ */
+const operationLedgers = new WeakMap();
+const operationSinks = new WeakMap();
+const activeOperations = new WeakMap();
+const OPERATION_HISTORY_LIMIT = 64;
+
+function operationLedgerOf(store) {
+  if (!store || typeof store !== "object") return null;
+  let ledger = operationLedgers.get(store);
+  if (!ledger) {
+    ledger = new Map();
+    operationLedgers.set(store, ledger);
+  }
+  return ledger;
+}
+
+export function setOperationSink(store, sink) {
+  if (!store || typeof store !== "object") return;
+  if (typeof sink === "function") operationSinks.set(store, sink);
+  else operationSinks.delete(store);
+}
+
+export function seedOperations(store, entries) {
+  const ledger = operationLedgerOf(store);
+  if (!ledger) return;
+  const list = Array.isArray(entries)
+    ? entries
+    : entries && typeof entries === "object"
+      ? Object.entries(entries).map(([operationId, entry]) => ({ ...(entry || {}), operationId }))
+      : [];
+  for (const entry of list) {
+    if (!entry || typeof entry.operationId !== "string" || !entry.operationId) continue;
+    ledger.set(entry.operationId, {
+      operationId: entry.operationId,
+      action: entry.action ?? null,
+      taskId: entry.taskId ?? null,
+      status: entry.status ?? "pending",
+      at: Number.isFinite(Number(entry.at)) ? Number(entry.at) : Date.now(),
+      resultRevision: Number.isInteger(entry.resultRevision) ? entry.resultRevision : null,
+      ...(typeof entry.error === "string" && entry.error ? { error: entry.error } : {}),
+    });
+  }
+}
+
+export function recordOperation(store, patch = {}) {
+  const operationId = typeof patch.operationId === "string" && patch.operationId ? patch.operationId : null;
+  if (!operationId) return null;
+  const ledger = operationLedgerOf(store);
+  if (!ledger) return null;
+  const prev = ledger.get(operationId) || {};
+  const next = {
+    operationId,
+    action: patch.action ?? prev.action ?? null,
+    taskId: patch.taskId ?? prev.taskId ?? null,
+    status: patch.status ?? prev.status ?? "pending",
+    at: Number.isFinite(Number(patch.at)) ? Number(patch.at) : (Number.isFinite(Number(prev.at)) ? Number(prev.at) : Date.now()),
+    resultRevision: patch.resultRevision !== undefined
+      ? (Number.isInteger(patch.resultRevision) ? patch.resultRevision : null)
+      : (Number.isInteger(prev.resultRevision) ? prev.resultRevision : null),
+    ...(patch.error !== undefined
+      ? (patch.error === null ? {} : { error: String(patch.error) })
+      : (typeof prev.error === "string" && prev.error ? { error: prev.error } : {})),
+  };
+  ledger.set(operationId, next);
+  while (ledger.size > OPERATION_HISTORY_LIMIT) {
+    const oldest = ledger.keys().next().value;
+    if (oldest === undefined || oldest === operationId) break;
+    ledger.delete(oldest);
+  }
+  try { operationSinks.get(store)?.(next); } catch {}
+  return next;
+}
+
+export function markOperationStart(store, { operationId, action, taskId } = {}) {
+  if (typeof operationId !== "string" || !operationId) return null;
+  const entry = recordOperation(store, {
+    operationId,
+    action: action ?? null,
+    taskId: taskId ?? store?.get?.()?.id ?? null,
+    status: "pending",
+    at: Date.now(),
+  });
+  if (entry && store && typeof store === "object") {
+    // P1-3：每个 store 用 Map 记录所有进行中的 operationId（原先只存一个 activeId），
+    // 多个并发操作各自按 ID 独立结算，互不串扰。
+    let map = activeOperations.get(store);
+    if (!map) {
+      map = new Map();
+      activeOperations.set(store, map);
+    }
+    map.set(operationId, { operationId, action: entry.action, taskId: entry.taskId, at: entry.at });
+  }
+  return entry;
+}
+
+/** P1-3：该 operationId 是否已由外层命令登记且尚未结算。 */
+export function isOperationActive(store, operationId) {
+  if (!store || typeof store !== "object" || typeof operationId !== "string" || !operationId) return false;
+  return Boolean(activeOperations.get(store)?.has(operationId));
+}
+
+/**
+ * P1-3：旧版把「当前唯一 activeId」绑定到任意 store.set 上，同 store 下一次无关写入
+ * 就会把别的操作标成 done（客户端随后误确认）。通用写入不再推断任何操作成功；
+ * 完成只能由对应命令完整返回、必要持久化完成后调用 finishOperation 按 operationId 结算。
+ * 保留导出签名只为兼容既有 import。
+ */
+export function markOperationRevision(_store, _revision) {
+  return null;
+}
+
+export function finishOperation(store, { operationId, action, taskId, status, resultRevision, error } = {}) {
+  if (typeof operationId !== "string" || !operationId) return null;
+  const entry = recordOperation(store, {
+    operationId,
+    action: action ?? null,
+    taskId: taskId ?? store?.get?.()?.id ?? null,
+    status: status === "done" ? "done" : "failed",
+    at: Date.now(),
+    resultRevision: Number.isInteger(resultRevision) ? resultRevision : null,
+    error: error === undefined ? null : error,
+  });
+  const map = activeOperations.get(store);
+  if (map) {
+    // 只删除本条 operationId，其它并发操作继续独立等待各自结算。
+    map.delete(operationId);
+    if (map.size === 0) activeOperations.delete(store);
+  }
+  return entry;
+}
+
+export function getOperationRecord(store, operationId) {
+  return operationLedgerOf(store)?.get(operationId) ?? null;
+}
+
+export function listOperations(store, taskId = null) {
+  const ledger = operationLedgerOf(store);
+  if (!ledger) return [];
+  return [...ledger.values()]
+    .filter((entry) => !taskId || entry.taskId === taskId)
+    .sort((a, b) => (Number(b.at) || 0) - (Number(a.at) || 0));
+}
+
+export function operationsSummary(store, taskId, limit = 12) {
+  const rows = listOperations(store, taskId).slice(0, limit);
+  if (!rows.length) return null;
+  const out = {};
+  for (const entry of rows) {
+    out[entry.operationId] = {
+      action: entry.action,
+      taskId: entry.taskId,
+      status: entry.status,
+      at: entry.at,
+      resultRevision: entry.resultRevision,
+      ...(entry.error ? { error: entry.error } : {}),
+    };
+  }
+  return out;
+}
+
+function withOperation(name, fn) {
+  if (typeof fn !== "function") return fn;
+  return (store, params = {}) => {
+    const operationId = params && typeof params.operationId === "string" ? params.operationId : "";
+    // P1-3：面板命令由 dispatchCommand 在校验通过后登记，并负责在完整返回+持久化后结算。
+    // 外层已持有该 operationId 时不重复登记，也不在这里提前标 done。
+    const outerOwned = Boolean(operationId) && isOperationActive(store, operationId);
+    if (operationId && !outerOwned) markOperationStart(store, { operationId, action: name, taskId: params.taskId ?? store?.get?.()?.id ?? null });
+    const finish = (result, persistError = null) => {
+      if (!operationId || outerOwned) return;
+      const current = store?.get?.();
+      const rev = Number.isInteger(current?.revision)
+        ? current.revision
+        : (Number.isInteger(result?.value?.revision) ? result.value.revision : null);
+      const succeeded = result?.ok === true && !persistError;
+      finishOperation(store, {
+        operationId,
+        action: name,
+        taskId: params.taskId ?? current?.id ?? null,
+        status: succeeded ? "done" : "failed",
+        resultRevision: rev,
+        error: succeeded ? null : (persistError ? `状态持久化失败：${persistError}` : (result?.message ?? "操作失败")),
+      });
+    };
+    // R3D P2：工具通道（outerOwned=false 且带 operationId）结算前同样等待持久化，
+    // 与 dispatchCommand 保持一致；无 operationId / 外层命令持有 / store 无 flush 时保持原同步路径。
+    const hasFlush = typeof store?.flushStrict === "function" || typeof store?.flush === "function";
+    const flushStore = () => {
+      if (typeof store?.flushStrict === "function") return store.flushStrict();
+      if (typeof store?.flush === "function") return store.flush();
+      return null;
+    };
+    const persistFailure = (result, persistError) => ({
+      ok: false,
+      code: ERR.PERSIST_FAILED,
+      message: "状态持久化失败，操作结果未写入磁盘",
+      details: {
+        operationId,
+        action: name,
+        cause: persistError,
+        ...(result?.ok === true ? {} : { causeCode: result?.code ?? "E_CONTROL_FAILED" }),
+        ...(result?.details === undefined ? {} : { causeDetails: result.details }),
+      },
+    });
+    // 工具适配层（lib/index.js）对 handler 返回值做同步后处理：返回 Promise 时补上结果字段，
+    // 让既有 `r.ok` / `r.value` 读取与后处理链路不变，最终 await 仍拿到 settle 后的结果。
+    const decorate = (pending, result) => {
+      if (result && typeof result === "object") {
+        for (const key of ["ok", "code", "message", "details", "value"]) {
+          if (key in result) pending[key] = result[key];
+        }
+      }
+      return pending;
+    };
+    const settle = async (result) => {
+      if (operationId && !outerOwned) {
+        const pendingFlush = hasFlush ? flushStore() : null;
+        if (pendingFlush) {
+          try {
+            await pendingFlush;
+          } catch (err) {
+            const persistError = String(err?.message ?? err);
+            finish(result, persistError);
+            return persistFailure(result, persistError);
+          }
+        }
+      }
+      finish(result);
+      return result;
+    };
+    let out;
+    try {
+      out = fn(store, params);
+    } catch (err) {
+      finish({ ok: false });
+      throw err;
+    }
+    if (out && typeof out.then === "function") {
+      return out.then(
+        async (result) => settle(result),
+        (err) => { finish({ ok: false }); throw err; },
+      );
+    }
+    if (operationId && !outerOwned && hasFlush) {
+      // 有持久化可等：结算推迟到 flush 完成之后，返回带结果字段的 Promise。
+      const pending = settle(out);
+      return decorate(pending, out);
+    }
+    finish(out);
+    return out;
+  };
+}
+export function assertNoExclusiveTaskOp(taskId, operation) {
+  const busy = activeExclusiveTaskOp(taskId);
+  if (!busy) return;
+  throw new MentorError(
+    ERR.WORK_PENDING,
+    `任务正在执行${EXCLUSIVE_OP_LABELS[busy.kind] ?? busy.kind}，期间不能${operation}，请等待完成后重试`,
+    { taskId: String(taskId ?? ""), exclusiveOp: busy.kind, since: busy.at },
+  );
+}
+
+/**
+ * 任务内容摘要（复核 10）：用于判断「导入事务写入之后，内存是否已被别的写入改过」。
+ * 排除纯观测字段 lastPersistError（store-factory 落盘失败时写入，不代表任务状态推进）。
+ * 与 task-passport 的 taskStateDigest 同口径，供 store 侧恢复前校验复用。
+ */
+const RESTORE_DIGEST_IGNORED_KEYS = ["lastPersistError"];
+export function taskRestoreDigest(task) {
+  if (!task || typeof task !== "object") return null;
+  let stable = task;
+  if (RESTORE_DIGEST_IGNORED_KEYS.some((key) => key in task)) {
+    stable = { ...task };
+    for (const key of RESTORE_DIGEST_IGNORED_KEYS) delete stable[key];
+  }
+  try {
+    return createHash("sha256").update(canonicalJson(stable), "utf8").digest("hex");
+  } catch {
+    return null;
+  }
+}
 
 /**
  * 内存版状态存储；s5 接真实持久化时换掉实现即可，handler 不用改。
@@ -125,6 +441,43 @@ export function createMemoryStore(initial = null) {
       }
       task = next;
       return task;
+    },
+    /**
+     * 受控恢复入口（复核 08）：把内存恢复到调用方持有的历史快照。
+     * 这是「回滚一次失败的写入」而非推进状态：直接重置任务与已提交快照（id/phase），
+     * 不触发 E_PHASE_WRITE_BYPASS；仅限护照导入失败等事务回退路径调用，不接受外部任意写。
+     *
+     * meta.expectedTxn / meta.expectedDigest（复核 10）：若给出，只有当前内存仍是该事务写入的
+     * 结果时才恢复；期间已有别的写入（基于临时任务继续改）则拒绝覆盖并返回 { restored:false }。
+     */
+    restoreMemory: (prev, meta = {}) => {
+      const expectedTxn = meta?.expectedTxn ?? null;
+      const expectedDigest = meta?.expectedDigest ?? null;
+      if (expectedTxn !== null || expectedDigest !== null) {
+        const current = task;
+        const currentTxn = current && typeof current === "object" ? (current.passportImportTxn ?? null) : null;
+        const matchTxn = expectedTxn === null || currentTxn === expectedTxn;
+        const matchDigest = expectedDigest === null || !current || typeof current !== "object" ||
+          taskRestoreDigest(current) === expectedDigest;
+        if (!matchTxn || !matchDigest) {
+          return {
+            restored: false,
+            reason: current ? "concurrent-write" : "memory-empty",
+            currentTxn,
+            currentPhase: current?.phase ?? null,
+          };
+        }
+      }
+      if (prev == null) {
+        task = null;
+        committedId = null;
+        committedPhase = null;
+      } else {
+        task = prev;
+        committedId = prev && typeof prev === "object" ? prev.id ?? null : null;
+        committedPhase = prev && typeof prev === "object" ? prev.phase ?? null : null;
+      }
+      return { restored: true, phase: task?.phase ?? null };
     },
     clear: () => {
       task = null;
@@ -193,6 +546,8 @@ export const taskCreate = guard((store, params) => {
     );
   }
   if (existing) replacedTaskId = existing.id;
+  // 复核 04：回滚/导入等独占临界区期间禁止换任务（含替换 completed/archived 旧任务）
+  if (existing) assertNoExclusiveTaskOp(existing.id, "换任务");
 
   const task = createTaskModel(params.objective);
   const required = objectiveCriteria(task.objective, params.acceptanceGoals);
@@ -269,6 +624,8 @@ export const taskStatus = guard((store, params) => {
 
 export const planSubmit = guard((store, params) => {
   const task = requireTask(store, params.taskId);
+  // 复核 04：回滚期间禁止换计划
+  assertNoExclusiveTaskOp(task.id, "提交新计划");
 
   if (task.phase !== PHASES.PLANNING) {
     throw new MentorError(
@@ -358,6 +715,8 @@ export const planSubmit = guard((store, params) => {
  */
 export const planAmend = guard((store, params) => {
   const task = requireTask(store, params.taskId);
+  // 复核 04：回滚期间禁止换计划
+  assertNoExclusiveTaskOp(task.id, "修订计划");
 
   const AMENDABLE = [PHASES.ACTIVE, PHASES.REVIEWING];
   if (!AMENDABLE.includes(task.phase)) {
@@ -1235,6 +1594,8 @@ export const taskResume = guard((store, params) => {
  */
 export const taskClear = guard((store, params) => {
   const task = requireTask(store, params.taskId);
+  // 复核 04：回滚/导入等独占临界区期间不得归档换任务
+  assertNoExclusiveTaskOp(task.id, "归档任务");
 
   if (task.phase === PHASES.ARCHIVED) {
     return ok({
@@ -1271,8 +1632,9 @@ export const taskClear = guard((store, params) => {
  * 人工撤销归档（不放进 HANDLERS / TOOL_NAMES，仅由人工面板或 /mentor restore 调用）。
  * 支持 10 秒持久化撤销窗口校验（enforceUndoWindow=true 时）或人工显式 /mentor restore 随时恢复。
  */
-export const taskRestore = guard((store, params = {}) => {
+export const taskRestore = withOperation("mentor_task_restore", guard((store, params = {}) => {
   const task = requireTask(store, params.taskId);
+  assertNoExclusiveTaskOp(task.id, "撤销归档/换任务");
   if (task.phase !== PHASES.ARCHIVED) {
     throw new MentorError(ERR.ILLEGAL_TRANSITION, `只有已归档任务才能恢复，当前是 ${task.phase}`, {
       phase: task.phase,
@@ -1283,14 +1645,15 @@ export const taskRestore = guard((store, params = {}) => {
       archivedUndoUntil: task.archivedUndoUntil,
     });
   }
-  let target = task.preArchivePhase;
-  if (!target || target === PHASES.ARCHIVED) {
-    target = task.approvedPlanVersion ? PHASES.ACTIVE : PHASES.PLANNING;
-  }
+  // P1-1：不再直接采用 preArchivePhase。解析「实际可恢复阶段」：
+  // completed 若完成态已失效（阶段被重开等）降级 active；reviewing 未批准降级 planning；
+  // 非法/缺失值按批准情况兜底。恢复目标随后由 restorePhase 校验一致。
+  const target = resolveArchivedRestoreTarget(task);
+  assertOrThrow(Boolean(target), ERR.ILLEGAL_TRANSITION, "无法解析归档任务的可恢复阶段");
   const restorePausePatch = target === PHASES.PAUSED
     ? {
         pauseReason: task.preArchivePauseReason ?? PAUSE_REASONS.USER,
-        prePausePhase: task.preArchivePrePausePhase ?? (task.approvedPlanVersion ? PHASES.ACTIVE : PHASES.PLANNING),
+        prePausePhase: normalizeResumeTarget(task, task.preArchivePrePausePhase),
       }
     : {};
   const next = restorePhase(store, target, {
@@ -1310,7 +1673,7 @@ export const taskRestore = guard((store, params = {}) => {
     revision: next.revision,
     restoredAt: next.restoredAt,
   });
-});
+}));
 
 /** 关闭导师。只动 enabled，phase 原样保留 —— 记录不许丢。 */
 export const taskOff = guard((store, params) => {
@@ -1556,6 +1919,8 @@ function mapParallelError(err) {
 export const delegateNodes = guard((store, params) => {
   const task = requireTask(store, params.taskId);
   assertWritable(task);
+  // 复核 04：回滚（改磁盘→写任务状态）期间排斥派工，避免阶段转 running 后被回滚丢弃
+  assertNoExclusiveTaskOp(task.id, "派工");
   if (![PHASES.ACTIVE, PHASES.REVIEWING].includes(task.phase) || task.pendingCheckpoint) throw new MentorError(ERR.ILLEGAL_TRANSITION, "计划尚未批准或整体检查点未结束，不能派工");
   const conflict = reviewOrderConflict(task);
   if (conflict) throw new MentorError(ERR.REVIEW_ORDER, reviewOrderMessage(conflict), conflict);
@@ -1681,7 +2046,7 @@ export const HANDLERS = Object.freeze({
   mentor_stage_report: stageReportGated,
   mentor_completion_request: writable(completionRequest),
   mentor_finding_respond: writable(findingRespond),
-  mentor_finding_close: writable(findingClose),
+  mentor_finding_close: withOperation("mentor_finding_close", writable(findingClose)),
   mentor_review_apply: writable(reviewApply),
   mentor_rework_stage: writable(reworkStage),
   mentor_node_start: writable(nodeStart),
@@ -1695,12 +2060,12 @@ export const HANDLERS = Object.freeze({
   //   · clear      —— 任何状态都要能归档（含 completed / off）
   //   · approve    —— 自带 awaiting-approval 判断
   //   · pause      —— 要在运行中调用
-  mentor_task_approve: taskApprove,
-  mentor_task_pause: taskPause,
-  mentor_task_resume: taskResume,
-  mentor_task_clear: taskClear,
-  mentor_task_off: taskOff,
-  mentor_task_on: taskOn,
+  mentor_task_approve: withOperation("mentor_task_approve", taskApprove),
+  mentor_task_pause: withOperation("mentor_task_pause", taskPause),
+  mentor_task_resume: withOperation("mentor_task_resume", taskResume),
+  mentor_task_clear: withOperation("mentor_task_clear", taskClear),
+  mentor_task_off: withOperation("mentor_task_off", taskOff),
+  mentor_task_on: withOperation("mentor_task_on", taskOn),
   // 人工放行（2026-11-07）：独立审查确实失败时，只有人能显式豁免，
   // 模型拿不到这条通道（lib/index.js 里 !human 直接拒）。放行记录进
   // task.reviewWaivers，由 applyBoundReview 校验后才允许主会话裁决。

@@ -23,9 +23,11 @@ import { verifyAndPinMcpTools } from "../runtime/mcp-schema-pin.js";
 import { setPhase } from "../runtime/phase-writer.js";
 import { PHASES } from "../state/machine.js";
 import { teamAttention } from "../runtime/team.js";
+import { teamInFlightStages } from "../runtime/team-runtime.js";
 import { observationFamily } from "../runtime/work-history.js";
 import { loadRepoPolicy, mergeMonotonePolicy } from "../runtime/policy-cascade.js";
 import { reviewDispatchReceipt, wakeMain } from "./review-queue.js";
+import { successorCheckpoints } from "./stage-pipeline.js";
 import { mentorRuntimeOwners, cancelMentorRuntime, updateRuntimeReview } from "./worker-runtime.js";
 import { recoverInterrupted } from "./action-guidance.js";
 import { isWeakFastTriageRevise } from "../review/coverage-ledger.js";
@@ -39,17 +41,24 @@ export async function afterTaskCreate({ store, prevTask, args, r, ctx, registry 
   if (!current) return;
 
   try {
-    const [calibration, lessons, suggestedPrechecks, baseSnap, pinRes, loadedPol] = await Promise.all([
+    const loadedPol = current.workspaceRoot ? await loadRepoPolicy(current.workspaceRoot).catch(() => null) : null;
+    const [calibration, lessons, suggestedPrechecks, baseSnap, pinRes] = await Promise.all([
       Promise.resolve(registry.calibration?.(current, current.workClass)).catch(() => null),
       Promise.resolve(registry.lessons?.(current, args.lessonQuery)).catch(() => null),
       current.workspaceRoot ? detectSuggestedPrechecks(current.workspaceRoot).catch(() => []) : Promise.resolve([]),
       (store.settings?.enableDiffAudit !== false && current.workspaceRoot && !current.stageCheckpoints?.__task__)
-        ? captureWorkspaceSnapshot({ workspaceRoot: current.workspaceRoot, stateDir: store.settings?.stateDir ?? "", taskId: current.id }).catch(() => null)
+        ? captureWorkspaceSnapshot({
+            workspaceRoot: current.workspaceRoot,
+            stateDir: store.settings?.stateDir ?? "",
+            taskId: current.id,
+            pin: true,
+            focusPaths: (current.stages ?? []).flatMap((s) => s?.writePaths ?? []),
+            ignorePaths: mergeMonotonePolicy(current.repoPolicy, loadedPol?.policy)?.ignorePaths ?? [],
+          }).catch(() => null)
         : Promise.resolve(null),
       (store.settings?.enableMcpSchemaPin !== false && typeof ctx?.tools?.list === "function")
         ? Promise.resolve(ctx.tools.list()).then((tools) => verifyAndPinMcpTools({ stateDir: store.settings?.stateDir ?? "", tools })).catch(() => null)
         : Promise.resolve(null),
-      current.workspaceRoot ? loadRepoPolicy(current.workspaceRoot).catch(() => null) : Promise.resolve(null),
     ]);
 
     const latest = store.get();
@@ -142,7 +151,14 @@ export async function afterPlanSubmitOrAmend({
   const curForPlan = store.get();
   const [baseSnap, trustSnap] = await Promise.all([
     (curForPlan && store.settings?.enableDiffAudit !== false && curForPlan.workspaceRoot && !curForPlan.stageCheckpoints?.__task__)
-      ? captureWorkspaceSnapshot({ workspaceRoot: curForPlan.workspaceRoot, stateDir: store.settings?.stateDir ?? "", taskId: curForPlan.id }).catch(() => null)
+      ? captureWorkspaceSnapshot({
+          workspaceRoot: curForPlan.workspaceRoot,
+          stateDir: store.settings?.stateDir ?? "",
+          taskId: curForPlan.id,
+          pin: true,
+          focusPaths: (curForPlan.stages ?? []).flatMap((s) => s?.writePaths ?? []),
+          ignorePaths: curForPlan.repoPolicy?.ignorePaths ?? [],
+        }).catch(() => null)
       : Promise.resolve(null),
     (cfg.stateDir && curForPlan?.workspaceRoot)
       ? readTrustBattery(cfg.stateDir, curForPlan.workspaceRoot).catch(() => null)
@@ -457,24 +473,11 @@ export async function handleReviewApply({ store, task, sid, args, exec, ctx, cfg
     if (latest.airlockPatches?.[r.value.stageId]) {
       patch.airlockPatches = Object.fromEntries(Object.entries(latest.airlockPatches ?? {}).filter(([k]) => k !== r.value.stageId));
     }
-    // v2.3 Bug 1 Fix: 阶段验收通过后，自动用当前阶段快照为后续尚无基线的就绪阶段种下 stageCheckpoints
+    // 复核 05：与快速放行共用 successorCheckpoints —— 只给「直接且唯一依赖本阶段」的待开工后继预填基线；
+    // 空依赖（独立节点）不预填快照，改由真正开工时（node_start / 派工采集）按当时工作区采集。
     const acceptedSnap = latest.lastDiffAudits?.[r.value.stageId]?.currentSnapshot;
-    if (acceptedSnap?.ok) {
-      const nextCheckpoints = { ...(latest.stageCheckpoints ?? {}) };
-      let seeded = false;
-      const acceptedSet = new Set((latest.nodeRuns ?? []).filter((n) => n && n.status === "accepted").map((n) => n.stageId));
-      for (const s of latest.stages ?? []) {
-        if (!s?.id || nextCheckpoints[s.id]?.ok) continue;
-        const run = (latest.nodeRuns ?? []).find((n) => n && n.stageId === s.id);
-        if (run && run.status !== "pending") continue;
-        const depsReady = (s.dependsOn ?? []).every((d) => acceptedSet.has(d));
-        if (depsReady) {
-          nextCheckpoints[s.id] = acceptedSnap;
-          seeded = true;
-        }
-      }
-      if (seeded) patch.stageCheckpoints = nextCheckpoints;
-    }
+    const nextCheckpoints = successorCheckpoints(latest, r.value.stageId, acceptedSnap?.ok ? acceptedSnap : null);
+    if (nextCheckpoints !== latest.stageCheckpoints) patch.stageCheckpoints = nextCheckpoints;
     if (Object.keys(patch).length > 0) {
       store.set({ ...latest, ...patch });
       latest = store.get();
@@ -499,6 +502,12 @@ export async function handleReviewApply({ store, task, sid, args, exec, ctx, cfg
     (afterWakeCheck?.reviewJobs ?? []).some((j) => j.planVersion === afterWakeCheck?.planVersion && ["queued", "running"].includes(j.status));
   const nextCode = computeNextStep(afterWakeCheck)?.code;
   const completionPending = afterWakeCheck?.pendingCheckpoint?.kind === "completion" && afterWakeCheck?.team?.enabled === true;
+  // 团队调度刚派出的新阶段或仍由运行时接手的阶段（交接中/待送审）都不属于主会话，避免审查 pass 的瞬间把主会话提前唤醒。
+  const teamAttending = teamAttention(afterWakeCheck);
+  const teamStillSettling = teamInFlightStages(store).length > 0;
+  // 所有阶段已接受且没有团队异常时，scheduleTeam 会自动申请整体验收，主会话不必被阶段 pass 唤醒。
+  const teamReadyToComplete = afterWakeCheck?.team?.enabled === true && nextCode === "READY_TO_COMPLETE" &&
+    !afterWakeCheck?.team?.issue;
   // v2.3 Optimistic Async Plan Audit 纠偏：若异步计划审检出阻断项，优先 mid-flight agent.steer 实时拉回主会话
   if (job?.optimistic === true && r.value.kind === "plan" && r.value.verdict === "revise" && cfg.autoWakeMain !== false) {
     try {
@@ -518,7 +527,9 @@ export async function handleReviewApply({ store, task, sid, args, exec, ctx, cfg
   }
 
   const automatic = r.value.verdict === "pass" && r.value.kind !== "completion" &&
-    (job?.optimistic === true || teamAttention(afterWakeCheck)?.waiting || completionPending || (stillInFlight && (nextCode === "REVIEW_IN_PROGRESS" || nextCode === "WORK_IN_PROGRESS")));
+    (job?.optimistic === true || started.length > 0 || teamAttending?.waiting === true || completionPending ||
+      teamStillSettling || teamReadyToComplete ||
+      (stillInFlight && (nextCode === "REVIEW_IN_PROGRESS" || nextCode === "WORK_IN_PROGRESS")));
   if (!automatic && !r.value.steeredMain) r.value.wake = await wakeMain(ctx, store, r.value, { enabled: cfg.autoWakeMain !== false });
   return r;
 }

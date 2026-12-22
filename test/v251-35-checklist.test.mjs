@@ -18,7 +18,13 @@ import {
   revertStructuralMerge,
 } from "../src/runtime/worktree.js";
 import { structuralMergeImports } from "../src/runtime/structural-merge.js";
-import { runAutoSyntaxPrechecks, runAutoSyntaxPrechecksAll } from "../src/runtime/prechecks.js";
+import {
+  resolveNodeExecutable,
+  runAutoSyntaxPrechecks,
+  runAutoSyntaxPrechecksAll,
+  runScopedChangedTestPrechecks,
+  scrubbedEnv,
+} from "../src/runtime/prechecks.js";
 import { runStagePreGate, collectStagePrechecks } from "../src/adapter/stage-pipeline.js";
 import { createWorkerOrchestrator, recordRuntimeWorker } from "../src/adapter/worker-runtime.js";
 import { scheduleTeam } from "../src/runtime/team-runtime.js";
@@ -37,6 +43,7 @@ import { createSlashCommandHandler } from "../src/adapter/slash-commands.js";
 import { createSessionStores } from "../src/runtime/session-stores.js";
 import { createMemoryStore, stageReportGated } from "../src/tools/handlers.js";
 import { computeNextStep } from "../src/state/guard.js";
+import { checkZeroDeltaSubmission, computeDiffFingerprint } from "../src/runtime/verification-intel.js";
 import { ERR } from "../src/errors.js";
 
 function sha256(str) {
@@ -1482,6 +1489,375 @@ test("CK-39 (Red-Team #4 & #6): takeover rollback restores previous terminal tas
     assert.equal(imp.ok, false);
     assert.equal(imp.reason, "archive-existing-failed");
     assert.equal(activeStore.get().id, "active-existing", "active task must remain untouched when archiving fails");
+  } finally {
+    safeRm(ws);
+    safeRm(stateDir);
+  }
+});
+
+test("CK-40: truncated/incomplete snapshot fail-opens Zero-Delta guard in both verification-intel and runStagePreGate", async () => {
+  const sameFiles = [{ path: "out/02-pak/a.bin", status: "added", addedLines: 0, removedLines: 0 }];
+  const fp = computeDiffFingerprint("diff --git a/x b/x\n+1", sameFiles);
+
+  // 1) Normal non-truncated identical fingerprint on attempt 2 still blocks
+  const blocked = checkZeroDeltaSubmission({
+    previousDiffAudit: { diffFingerprint: fp },
+    currentUnifiedDiff: "diff --git a/x b/x\n+1",
+    currentChangedFiles: sameFiles,
+    attempt: 2,
+  });
+  assert.equal(blocked.blocked, true);
+
+  // 2) Truncated current snapshot fail-opens
+  const truncCur = checkZeroDeltaSubmission({
+    previousDiffAudit: { diffFingerprint: fp },
+    currentUnifiedDiff: "diff --git a/x b/x\n+1",
+    currentChangedFiles: sameFiles,
+    attempt: 2,
+    truncated: true,
+  });
+  assert.equal(truncCur.blocked, false);
+  assert.equal(truncCur.skippedReason, "snapshot-truncated-or-incomplete");
+
+  // 3) Truncated previous audit fail-opens even if current is not truncated
+  const truncPrev = checkZeroDeltaSubmission({
+    previousDiffAudit: { diffFingerprint: fp, truncated: true },
+    currentUnifiedDiff: "diff --git a/x b/x\n+1",
+    currentChangedFiles: sameFiles,
+    attempt: 2,
+  });
+  assert.equal(truncPrev.blocked, false);
+
+  // 4) Real runStagePreGate with truncated baseline snapshot on attempt=2 does NOT falsely block with Zero-Delta
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), "mentor-ck40-ws-"));
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "mentor-ck40-st-"));
+  try {
+    fs.writeFileSync(path.join(ws, "in-window.txt"), "v1\n", "utf8");
+    const snap0 = await captureWorkspaceSnapshot({ workspaceRoot: ws, stateDir, taskId: "t40", saveBlobs: true });
+    fs.writeFileSync(path.join(ws, "in-window.txt"), "v2\n", "utf8");
+    const truncatedBaseline = { ...snap0, truncated: true, incomplete: true };
+    const firstDiff = await computeStageDiffAudit({
+      workspaceRoot: ws,
+      stateDir,
+      taskId: "t40",
+      baseline: truncatedBaseline,
+      evidenceRefs: ["tools/out-of-window.py"],
+    });
+    assert.equal(firstDiff.ok, true);
+    assert.equal(firstDiff.truncated, true);
+    assert.equal(firstDiff.audit.truncated, true);
+    assert.equal(firstDiff.audit.incomplete, true);
+    assert.deepEqual(firstDiff.audit.unchangedCitedFiles, [], "truncated snapshot must not flag out-of-window cited files as unchanged");
+
+    const sameFp = computeDiffFingerprint(firstDiff.unifiedDiff, firstDiff.allChangedFiles);
+    const task = {
+      id: "t40",
+      objective: "huge repo truncated zero-delta",
+      phase: "active",
+      planVersion: 1,
+      workspaceRoot: ws,
+      stages: [{ id: "s1", title: "S1", criterionIds: ["c1"], writePaths: ["tools/out-of-window.py"] }],
+      criteria: [{ id: "c1", text: "fix" }],
+      nodeRuns: [{ stageId: "s1", attempt: 2, status: "rework" }],
+      stageCheckpoints: { s1: truncatedBaseline },
+      lastDiffAudits: { s1: { ...firstDiff.audit, diffFingerprint: sameFp } },
+      reviews: [],
+      findings: [],
+      revision: 2,
+    };
+    const store = createMemoryStore(task);
+    store.settings = { stateDir, enableDiffAudit: true, enableZeroDeltaGuard: true, enablePrechecks: false };
+    const pre = await runStagePreGate({
+      store,
+      task,
+      args: { taskId: "t40", stageId: "s1", attempt: 2, planVersion: 1, evidence: "updated out-of-window file" },
+      human: false,
+      cfg: store.settings,
+    });
+    assert.equal(pre.hostDiffResult?.ok, true);
+    assert.equal(pre.hostDiffResult?.truncated, true);
+  } finally {
+    safeRm(ws);
+    safeRm(stateDir);
+  }
+});
+
+test("CK-41: explicit paper genie zoom animation is not disabled by systemReduced, and mind-map canvas restores smooth zoom transition", () => {
+  const clientSrc = fs.readFileSync(new URL("../lib/client.js", import.meta.url), "utf8");
+  assert.doesNotMatch(clientSrc, /if\(policy!=='paper'\|\|systemReduced\)/u, "explicit paper motion must not be disabled by Windows MinAnimate=0");
+  assert.match(clientSrc, /if\(policy!=='paper'\)\{/u);
+  assert.match(clientSrc, /'data-motion-policy':appearance\.motion/u);
+  assert.match(clientSrc, /\.mt-mm-canvas\{transition:transform 160ms var\(--mt-ease\)\}/u);
+  assert.match(clientSrc, /\.mt-mm-viewport\[data-panning='1'\] \.mt-mm-stage,\.mt-mm-viewport\[data-panning='1'\] \.mt-mm-canvas\{transition:none\}/u);
+});
+
+test("CK-42: BFS opendir + per-dir cap + focusPaths + .mentorignore eliminates blind spots in giant non-Git artifact repos", async () => {
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), "mentor-ck42-ws-"));
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "mentor-ck42-st-"));
+  try {
+    // Replicate exact lghub-unpack topology:
+    //   out/00-inventory/ (2 files)
+    //   out/02-pak/ (80 artifact files — exceeds small test maxFilesPerDir=20!)
+    //   out/03-pe/ (target dir AFTER giant 02-pak alphabetically)
+    //   out/07-report/ (target dir AFTER giant 02-pak alphabetically)
+    //   tools/pe_resource.py (sibling dir AFTER out/ alphabetically)
+    fs.mkdirSync(path.join(ws, "out", "00-inventory"), { recursive: true });
+    fs.mkdirSync(path.join(ws, "out", "02-pak"), { recursive: true });
+    fs.mkdirSync(path.join(ws, "out", "03-pe"), { recursive: true });
+    fs.mkdirSync(path.join(ws, "out", "07-report"), { recursive: true });
+    fs.mkdirSync(path.join(ws, "tools"), { recursive: true });
+
+    fs.writeFileSync(path.join(ws, "out", "00-inventory", "inv.txt"), "inv\n", "utf8");
+    for (let i = 0; i < 80; i += 1) {
+      fs.writeFileSync(path.join(ws, "out", "02-pak", `chunk_${String(i).padStart(4, "0")}.bin`), `pak-${i}\n`, "utf8");
+    }
+    fs.writeFileSync(path.join(ws, "tools", "pe_resource.py"), "VERSION = 1\n", "utf8");
+
+    // 1) WITHOUT .mentorignore: even with maxScanFiles=60 & maxFilesPerDir=20 (so out/02-pak exceeds BOTH!),
+    //    BFS + per-dir cap MUST NOT starve sibling dirs tools/, out/03-pe/, out/07-report/!
+    const snap0 = await captureWorkspaceSnapshot({
+      workspaceRoot: ws,
+      stateDir,
+      taskId: "t42",
+      maxScanFiles: 60,
+      maxFilesPerDir: 20,
+    });
+    assert.equal(snap0.ok, true);
+    assert.equal(snap0.truncated, true, "out/02-pak exceeded per-dir cap so truncated must remain true");
+    assert.ok(snap0.cappedDirs?.includes("out/02-pak"), `expected out/02-pak in cappedDirs, got ${JSON.stringify(snap0.cappedDirs)}`);
+
+    // Now modify tools/pe_resource.py and add out/03-pe/index.csv & out/07-report/summary.md (all alphabetically AFTER out/02-pak!)
+    fs.writeFileSync(path.join(ws, "tools", "pe_resource.py"), "VERSION = 2\n", "utf8");
+    fs.writeFileSync(path.join(ws, "out", "03-pe", "index.csv"), "name,size\na.dll,10\n", "utf8");
+    fs.writeFileSync(path.join(ws, "out", "07-report", "summary.md"), "# Report\n", "utf8");
+
+    const diff1 = await computeStageDiffAudit({
+      workspaceRoot: ws,
+      stateDir,
+      taskId: "t42",
+      baseline: snap0,
+      writePaths: ["tools/pe_resource.py", "out/03-pe/**", "out/07-report/**"],
+      maxScanFiles: 60,
+      maxFilesPerDir: 20,
+    });
+    assert.equal(diff1.ok, true);
+    const paths1 = diff1.allChangedFiles.map((f) => f.path);
+    assert.ok(paths1.includes("tools/pe_resource.py"), `tools/pe_resource.py must be visible in diff: ${JSON.stringify(paths1)}`);
+    assert.ok(paths1.includes("out/03-pe/index.csv"), `out/03-pe/index.csv must be visible in diff: ${JSON.stringify(paths1)}`);
+    assert.ok(paths1.includes("out/07-report/summary.md"), `out/07-report/summary.md must be visible in diff: ${JSON.stringify(paths1)}`);
+    assert.ok(diff1.audit.cappedDirs?.includes("out/02-pak"));
+
+    // 2) WITH .mentorignore excluding out/02-pak: full scan completes with truncated=false & incomplete=false!
+    fs.writeFileSync(path.join(ws, ".mentorignore"), "# unpacked pak dump\nout/02-pak/\n", "utf8");
+    const snapClean0 = await captureWorkspaceSnapshot({
+      workspaceRoot: ws,
+      stateDir,
+      taskId: "t42-clean",
+      maxScanFiles: 60,
+      maxFilesPerDir: 20,
+    });
+    assert.equal(snapClean0.ok, true);
+    assert.equal(snapClean0.truncated, false, ".mentorignore must eliminate truncation cleanly");
+    assert.equal(snapClean0.incomplete, false);
+
+    fs.writeFileSync(path.join(ws, "out", "07-report", "extra.md"), "added\n", "utf8");
+    const diffClean = await computeStageDiffAudit({
+      workspaceRoot: ws,
+      stateDir,
+      taskId: "t42-clean",
+      baseline: snapClean0,
+      maxScanFiles: 60,
+      maxFilesPerDir: 20,
+    });
+    assert.equal(diffClean.ok, true);
+    assert.equal(diffClean.truncated, false);
+    assert.ok(diffClean.allChangedFiles.some((f) => f.path === "out/07-report/extra.md" && f.status === "added"));
+  } finally {
+    safeRm(ws);
+    safeRm(stateDir);
+  }
+});
+
+test("CK-43: Electron desktop prechecks resolve real standalone node.exe and never poison env with ELECTRON_RUN_AS_NODE", async () => {
+  // 1) Non-Electron process keeps process.execPath directly
+  const nonElectron = resolveNodeExecutable({
+    isElectron: false,
+    execPath: process.execPath,
+    bypassCache: true,
+  });
+  assert.equal(nonElectron.bin, process.execPath);
+  assert.equal(nonElectron.isElectronFallback, false);
+  assert.equal(nonElectron.source, "process-execPath");
+
+  // 2) Simulated Electron host prefers bundled standalone node over PATH and Electron execPath
+  const fakeExec = process.platform === "win32"
+    ? "C:\\Apps\\DeepSeek Harness\\DeepSeek Harness.exe"
+    : "/opt/DeepSeek Harness/deepseek-harness";
+  const fakeRes = process.platform === "win32"
+    ? "C:\\Apps\\DeepSeek Harness\\resources"
+    : "/opt/DeepSeek Harness/resources";
+  const expectedBundled = path.join(
+    fakeRes,
+    "runtime",
+    "primary-runtime",
+    "dependencies",
+    "node",
+    "bin",
+    process.platform === "win32" ? "node.exe" : "node",
+  );
+  const bundled = resolveNodeExecutable({
+    isElectron: true,
+    execPath: fakeExec,
+    resourcesPath: fakeRes,
+    probe: (cand) => cand === expectedBundled,
+    bypassCache: true,
+  });
+  assert.equal(bundled.bin, expectedBundled);
+  assert.equal(bundled.isElectronFallback, false);
+  assert.equal(bundled.source, "bundled-node");
+
+  // scrubbedEnv must strip ELECTRON_RUN_AS_NODE and prepend bundled node bin dir to PATH
+  const prevRunAsNode = process.env.ELECTRON_RUN_AS_NODE;
+  process.env.ELECTRON_RUN_AS_NODE = "1";
+  try {
+    const envBundled = scrubbedEnv({ resolvedNode: bundled });
+    assert.equal(envBundled.ELECTRON_RUN_AS_NODE, undefined, "must not set ELECTRON_RUN_AS_NODE when real node is resolved");
+    const pathKey = Object.keys(envBundled).find((k) => k.toUpperCase() === "PATH") || "PATH";
+    const firstPathEntry = String(envBundled[pathKey] ?? "").split(path.delimiter)[0];
+    assert.equal(
+      process.platform === "win32" ? firstPathEntry.toLowerCase() : firstPathEntry,
+      process.platform === "win32" ? path.dirname(expectedBundled).toLowerCase() : path.dirname(expectedBundled),
+      "bundled node directory must be prepended to PATH for shell prechecks",
+    );
+  } finally {
+    if (prevRunAsNode === undefined) delete process.env.ELECTRON_RUN_AS_NODE;
+    else process.env.ELECTRON_RUN_AS_NODE = prevRunAsNode;
+  }
+
+  // 3) Simulated Electron host with no bundled node falls back to PATH node
+  const pathNode = resolveNodeExecutable({
+    isElectron: true,
+    execPath: fakeExec,
+    resourcesPath: fakeRes,
+    probe: (cand) => cand === "node.exe" || cand === "node",
+    bypassCache: true,
+  });
+  assert.equal(pathNode.isElectronFallback, false);
+  assert.equal(pathNode.source, "path-node");
+
+  // 4) Simulated Electron host with NO real node anywhere falls back cleanly with isElectronFallback=true
+  const fallback = resolveNodeExecutable({
+    isElectron: true,
+    execPath: fakeExec,
+    resourcesPath: fakeRes,
+    probe: () => false,
+    bypassCache: true,
+  });
+  assert.equal(fallback.bin, fakeExec);
+  assert.equal(fallback.isElectronFallback, true);
+  assert.equal(fallback.source, "electron-fallback");
+  const envFb = scrubbedEnv({ resolvedNode: fallback });
+  assert.equal(envFb.ELECTRON_RUN_AS_NODE, "1", "fallback Electron binary must enable ELECTRON_RUN_AS_NODE=1");
+
+  // 5) Real behavioral check: runScopedChangedTestPrechecks executes a real node:test with rmSync temp cleanup cleanly
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), "mentor-ck43-ws-"));
+  try {
+    fs.mkdirSync(path.join(ws, "test"), { recursive: true });
+    fs.writeFileSync(
+      path.join(ws, "test", "cleanup.test.mjs"),
+      [
+        'import test from "node:test";',
+        'import assert from "node:assert/strict";',
+        'import fs from "node:fs";',
+        'import os from "node:os";',
+        'import path from "node:path";',
+        'test("temp dir cleanup succeeds without EPERM", () => {',
+        '  const d = fs.mkdtempSync(path.join(os.tmpdir(), "mentor-ck43-sub-"));',
+        '  fs.writeFileSync(path.join(d, "a.txt"), "ok", "utf8");',
+        '  fs.rmSync(d, { recursive: true, force: true });',
+        '  assert.equal(fs.existsSync(d), false);',
+        '});',
+      ].join("\n"),
+      "utf8",
+    );
+    const res = await runScopedChangedTestPrechecks({
+      workspaceRoot: ws,
+      changedFiles: ["test/cleanup.test.mjs"],
+    });
+    assert.equal(res.ok, true, `scoped test precheck must pass cleanly: ${JSON.stringify(res)}`);
+    assert.equal(res.results.length, 1);
+    assert.equal(res.results[0].ok, true);
+  } finally {
+    safeRm(ws);
+  }
+});
+
+test("CK-44: nested-subdirectory subtree budget prevents out/02-pak/locales__* from starving out/03-pe and rolls up cappedDirs to parent", async () => {
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), "mentor-ck44-ws-"));
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "mentor-ck44-st-"));
+  try {
+    // Replicate nested pak explosion: 10 subdirs x 8 files = 80 files (> maxFilesPerSubtree=25),
+    // even though each leaf dir (8 files) is WELL below maxFilesPerDir=50!
+    for (let d = 0; d < 10; d += 1) {
+      const sub = path.join(ws, "out", "02-pak", `locales__${String(d).padStart(2, "0")}`);
+      fs.mkdirSync(sub, { recursive: true });
+      for (let f = 0; f < 8; f += 1) {
+        fs.writeFileSync(path.join(sub, `str_${f}.dat`), `d${d}-f${f}\n`, "utf8");
+      }
+    }
+    // Sibling out/03-pe (15 files), out/07-report (4 files), tools/pe_resource.py — ALL alphabetically after out/02-pak
+    fs.mkdirSync(path.join(ws, "out", "03-pe"), { recursive: true });
+    for (let i = 0; i < 15; i += 1) {
+      fs.writeFileSync(path.join(ws, "out", "03-pe", `res_${String(i).padStart(2, "0")}.bin`), `pe-${i}\n`, "utf8");
+    }
+    fs.mkdirSync(path.join(ws, "out", "07-report"), { recursive: true });
+    for (let i = 0; i < 4; i += 1) {
+      fs.writeFileSync(path.join(ws, "out", "07-report", `rep_${i}.md`), `rep-${i}\n`, "utf8");
+    }
+    fs.mkdirSync(path.join(ws, "tools"), { recursive: true });
+    fs.writeFileSync(path.join(ws, "tools", "pe_resource.py"), "V = 1\n", "utf8");
+
+    const snap0 = await captureWorkspaceSnapshot({
+      workspaceRoot: ws,
+      stateDir,
+      taskId: "t44",
+      maxScanFiles: 80,
+      maxFilesPerDir: 50,
+      maxFilesPerSubtree: 25,
+      maxFilesPerTopDir: 70,
+    });
+    assert.equal(snap0.ok, true);
+    assert.equal(snap0.truncated, true);
+    assert.ok(snap0.cappedDirs?.includes("out/02-pak"), `expected parent rollup out/02-pak in cappedDirs, got ${JSON.stringify(snap0.cappedDirs)}`);
+    assert.equal(
+      snap0.cappedDirs?.some((d) => d.startsWith("out/02-pak/")),
+      false,
+      `leaf subdirs must be rolled up to out/02-pak, got ${JSON.stringify(snap0.cappedDirs)}`,
+    );
+
+    // Mutate out/03-pe, out/07-report, and tools/pe_resource.py WITHOUT .mentorignore and WITHOUT focusPaths
+    fs.writeFileSync(path.join(ws, "out", "03-pe", "index.csv"), "pe,ok\n", "utf8");
+    fs.writeFileSync(path.join(ws, "out", "03-pe", "res_14.bin"), "pe-14-updated\n", "utf8");
+    fs.writeFileSync(path.join(ws, "out", "07-report", "rep_3.md"), "rep-3-updated\n", "utf8");
+    fs.writeFileSync(path.join(ws, "tools", "pe_resource.py"), "V = 2\n", "utf8");
+
+    const diff = await computeStageDiffAudit({
+      workspaceRoot: ws,
+      stateDir,
+      taskId: "t44",
+      baseline: snap0,
+      maxScanFiles: 80,
+      maxFilesPerDir: 50,
+      maxFilesPerSubtree: 25,
+      maxFilesPerTopDir: 70,
+    });
+    assert.equal(diff.ok, true);
+    const changed = diff.allChangedFiles.map((f) => f.path);
+    assert.ok(changed.includes("out/03-pe/index.csv"), `out/03-pe/index.csv must be visible: ${JSON.stringify(changed)}`);
+    assert.ok(changed.includes("out/03-pe/res_14.bin"), `out/03-pe/res_14.bin must be visible: ${JSON.stringify(changed)}`);
+    assert.ok(changed.includes("out/07-report/rep_3.md"), `out/07-report/rep_3.md must be visible: ${JSON.stringify(changed)}`);
+    assert.ok(changed.includes("tools/pe_resource.py"), `tools/pe_resource.py must be visible: ${JSON.stringify(changed)}`);
+    assert.deepEqual(diff.audit.cappedDirs, ["out/02-pak"]);
   } finally {
     safeRm(ws);
     safeRm(stateDir);

@@ -18,6 +18,7 @@ import { mkdtemp, mkdir, readdir, readFile, writeFile, rm, lstat, realpath, copy
 
 import { isTestFilePath } from "./tamper-scan.js";
 import { isSensitivePath } from "../review/evidence-reader.js";
+import { resolveNodeExecutable } from "./prechecks.js";
 import { checkJsSyntaxFromSource } from "./prechecks.js";
 import { rollbackToSnapshot } from "./workspace-diff.js";
 
@@ -183,14 +184,23 @@ function scrubbedMutationEnv() {
       env[k] = v;
     }
   }
-  if (process.versions?.electron) {
+  const resolvedNode = resolveNodeExecutable();
+  if (resolvedNode.isElectronFallback) {
     env.ELECTRON_RUN_AS_NODE = "1";
+  } else if (resolvedNode.source === "bundled-node" && path.isAbsolute(resolvedNode.bin)) {
+    const nodeDir = path.dirname(resolvedNode.bin);
+    const pathKey = Object.keys(env).find((k) => k.toUpperCase() === "PATH") || "PATH";
+    const curPath = String(env[pathKey] ?? "");
+    const parts = curPath.split(path.delimiter).filter(Boolean);
+    if (!parts.some((p) => (process.platform === "win32" ? p.toLowerCase() === nodeDir.toLowerCase() : p === nodeDir))) {
+      env[pathKey] = curPath ? `${nodeDir}${path.delimiter}${curPath}` : nodeDir;
+    }
   }
   return env;
 }
 
 function runDirectExec(cwd, spec, timeoutMs) {
-  const file = spec.file === "node" ? process.execPath : spec.file;
+  const file = spec.file === "node" ? resolveNodeExecutable().bin : spec.file;
   const args = Array.isArray(spec.args) ? spec.args : [];
   return new Promise((resolve) => {
     const t0 = Date.now();

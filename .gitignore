@@ -8,6 +8,7 @@ data/
 .graphflow-cache/
 graphflow-out/
 .round2-verification/
+.zd-verify/
 verification/
 selfcheck-result.json
 BUGREPORT.md

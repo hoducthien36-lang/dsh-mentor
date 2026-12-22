@@ -98,7 +98,7 @@
    */
 
   // Header and dashboard subscribe to one ordered snapshot, including controls.
-  const liveState = { value: {task:null,tasks:[],loaded:false,error:null,controlError:null,controlErrorCode:null,controlErrorAt:0,staleNotice:false,undoArchive:null,busy:false,updatedAt:0}, listeners:new Set(), ctx:null, timer:null, pending:null, epoch:0, stopped:true, taskId:null };
+  const liveState = { value: {task:null,tasks:[],loaded:false,error:null,controlError:null,controlErrorCode:null,controlErrorAt:0,staleNotice:false,undoArchive:null,pendingOperation:null,busy:false,updatedAt:0}, listeners:new Set(), ctx:null, timer:null, pending:null, epoch:0, stopped:true, taskId:null };
   function publishLive(patch) {
     liveState.value={...liveState.value,...patch};
     for(const fn of Array.from(liveState.listeners)) {
@@ -116,18 +116,133 @@
     const hidden=typeof document!=='undefined' && document.visibilityState==='hidden';
     liveState.timer=setTimeout(refreshLive,hidden?15000:running?1200:t&&!['completed','archived'].includes(t.phase)?2500:10000);
   }
+  /**
+   * 按 operationId 从 state 快照附带的服务端台账取回操作结果。
+   * 没有台账记录（命令未执行/未登记）或状态非 done 时绝不确认。
+   */
+  function findOperationEntry(value, operationId) {
+    if(!operationId||!value||typeof value!=='object') return null;
+    const maps=[];
+    if(value.operations&&typeof value.operations==='object') maps.push(value.operations);
+    if(value.task&&value.task.operations&&typeof value.task.operations==='object') maps.push(value.task.operations);
+    if(Array.isArray(value.tasks)){
+      for(const t of value.tasks){
+        if(t&&t.operations&&typeof t.operations==='object') maps.push(t.operations);
+      }
+    }
+    for(const ops of maps){
+      if(Object.prototype.hasOwnProperty.call(ops,operationId)) return ops[operationId];
+    }
+    return null;
+  }
+  /**
+   * 超时操作只能「待确认」：后台没被撤销，不能直接报失败。
+   * 只接受服务端台账结果：
+   *   · done 且任务快照与台账结果（任务 id / resultRevision / clear-restore 的 phase 约束）一致 → confirmed；
+   *   · failed → failed 终态（提示并结束待确认）；
+   *   · 台账记录不存在或长期 pending 超过保留窗口 → expired 终态（不再长期滞留 pending）。
+   * 不再靠本地 revision 前进或 phase 猜测。
+   */
+  const OPERATION_LEDGER_TTL_MS=5*60*1000;
+  function confirmedOperationPatch(next, env) {
+    const pending=liveState.value.pendingOperation;
+    if(!pending||pending.status!=='pending'||!pending.id) return null;
+    const entry=findOperationEntry(env?.value,pending.id);
+    const startedAt=Number(pending.at);
+    const aged=Number.isFinite(startedAt)&&startedAt>0&&(Date.now()-startedAt)>OPERATION_LEDGER_TTL_MS;
+    const expiredPatch=()=>({pendingOperation:{...pending,status:'expired',expiredAt:Date.now(),expiredBy:'operation-ledger'}});
+    if(!entry){
+      // 台账已查不到该操作（重启丢失/被历史窗口淘汰）：超过窗口后结束 pending。
+      return aged?expiredPatch():null;
+    }
+    const actionMismatch=Boolean(entry.action&&pending.action&&entry.action!==pending.action);
+    const taskMismatch=Boolean(entry.taskId&&pending.taskId&&entry.taskId!==pending.taskId);
+    if(actionMismatch||taskMismatch){
+      // P2-4：台账记录与本轮请求不一致是确定性冲突，立即落 mismatch 终态，
+      // 不再 return null 让待确认永久滞留；任务列表由 refreshLive 照常恢复。
+      return {pendingOperation:{...pending,status:'mismatch',mismatchAt:Date.now(),mismatchBy:'operation-ledger',mismatchField:actionMismatch&&taskMismatch?'action+taskId':(actionMismatch?'action':'taskId'),ledgerAction:entry.action??null,ledgerTaskId:entry.taskId??null}};
+    }
+    if(entry.status==='failed'){
+      return {pendingOperation:{...pending,status:'failed',failedAt:Date.now(),error:entry.error||null,failedBy:'operation-ledger'}};
+    }
+    if(entry.status!=='done') return aged?expiredPatch():null;
+    const nextId=next&&(next.taskId||next.id);
+    if(!next||!nextId||nextId!==pending.taskId) return aged?expiredPatch():null;
+    const taskRev=Number(next.revision);
+    const ledgerRev=Number(entry.resultRevision);
+    const baseRev=Number(pending.revision);
+    if(!Number.isFinite(taskRev)||!Number.isFinite(ledgerRev)) return aged?expiredPatch():null;
+    // 任务快照必须已到达服务端台账记录的结果 revision，不能是任意并发推进。
+    if(taskRev<ledgerRev) return aged?expiredPatch():null;
+    if(pending.action==='mentor_task_clear'){
+      if(next.phase!=='archived') return aged?expiredPatch():null;
+    } else if(pending.action==='mentor_task_restore'){
+      if(next.phase==='archived') return aged?expiredPatch():null;
+      if(!Number.isFinite(baseRev)||taskRev<=baseRev) return aged?expiredPatch():null;
+    } else if(Number.isFinite(baseRev)&&taskRev<baseRev){
+      return aged?expiredPatch():null;
+    }
+    return {pendingOperation:{...pending,status:'confirmed',confirmedAt:Date.now(),confirmedRevision:taskRev,confirmedBy:'operation-ledger'}};
+  }
+  function pendingOperationText(v) {
+    const p=v&&v.pendingOperation;
+    if(!p)return '';
+    const id=p.id?'（操作 ID '+p.id+'）':'';
+    if(p.status==='confirmed')return '操作已确认完成'+id;
+    if(p.status==='failed')return '操作执行失败'+id+(p.error?'：'+p.error:'')+'；已恢复任务列表，请核对后重试';
+    if(p.status==='missing')return '目标任务已不存在或已切换'+id+'；已恢复任务列表，请重新选择任务';
+    if(p.status==='mismatch')return '操作台账记录与本次请求不一致'+id+'；已恢复任务列表，请核对后重新操作';
+    if(p.status==='expired')return '操作台账已过期，无法确认结果'+id+'；已恢复任务列表，请核对后重新操作';
+    return '操作结果待确认'+id+'：请求超时，后台可能仍在执行，请刷新核对';
+  }
   function refreshLive() {
     if(!liveState.ctx||liveState.stopped) return Promise.resolve();
     if(liveState.pending) return liveState.pending;
     const epoch=liveState.epoch;
-    liveState.pending=fetchState(liveState.ctx,liveState.taskId?{taskId:liveState.taskId}:{}).then(env=>{
+    const pending=liveState.value.pendingOperation;
+    const selection={};
+    if(liveState.taskId) selection.taskId=liveState.taskId;
+    if(pending&&pending.status==='pending'){
+      // 超时后按 operationId 查询台账；clear 后任务已归档时仍需显式 taskId 取回任务快照。
+      if(pending.taskId&&!selection.taskId) selection.taskId=pending.taskId;
+      if(pending.id) selection.operationId=pending.id;
+    }
+    liveState.pending=fetchState(liveState.ctx,selection).then(env=>{
       if(liveState.stopped||epoch!==liveState.epoch) return;
-      if(!env?.ok) { publishLive({loaded:true,error:env?.error?.message||'暂时无法更新任务，正在重连'}); return; }
+      if(!env?.ok) {
+        // 明确「任务不存在」：之前手动选的 A 已被同会话的 B 替换时，
+        // 不能一直轮询旧 ID；清掉失效选项并立刻重取当前会话任务列表。
+        // P2-4：即使没有手动选择、只是 pending.taskId 在临时占位，也要进入清理，
+        // 并把待确认操作落 missing 终态，避免下一轮又把旧 taskId 补回来。
+        // 普通网络错误仍保留旧任务与旧选择，走既有重试。
+        if(isTaskNotFoundError(env)) {
+          const pendingNow=liveState.value.pendingOperation;
+          const staleIds=new Set();
+          if(liveState.taskId) staleIds.add(liveState.taskId);
+          if(pendingNow&&pendingNow.status==='pending'&&pendingNow.taskId) staleIds.add(pendingNow.taskId);
+          if(staleIds.size>0) {
+            liveState.taskId=null;
+            liveState.epoch++;
+            const tasks=(liveState.value.tasks||[]).filter(t=>t&&!staleIds.has(t.taskId));
+            const missingPatch=pendingNow&&pendingNow.status==='pending'&&pendingNow.taskId&&staleIds.has(pendingNow.taskId)
+              ? {pendingOperation:{...pendingNow,status:'missing',missingAt:Date.now(),missingTaskId:pendingNow.taskId,missingBy:'task-not-found'}}
+              : {};
+            publishLive({task:null,tasks,loaded:true,error:null,...missingPatch});
+            return;
+          }
+        }
+        publishLive({loaded:true,error:env?.error?.message||'暂时无法更新任务，正在重连'}); return;
+      }
       const next=env.value?.task??null,old=liveState.value.task;
       if(old&&next&&(old.taskId||old.id)===(next.taskId||next.id)&&Number(next.revision)<Number(old.revision))return;
       const serverUndo=env.value?.recentUndoArchive&&env.value.recentUndoArchive.until>Date.now()?env.value.recentUndoArchive:null;
       const keptUndo=liveState.value.undoArchive&&liveState.value.undoArchive.until>Date.now()?liveState.value.undoArchive:null;
-      publishLive({task:next,tasks:env.value?.tasks||next?.tasks||[],loaded:true,error:null,updatedAt:Date.now(),undoArchive:serverUndo||keptUndo});
+      const pendingPatch=confirmedOperationPatch(next,env);
+      const patch={task:next,tasks:env.value?.tasks||next?.tasks||[],loaded:true,error:null,updatedAt:Date.now(),undoArchive:serverUndo||keptUndo,...(pendingPatch||{})};
+      // clear 确认后按既有行为隐藏归档任务，不因显式 taskId 查询把已归档任务重新挂回面板。
+      // P2-4：只有 confirmed 终态才隐藏；failed/expired 时任务列表照常恢复展示。
+      if(pendingPatch&&pendingPatch.pendingOperation.status==='confirmed'&&pendingPatch.pendingOperation.action==='mentor_task_clear'&&next&&next.phase==='archived') patch.task=null;
+      publishLive(patch);
     }).catch(err=>{if(epoch===liveState.epoch)publishLive({error:String(err?.message||err)});}).finally(()=>{
       liveState.pending=null;
       if(!liveState.stopped&&epoch!==liveState.epoch)refreshLive();else scheduleLive();
@@ -147,7 +262,7 @@
   }
   function selectTask(taskId) {
     liveState.taskId=taskId||null;liveState.epoch++;
-    publishLive({task:null,loaded:false,error:null,controlError:null,controlErrorAt:0,staleNotice:false});refreshLive();
+    publishLive({task:null,loaded:false,error:null,controlError:null,controlErrorAt:0,staleNotice:false,pendingOperation:null});refreshLive();
   }
   const STALE_CODES = new Set(['E_STALE_REVISION', 'E_STALE_TASK']);
   const STALE_TEXT = '状态已更新，请核对后再次操作';
@@ -163,7 +278,11 @@
     liveState.epoch++;publishLive({busy:true,action,controlError:null,controlErrorCode:null,controlErrorAt:0,staleNotice:false});
     try {
       const result=await callCommand(liveState.ctx,action,{...params,taskId:targetTaskId,revision:targetRevision});
-      if(!result?.ok){
+      if(result?.pending===true||result?.error?.code==='E_COMMAND_TIMEOUT'){
+        // 超时不等于失败：记录操作 ID，后续状态刷新按 revision/phase 确认实际结果。
+        publishLive({pendingOperation:{id:result.operationId||result?.error?.operationId||null,action,taskId:targetTaskId,revision:targetRevision,at:Date.now(),status:'pending'},controlError:null,controlErrorCode:null,controlErrorAt:0});
+      }
+      else if(!result?.ok){
         const code=result?.error?.code||null;
         if(!opts.inline){
           if(STALE_CODES.has(code))publishLive({staleNotice:true});
@@ -190,7 +309,7 @@
   }
   const STATUS_TEXT={planning:'规划中',active:'执行中',reviewing:'待审查','awaiting-approval':'等待批准',paused:'已暂停',completed:'已完成',archived:'已归档',running:'运行中',streaming:'正在回复',executing:'执行工具',queued:'排队中',pending:'待开始',provisional:'待定审阅',reported:'待审查',accepted:'已通过',done:'已结束',failed:'失败',error:'错误',stopped:'已停止',cancelled:'已取消',escalated:'已升档复审',settled:'已结束',dispatched:'已派发',idle:'待命',rework:'待返工',rejected:'需修订',pass:'通过',revise:'需修订',open:'待处理',responded:'待复核',closed:'已关闭','needs-user':'需补充信息',blocked:'受阻',unavailable:'会话不可用','awaiting-integration':'待核对'};
   const h=React.createElement;
-  const useIsoLayoutEffect=React.useLayoutEffect||React.useEffect;
+  const useIsoLayoutEffect = (fn, deps) => (typeof React.useLayoutEffect === 'function' ? React.useLayoutEffect(fn, deps) : React.useEffect(fn, deps));
   function labelStatus(v){return (typeof v==='string'&&Object.prototype.hasOwnProperty.call(STATUS_TEXT,v))?STATUS_TEXT[v]:(typeof v==='string'&&v?v:'未报告状态');}
   function clockText(at, withSec = false){if(!at)return'';const d=new Date(at);return Number.isNaN(d.getTime())?'':d.toLocaleTimeString([],withSec?{hour:'2-digit',minute:'2-digit',second:'2-digit'}:{hour:'2-digit',minute:'2-digit'});}
   function empty(text){return h('p',{className:'mt-work-empty'},text);}
@@ -283,9 +402,9 @@
     return h('div',{className:'mt-work-records'},ps.map((p,i)=>{
       const live=Boolean(p.streaming||RUNNING_STATUSES.has(p.status));
       const key=p.id||p.sessionId||String(i);
-      return h('article',{className:'mt-work-agent mt-record',key},
+      return h('article',{className:'mt-work-agent mt-record','data-role':p.role,key},
         h('div',{className:'mt-record-head'},
-          h('span',{className:'mt-work-avatar','aria-hidden':true},p.role==='reviewer'?'审':p.role==='worker'?'工':'主'),
+          h('span',{className:'mt-work-avatar','aria-hidden':true},panelIcon(p.role==='reviewer'?'reviews':p.role==='worker'?'agents':'branch',17)),
           h('span',{className:'mt-record-title'},p.name||({main:'主智能体',worker:'执行助手',reviewer:'独立审查'}[p.role])||'智能体'),
           p.stageId?h('span',{className:'mt-tag'},p.stageId):null,
           p.worktree?.branch?h('span',{className:'mt-tag',title:'Worktree 分支：'+p.worktree.branch+(p.worktree.preservedPath?' · 保留目录：'+p.worktree.preservedPath:'')},'wt:'+({active:'隔离中',captured:'待合并',merged:'已合并','no-changes':'无改动',conflict:'合并冲突','head-drifted':'HEAD漂移','skipped-after-conflict':'冲突暂停','aborted-task-inactive':'任务已停',preserved:'成果已保留'}[p.worktree.status]||p.worktree.status||'active')):null,
@@ -483,7 +602,7 @@
             isOpen&&writable&&!editing?h('button',{type:'button',id:'mt-close-'+f.id,className:'mt-inline-action',
               disabled:busy||Boolean(pending)||Boolean(closingId),'aria-label':'人工关闭问题 '+f.id,
               onClick:()=>setClosingId?.(f.id)},'关闭'):null),
-          h('p',{className:'mt-record-body'},textValue(f.text||f.finding)||''),
+          h('p',{className:'mt-record-body'},textValue(f.text||f.finding||f)),
           !isOpen&&f.closeReason?h('p',{className:'mt-record-sub'},'关闭理由：'+f.closeReason):null,
           editing?h('div',{className:'mt-close-editor',role:'group','aria-label':'人工关闭问题'},
             h('textarea',{rows:2,maxLength:500,value:draft,disabled:mine,autoFocus:true,
@@ -588,8 +707,22 @@
     return h('div', {className:'mt-proof-chip', key}, '已记录验收依据');
   }
 
-  function OverviewContent({task, busy, onSwitchTab, focus = mentorFocus(task)}) {
-    const [stageView, setStageView] = React.useState('mindmap');
+  function OverviewContent({task, busy, onSwitchTab, footerAction}) {
+    const [viewChoice, setStageView] = React.useState(null);
+    const [narrow, setNarrow] = React.useState(false);
+    const overview = React.useRef(null);
+    useIsoLayoutEffect(() => {
+      const el = overview.current;
+      if (!el || typeof ResizeObserver !== 'function') return;
+      const measure = () => {
+        if (el.clientWidth) setNarrow(el.clientWidth < 480);
+      };
+      measure();
+      const observer = new ResizeObserver(measure);
+      observer.observe(el);
+      return () => observer.disconnect();
+    }, []);
+    const stageView = viewChoice || (narrow ? 'list' : 'mindmap');
     const [copyState, setCopyState] = React.useState('idle');
     const [lessonPending, setLessonPending] = React.useState(null);
     const [rollbackPreview, setRollbackPreview] = React.useState(null);
@@ -605,12 +738,11 @@
     }, []);
     React.useEffect(() => { setRollbackPreview(null); setReceiptPreview(null); setExportNotice(''); }, [taskIdKey]);
     const stages = (task.stages || []).filter(Boolean);
-    const runs = (task.nodeRuns || []).filter(Boolean);
+    const runs = currentStageRuns(task);
     const progress = task.progress;
     const stepById = new Map((progress?.steps || []).filter(Boolean).map(s => [s.id, s]));
-    const accepted = runs.filter(r => r.status === 'accepted').length;
-    const running = runs.filter(r => ['running', 'in_progress'].includes(r.status)).length;
-    const p = task.parallelism;
+    const running = stages.filter(stage =>
+      ['running', 'in_progress', 'executing'].includes(visibleStageStatus(task, runs.get(stage.id)))).length;
     const taskId = task.taskId || task.id || '';
     const takeoverCmd = taskId ? '/mentor takeover ' + taskId : '';
     const showHandoff = Boolean(taskId && stages.length > 0 && !['archived', 'completed'].includes(task.phase));
@@ -734,13 +866,14 @@
           return { stageId: st ? st.id : '__completion__', id: c.id, title: c.text || c.id, proofs: [], expected: null };
         });
     const provenCount = claims.filter(c => c.proofs && c.proofs.length > 0).length;
-    const stageIconChar = tone => tone === 'ok' ? '✓' : tone === 'warn' ? '!' : tone === 'live' ? '●' : '○';
+    const stageIconChar = tone => tone === 'ok' ? panelIcon('check',14) : tone === 'warn' ? '!' : null;
     const stageSub = (stage, run, status, tone) => {
       const pre = run?.lastPrecheck || task.lastPrechecks?.[stage.id];
       if (pre && pre.ok === false) return '前置硬检查未通过（' + pre.failed + '/' + pre.total + ' 失败）';
       const step = stepById.get(stage.id);
       if (step?.recheck) return step.recheck.reason + ' · 复核 ' + (step.recheck.criterionIds || []).join('、');
       if (tone === 'ok') return '';
+      if (status === 'paused' || status === 'stopped') return labelStatus(status);
       if (step?.detail) return step.detail;
       if (status !== 'pending') return labelStatus(status);
       return stage.dependsOn?.length ? '等待 ' + stage.dependsOn.join('、') : '';
@@ -750,7 +883,6 @@
     const v21 = task.v21 || null;
     const v21RiskLabel = v21?.riskTier === 'ship' ? 'Ship 极速' : v21?.riskTier === 'show' ? 'Show 异步' : v21?.riskTier === 'ask' ? 'Ask 严审' : null;
     const v21Metrics = v21?.metrics || null;
-    const activeProfile = v21?.efficiencyProfile || (task.rigor?.tier === 'strict' ? 'strict' : task.rigor?.tier === 'express' ? 'turbo' : 'balanced');
     const v21Chips = v21 ? [
       v21RiskLabel ? ('轨道 ' + v21RiskLabel) : null,
       v21Metrics?.reviewsTotal > 0 ? ('1-Turn ' + v21Metrics.inlineHitRatePct + '%') : null,
@@ -770,36 +902,19 @@
     const MAX_V21_CHIPS = 4;
     const visibleV21Chips = v21Chips.slice(0, MAX_V21_CHIPS);
     const hiddenV21Count = Math.max(0, v21Chips.length - visibleV21Chips.length);
-    const canSwitchProfile = Boolean(taskId && !['archived', 'completed'].includes(task.phase));
+    const [showMetrics, setShowMetrics] = React.useState(false);
     const humanInbox = computeHumanAttentionInbox(task);
+    const attention = humanInbox.items.filter(item =>
+      !(['paused','approval','disabled'].includes(item.kind) && item.action === footerAction));
 
-    return h('div', null,
-      h(FocusLead, {focus}),
-      humanInbox.needsHuman
-        ? h('div', {className:'mt-callout', 'data-human-inbox':String(humanInbox.count), role:'status', style:{margin:'0 0 8px'}},
+    return h('div', {className:'mt-overview', ref:overview},
+      attention.length > 0
+        ? h('div', {className:'mt-callout', 'data-human-inbox':String(attention.length), role:'status', style:{margin:'0 0 8px'}},
             h('div', {className:'mt-callout-row'},
-              h('span', {className:'mt-callout-text'}, '待人工拍板（' + humanInbox.count + '）：' + humanInbox.items.map(x => x.label).join('；')),
+              h('span', {className:'mt-callout-text'}, '需要你确认（' + attention.length + '）：' + attention.map(x => x.label).join('；')),
               h('span', {className:'mt-callout-actions'},
-                humanInbox.items.filter(x => x.action).slice(0, 2).map(x =>
+                attention.filter(x => x.action && x.action !== footerAction).slice(0, 2).map(x =>
                   h('button', {key:x.kind, type:'button', className:'mt-btn-link', disabled:busy, onClick:()=>runControl(x.action)}, x.actionLabel || x.label)))))
-        : null,
-      (v21Chips.length || canSwitchProfile)
-        ? h('div', {className:'mt-v21-strip', 'data-v21-strip':'1', style:{display:'flex',flexWrap:'wrap',alignItems:'center',justifyContent:'space-between',gap:'6px',margin:'0 0 8px',fontSize:'11px',color:'var(--mt-ink2)'}},
-            h('div', {style:{display:'flex',flexWrap:'wrap',gap:'6px'}, title:v21Chips.join(' · ')},
-              visibleV21Chips.map((chip, idx) => h('span', {key:idx, className:'mt-chip'}, chip)),
-              hiddenV21Count > 0
-                ? h('span', {className:'mt-chip', 'data-v21-overflow':String(hiddenV21Count), title:v21Chips.slice(MAX_V21_CHIPS).join(' · ')}, '+' + hiddenV21Count)
-                : null),
-            canSwitchProfile
-              ? h('div', {className:'mt-v21-profile-switch', 'data-v21-profile':activeProfile, style:{display:'inline-flex',gap:'4px'}},
-                  [['balanced','平衡'],['turbo','极速'],['strict','严格']].map(([key, label]) =>
-                    h('button', {
-                      key, type:'button', disabled:busy,
-                      className:'mt-btn-link' + (activeProfile === key ? ' mt-v21-profile-active' : ''),
-                      style:{fontSize:'11px',fontWeight:activeProfile === key ? '600' : '400',opacity:activeProfile === key ? 1 : 0.72},
-                      onClick:()=>runControl('mentor_profile_set', {profile:key}),
-                    }, label)))
-              : null)
         : null,
       hasAlerts
         ? h('div', {className:'mt-alerts'},
@@ -812,7 +927,7 @@
                         ? h('button', {type:'button', className:'mt-btn-link', disabled:busy||rollbackBusy, onClick:()=>previewRollback(checkpoints[breaker.stageId] ? breaker.stageId : '__task__')}, rollbackBusy?'预览中…':(checkpoints[breaker.stageId] ? '从上一快照重来' : '回滚到任务基线'))
                         : null,
                       onSwitchTab ? h('button', {type:'button', className:'mt-btn-link', disabled:busy, onClick:()=>onSwitchTab('issues')}, '查看问题') : null,
-                      h('button', {type:'button', className:'mt-btn-link', disabled:busy, onClick:()=>runControl('mentor_task_resume')}, '恢复继续'))),
+                      footerAction === 'mentor_task_resume' ? null : h('button', {type:'button', className:'mt-btn-link', disabled:busy, onClick:()=>runControl('mentor_task_resume')}, '恢复继续'))),
                   (breaker.recentFindings || []).slice(0, 3).map((f, i) =>
                     h('p', {key:f.id || i, className:'mt-record-sub', style:{margin:0}}, '· ' + textValue(f))))
               : null,
@@ -875,25 +990,21 @@
                   h('button', {type:'button', className:'mt-btn-text', onClick:()=>setRollbackPreview(null)}, '取消'))));
           })()
         : null,
-      h('details', {className:'mt-focus-disclosure', key:taskId},
-        h('summary', null, '执行详情'),
       stages.length
         ? h(React.Fragment, null,
             h('div', {className:'mt-sec-head'},
               h('span', {className:'mt-sec-title'},
-                stageView === 'mindmap' ? '任务导图' : '执行阶段',
-                h('span', {className:'mt-pill mt-num'}, accepted + '/' + stages.length + (running > 0 && p?.limit ? ' · 并行 ' + running + '/' + p.limit : '')),
-                rigorLabel
-                  ? h('span', {className:'mt-pill', 'data-rigor':rigorInfo.tier, title:(rigorInfo.reasons || []).join('；')}, '严格度：' + rigorLabel)
-                  : null),
+                '执行阶段',
+                running > 0 ? h('span', {className:'mt-sec-meta mt-num',title:task.parallelism?.limit ? '并行上限 ' + task.parallelism.limit : undefined},
+                  running > 1 ? running + ' 项并行' : '1 项进行中') : null),
               h('div', {className:'mt-seg-mini', role:'group', 'aria-label':'阶段展示方式'},
-                h('button', {type:'button', className:stageView==='mindmap'?'selected':'', 'aria-pressed':stageView==='mindmap', onClick:()=>setStageView('mindmap')}, '导图'),
-                h('button', {type:'button', className:stageView==='list'?'selected':'', 'aria-pressed':stageView==='list', onClick:()=>setStageView('list')}, '列表'))),
+                h('button', {type:'button', className:stageView==='mindmap'?'selected':'', 'aria-pressed':stageView==='mindmap', onClick:()=>setStageView('mindmap'),title:'导图','aria-label':'导图'}, panelIcon('map',16)),
+                h('button', {type:'button', className:stageView==='list'?'selected':'', 'aria-pressed':stageView==='list', onClick:()=>setStageView('list'),title:'列表','aria-label':'列表'}, panelIcon('list',16)))),
             stageView === 'mindmap'
-              ? h(MindMapView, {task, claims, checkpoints, busy, rollbackBusy, onPreviewRollback:previewRollback})
+              ? h(MindMapView, {task, claims, checkpoints, busy, rollbackBusy, footerAction, onPreviewRollback:previewRollback})
               : h('ul', {className:'mt-stage-list'}, stages.map(stage => {
-                  const run = runs.find(r => r.stageId === stage.id);
-                  const status = run?.status || 'pending';
+                  const run = runs.get(stage.id);
+                  const status = visibleStageStatus(task, run);
                   const tone = dagNodeTone(status);
                   const sub = stageSub(stage, run, status, tone);
                   return h('li', {className:'mt-stage-row', key:stage.id, 'data-tone':tone, 'data-status':status},
@@ -907,6 +1018,17 @@
                       sub ? h('div', {className:'mt-stage-sub'}, sub) : null));
                 })))
         : empty('正在整理计划与依赖，就绪后将显示执行阶段。'),
+      h('details', {className:'mt-focus-disclosure mt-fold', key:taskId},
+        h('summary', null, panelIcon('reviews',16), '执行详情',
+          claims.length ? h('span', {className:'mt-sec-meta mt-num'}, '证据 ' + provenCount + ' / ' + claims.length) : null),
+      v21Chips.length || rigorLabel
+        ? h('div', {className:'mt-v21-strip', 'data-v21-strip':'1'},
+            rigorLabel ? h('span', {className:'mt-chip', 'data-rigor':rigorInfo.tier, title:(rigorInfo.reasons || []).join('；')}, '严格度：' + rigorLabel) : null,
+            (showMetrics ? v21Chips : visibleV21Chips).map((chip, idx) => h('span', {key:idx, className:'mt-chip'}, chip)),
+            hiddenV21Count > 0 ? h('button', {type:'button', className:'mt-chip', 'data-v21-overflow':hiddenV21Count,
+              'aria-expanded':showMetrics, title:v21Chips.slice(MAX_V21_CHIPS).join(' · '), onClick:()=>setShowMetrics(v=>!v)},
+              showMetrics ? '收起指标' : '+' + hiddenV21Count) : null)
+        : null,
       claims.length
         ? h('details', {className:'mt-fold'},
             h('summary', null,

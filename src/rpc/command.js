@@ -1,4 +1,5 @@
-import { HANDLERS } from "../tools/handlers.js";
+import { HANDLERS, finishOperation, markOperationStart } from "../tools/handlers.js";
+import { ERR } from "../errors.js";
 
 export const COMMAND_ACTIONS = Object.freeze([
   "mentor_task_approve",
@@ -36,6 +37,7 @@ export async function dispatchCommand(store, payload, dispatch) {
   const action = payload?.action;
   const params = payload?.params ?? {};
   const task = store.get();
+  const operationId = typeof params.operationId === "string" && params.operationId ? params.operationId : null;
 
   if (!COMMAND_ACTIONS.includes(action)) {
     return fail("E_UNKNOWN_ACTION", "不支持的面板操作", {
@@ -57,14 +59,74 @@ export async function dispatchCommand(store, payload, dispatch) {
     });
   }
 
+  // P1-3：选取 store 时不登记；只有任务/版本校验通过后才 markOperationStart。
+  // 版本过期直接返回的请求不会在台账里留下 pending 记录，后续无关写入也就无从误确认。
+  if (operationId) {
+    try {
+      markOperationStart(store, { operationId, action, taskId: task.id });
+    } catch {}
+  }
+
+  let result;
   try {
-    const result = await (dispatch
+    result = await (dispatch
       ? dispatch(action, params)
       : HANDLERS[action]?.(store, params));
-    return result?.ok
+  } catch (err) {
+    result = {
+      ok: false,
+      code: err?.code ?? "E_CONTROL_FAILED",
+      message: String(err?.message ?? err),
+      details: err?.details,
+    };
+  }
+
+  // P1-3：完成结算必须晚于任务状态持久化；提供 flush 的 store 先等写盘。
+  let persistError = null;
+  if (operationId) {
+    try {
+      if (typeof store?.flushStrict === "function") await store.flushStrict();
+      else if (typeof store?.flush === "function") await store.flush();
+    } catch (err) {
+      persistError = String(err?.message ?? err);
+    }
+  }
+
+  // P1-3：持久化失败时 RPC 必须返回失败，不能把原成功结果透给调用方；
+  // R3D P2：错误码改由集中目录 ERR.PERSIST_FAILED（E_PERSIST_FAILED）提供，并与台账 failed 记录保持一致。
+  let envelope;
+  if (persistError) {
+    envelope = fail(ERR.PERSIST_FAILED, "状态持久化失败，操作结果未写入磁盘", {
+      operationId,
+      action,
+      cause: persistError,
+      ...(result?.ok === true ? {} : { causeCode: result?.code ?? "E_CONTROL_FAILED" }),
+      ...(result?.details === undefined ? {} : { causeDetails: result.details }),
+    });
+  } else {
+    envelope = result?.ok
       ? { ok: true, value: result.value }
       : fail(result?.code ?? "E_CONTROL_FAILED", result?.message ?? "操作失败", result?.details);
-  } catch (err) {
-    return fail(err?.code ?? "E_CONTROL_FAILED", String(err?.message ?? err), err?.details);
   }
+
+  // P1-3：按 operationId 独立结算（同 store 可并发多个 operationId）。
+  // 只有该命令完整返回且持久化完成后才写 done；否则写 failed。
+  if (operationId) {
+    try {
+      const current = store?.get?.();
+      const rev = Number.isInteger(current?.revision)
+        ? current.revision
+        : (Number.isInteger(result?.value?.revision) ? result.value.revision : null);
+      const ok = result?.ok === true && !persistError;
+      finishOperation(store, {
+        operationId,
+        action,
+        taskId: params.taskId ?? current?.id ?? null,
+        status: ok ? "done" : "failed",
+        resultRevision: rev,
+        error: ok ? null : (persistError ? `状态持久化失败：${persistError}` : (result?.message ?? "操作失败")),
+      });
+    } catch {}
+  }
+  return envelope;
 }

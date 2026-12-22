@@ -8,7 +8,7 @@ import path from "node:path";
 
 import { parseMentorCommand, helpText, formatStatus } from "../commands/channel.js";
 import { isSensitivePath } from "../review/evidence-reader.js";
-import { detectSuggestedPrechecks } from "../runtime/prechecks.js";
+import { detectSuggestedPrechecks, resolveNodeExecutable } from "../runtime/prechecks.js";
 import { getVerifyCacheStats } from "../runtime/verify-cache.js";
 import { computeStageDiffAudit } from "../runtime/workspace-diff.js";
 import { readTrustBattery } from "../runtime/trust-battery.js";
@@ -20,7 +20,6 @@ import {
 import { analyzePlanAmbiguity, formatClarificationMarkdown } from "../plan/ambiguity-gate.js";
 import { attributeStageFailure } from "../runtime/verification-intel.js";
 import { cancelMentorRuntime } from "./worker-runtime.js";
-import { recoverInterrupted } from "./action-guidance.js";
 
 /** 把命令通道的返回收敛成宿主命令 handler 的形状 */
 export function commandReply(out) {
@@ -70,7 +69,7 @@ export function validateCliTestSpec(file, args) {
       return { ok: false, error: `安全拦截：测试参数禁止内联代码执行或加载器标志（${arg}）` };
     }
   }
-  return { ok: true, spec: { file: bin === "node" ? process.execPath : bin, args: cleanArgs } };
+  return { ok: true, spec: { file: bin === "node" ? resolveNodeExecutable().bin : bin, args: cleanArgs } };
 }
 
 async function readSafeCliJsonFile(rawPathStr, rootDir, extraAllowedDir = null, { maxBytes = MAX_CLI_IMPORT_BYTES } = {}) {
@@ -346,13 +345,52 @@ export function createSlashCommandHandler({ store, ctx, cfg, VERSION, runAction 
             force,
             replaceActive,
             archiveExisting: (st) => store.archiveBeforeReplace?.(st),
+            // 只取消旧运行；中断状态由导入后的任务（rework/清空 reviewJobs）承接，
+            // 不再在提交前改写旧任务，避免写盘失败时留下“已取消但无法恢复”的中间态。
+            // 02/03：显式回传每个执行者的取消结果（含 no-runtime / failed），绝不返回 undefined 冒充成功。
             cancelExistingRuntime: async (st, tid, reason) => {
-              await cancelMentorRuntime(st, tid, reason);
-              recoverInterrupted(st, "任务已被护照导入替换");
+              try {
+                const result = await cancelMentorRuntime(st, tid, reason);
+                if (result && typeof result === "object") return result;
+                return { ok: false, error: "cancel-runtime-returned-no-result", noRuntime: false, cancelled: 0 };
+              } catch (error) {
+                return { ok: false, error: String(error?.message ?? error), noRuntime: false, cancelled: 0 };
+              }
             },
+            // 01：会话注册表内保证唯一归属——另一会话仍持有同 ID 任务时默认拒绝复制，
+            // 显式 --replace 才由导入按「接班」流程停运行、归档副本并释放旧归属。
+            findOtherOwners: (taskId, targetStore) => store.otherOwners?.(taskId, targetStore) ?? [],
+            // P1-2：归档/释放都把源版本元数据（任务ID+会话+代数+内容摘要）原样传给注册表；
+            // 缺失字段时用 owner 摘要兜底，仍缺 stateDigest 则 releaseOwner 会 fail-closed 拒绝释放。
+            archiveOtherOwner: (owner, meta = {}) => store.archiveOwner?.(owner?.store ?? owner, {
+              ...meta,
+              taskId: meta.taskId ?? owner?.taskId ?? null,
+              sessionId: meta.sessionId ?? owner?.sessionId ?? null,
+              generation: meta.generation ?? owner?.ownershipGeneration ?? null,
+              ...(meta.stateDigest ? {} : (owner?.stateDigest ? { stateDigest: owner.stateDigest } : {})),
+            }),
+            releaseOtherOwner: (owner, meta = {}) => store.releaseOwner?.(owner?.store ?? owner, {
+              ...meta,
+              taskId: meta.taskId ?? owner?.taskId ?? null,
+              sessionId: meta.sessionId ?? owner?.sessionId ?? null,
+              generation: meta.generation ?? owner?.ownershipGeneration ?? null,
+              ...(meta.stateDigest ? {} : (owner?.stateDigest ? { stateDigest: owner.stateDigest } : {})),
+            }),
+            // 01 并发补口：跨会话同 taskId 的 --replace 用注册表级互斥串行，避免旧归属释放前双通过。
+            withTaskLock: (taskId, fn) => store.withTaskLock?.(taskId, fn) ?? fn(),
           });
+          const impNotes = [
+            ...(imp.ok && imp.reopenedStages?.length ? [`因证据漂移重开阶段：${imp.reopenedStages.join("、")}`] : []),
+            ...(imp.ok && imp.interruptedStages?.length ? [`已将中断阶段转为返工：${imp.interruptedStages.join("、")}`] : []),
+            ...(imp.ok && imp.approvalRevoked ? ["目标项目要求人工批准，旧批准已作废，需重新批准计划"] : []),
+            ...(imp.ok && imp.completedReopenedForReview ? ["⚠ 护照 completed 缺少可独立核验的证据文件指纹，已重开为 active 供人工复核"] : []),
+            ...(imp.ok && !imp.verify?.evidenceBacked && !imp.completedReopenedForReview ? ["⚠ 该任务只能由工作区快照证明，无独立证据文件指纹，请人工复核"] : []),
+            ...(imp.ok && imp.ownershipTakeover?.from?.length
+              ? [`已从原持有会话（${imp.ownershipTakeover.from.map((o) => o.sessionId ?? o.taskId).join("、")}）接管唯一归属，旧副本已归档`]
+              : []),
+          ];
           return imp.ok
-            ? { kind: "success", text: `已安全导入任务护照 ${imp.taskId}（generation=${imp.ownershipGeneration}）${imp.reopenedStages.length ? `；因证据漂移重开阶段：${imp.reopenedStages.join("、")}` : ""}${imp.interruptedStages?.length ? `；已将中断阶段转为返工：${imp.interruptedStages.join("、")}` : ""}。`, data: imp }
+            ? { kind: "success", text: `已安全导入任务护照 ${imp.taskId}（generation=${imp.ownershipGeneration}）${impNotes.length ? `；${impNotes.join("；")}` : ""}。`, data: imp }
             : { kind: "error", text: imp.message || "导入护照失败", data: imp };
         } catch (err) {
           return { kind: "error", text: `读取任务护照失败：${String(err?.message ?? err)}` };

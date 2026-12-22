@@ -2,12 +2,12 @@
  * dsh-mentor 适配层：任务持久化 Store、lastReviewer 生命周期追踪与启动损坏隔离恢复。
  */
 
-import { mkdir, unlink } from "node:fs/promises";
+import { mkdir } from "node:fs/promises";
 import path from "node:path";
 
-import { createMemoryStore } from "../tools/handlers.js";
+import { createMemoryStore, taskRestoreDigest } from "../tools/handlers.js";
 import { ERR, MentorError } from "../errors.js";
-import { atomicWriteJson, readState, writeState, assertStateShape } from "../persist/store.js";
+import { atomicWriteJson, readState, removeStateIfOwned, writeState, assertStateShape } from "../persist/store.js";
 import { cancelMentorRuntime } from "./worker-runtime.js";
 
 export const STATE_FILE_NAME = "mentor-task.json";
@@ -93,25 +93,45 @@ export function createPersistentStore(stateDir, initial, startupError, initialDi
     clear: () => {
       mem.clear();
     },
-    restoreMemory: (prev) => {
+    /**
+     * 受控恢复入口（复核 08 + 10）：回滚一次失败的导入写入，而不是推进任务状态。
+     *  - 携带 phaseWriter 标记：跨 phase 回退（导入改了 phase 后保存失败）不再触发 E_PHASE_WRITE_BYPASS；
+     *  - expectedTxn/expectedDigest 校验（复核 10）：只有当前内存仍是该事务的写入结果时才恢复，
+     *    若期间已有别的操作基于临时任务写入，拒绝覆盖并返回 { restored:false, reason:"concurrent-write" }；
+     *  - 不重新落盘：磁盘仍是失败前的版本，恢复后内存与磁盘重新一致。
+     */
+    restoreMemory: (prev, meta = {}) => {
+      const expectedTxn = meta?.expectedTxn ?? null;
+      const expectedDigest = meta?.expectedDigest ?? null;
+      if (expectedTxn !== null || expectedDigest !== null) {
+        const current = mem.get();
+        const currentTxn = current && typeof current === "object" ? (current.passportImportTxn ?? null) : null;
+        const matchTxn = expectedTxn === null || currentTxn === expectedTxn;
+        const matchDigest = expectedDigest === null || !current || typeof current !== "object" ||
+          taskRestoreDigest(current) === expectedDigest;
+        if (!matchTxn || !matchDigest) {
+          return {
+            restored: false,
+            reason: current ? "concurrent-write" : "memory-empty",
+            currentTxn,
+            currentPhase: current?.phase ?? null,
+          };
+        }
+      }
       if (prev == null) mem.clear();
-      else mem.set(prev);
+      else mem.set(prev, { phaseWriter: true });
+      return { restored: true, phase: prev?.phase ?? null };
     },
     removePersisted: async () => {
-      mem.clear();
-      chain = chain.then(() =>
-        unlink(file).then(
-          () => { knownDiskSha256 = null; },
-          (err) => {
-            if (err?.code === "ENOENT") {
-              knownDiskSha256 = null;
-              return;
-            }
-            process.stderr.write(`[dsh-mentor] 清理源会话状态文件失败: ${String(err?.message ?? err)}\n`);
-          },
-        ),
-      );
-      await chain;
+      const pending = mem.get();
+      const removal = chain.then(async () => {
+        if (lastWriteError) throw lastWriteError;
+        await removeStateIfOwned(file, knownDiskSha256);
+        knownDiskSha256 = null;
+        if (mem.get() === pending) mem.clear();
+      });
+      chain = removal.catch(() => {});
+      await removal;
     },
     flush: () => chain,
     flushStrict: async () => {
@@ -163,7 +183,19 @@ export function withReviewerTracking(store) {
       const result = store.set(merged, meta);
       if (previous && (!merged || merged.id !== previous.id || merged.enabled === false ||
           ["paused", "archived"].includes(merged.phase))) {
-        void cancelMentorRuntime(view, previous.id, "task-stopped");
+        // 复核 02：取消结果不再 void 丢弃 —— 失败要可见（无法确认停止时保留 owner 追踪）。
+        void cancelMentorRuntime(view, previous.id, "task-stopped").then(
+          (outcome) => {
+            if (outcome && outcome.ok === false) {
+              process.stderr.write(
+                `[dsh-mentor] task-stopped 取消失败（残留执行者 ${outcome.failed ?? "?"} 个）：${outcome.error ?? "unknown"}\n`,
+              );
+            }
+          },
+          (error) => {
+            process.stderr.write("[dsh-mentor] task-stopped 取消异常：" + String(error?.message ?? error) + "\n");
+          },
+        );
       }
       return result;
     },

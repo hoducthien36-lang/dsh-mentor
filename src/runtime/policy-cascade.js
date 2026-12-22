@@ -452,6 +452,9 @@ export async function loadRepoPolicy(workspaceRoot) {
       protectedPaths: Array.isArray(parsed.protectedPaths)
         ? parsed.protectedPaths.filter((s) => typeof s === "string" && s.trim()).slice(0, 64)
         : [],
+      ignorePaths: Array.isArray(parsed.ignorePaths)
+        ? parsed.ignorePaths.filter((s) => typeof s === "string" && s.trim()).slice(0, 64)
+        : [],
       requiredPrechecks: Array.isArray(parsed.requiredPrechecks)
         ? parsed.requiredPrechecks.slice(0, 8)
         : [],
@@ -483,6 +486,7 @@ export function mergeMonotonePolicy(base, next) {
     requireApproval: Boolean(base.requireApproval || next.requireApproval),
     blockedCommands: [...new Set([...(base.blockedCommands ?? []), ...(next.blockedCommands ?? [])])],
     protectedPaths: [...new Set([...(base.protectedPaths ?? []), ...(next.protectedPaths ?? [])])],
+    ignorePaths: Array.isArray(next.ignorePaths) && next.ignorePaths.length ? [...new Set(next.ignorePaths)] : [...(base.ignorePaths ?? [])],
     requiredPrechecks: [...(base.requiredPrechecks ?? []), ...(next.requiredPrechecks ?? [])].slice(0, 12),
     layerRules: [...(base.layerRules ?? []), ...(next.layerRules ?? [])].slice(0, 64),
     forbidCircularImports: Boolean(base.forbidCircularImports || next.forbidCircularImports),

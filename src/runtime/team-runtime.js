@@ -5,6 +5,11 @@ import { DEFAULT_MAX_PARALLEL } from "../tools/parallel.js";
 
 const activeTasks = new WeakMap();
 
+/** 当前仍在收尾的团队批次对应阶段：settle 尚未结束（上报/送审/验收调度都还没落定）。 */
+export function teamInFlightStages(store) {
+  return [...(activeTasks.get(store)?.values() ?? [])];
+}
+
 export function scheduleTeam(ctx, store, main, helpers) {
   const task = store.get();
   if (!task?.team?.enabled || task.enabled === false || !["active", "reviewing"].includes(task.phase) ||

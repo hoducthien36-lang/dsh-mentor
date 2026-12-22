@@ -15,7 +15,8 @@ import {
 } from "../runtime/prechecks.js";
 import { extractDiffHazards } from "../review/hazard-extractor.js";
 import { loadSuppressionMatcher } from "../runtime/lessons.js";
-import { computeStageDiffAudit } from "../runtime/workspace-diff.js";
+import { captureWorkspaceSnapshot, computeStageDiffAudit } from "../runtime/workspace-diff.js";
+import { computeSnapshotBoundFileDigests } from "../runtime/checkpoints.js";
 import { scanDiffForTampering } from "../runtime/tamper-scan.js";
 import { escalateRigorOnReport, classifyChangeRisk, RIGOR_TIERS, RISK_TIERS } from "../runtime/rigor.js";
 import { readTrustBattery, recordQualityOutcome, evaluateSpeculationGuard, checkCoalescedWatermark } from "../runtime/trust-battery.js";
@@ -25,12 +26,104 @@ import { PHASES } from "../state/machine.js";
 import { updateTeam } from "../runtime/team.js";
 import { evaluateArchitectureFitness } from "../runtime/policy-cascade.js";
 import { checkZeroDeltaSubmission, computeDiffFingerprint, inferBehavioralContractsAndMetamorphicHints } from "../runtime/verification-intel.js";
+import { pathsOverlap } from "../tools/parallel.js";
 
 const JS_TS_CODE_EXT_RE = /\.(?:[cm]?[jt]sx?)$/iu;
 const ANY_CODE_EXT_RE = /\.(?:[cm]?[jt]sx?|py|go|rs|java|kt|cs|rb|php|sh|bash|ps1|c|cc|cpp|h|hpp|sql)$/iu;
+// R3 P2-7：差异快照与受审文件摘要分两次读取，不一致即作废整份差异重采；连续不一致则 fail-closed。
+const MAX_STAGE_DIFF_SNAPSHOT_ATTEMPTS = 3;
 
 function relPathOf(entry) {
   return (typeof entry === "string" ? entry : entry?.path ?? "").replace(/\\/gu, "/");
+}
+
+function relPathKey(entry) {
+  const norm = relPathOf(entry).replace(/^\.\//u, "");
+  return process.platform === "win32" ? norm.toLowerCase() : norm;
+}
+
+/**
+ * v2.5.1 P2-6：收集其他阶段“已验证的助手回执”文件指纹。
+ * 只有回执记录且当前内容仍与指纹一致的文件才可归属给该阶段；未知改动不在此列，不会被忽略。
+ */
+function buildAttributionReceipts(task, currentStageId) {
+  const receipts = [];
+  for (const run of task?.nodeRuns ?? []) {
+    if (!run || !run.stageId || run.stageId === currentStageId) continue;
+    if (run.status === "pending") continue;
+    const report = run.reports?.at(-1);
+    if (!report || report.planVersion !== task.planVersion) continue;
+    // v2.5.1 P2-5：引用证据与实际写入归属分离——只有仍对应当前轮次（报告 attempt 与 run 当前 attempt 一致）的
+    // 报告回执才可作为归属凭据；被退回的旧报告只保留引用价值，不再排除他人的未声明/越界文件。
+    const runAttempt = Number.isInteger(run.attempt) ? run.attempt : 1;
+    const reportAttempt = Number.isInteger(report.attempt) ? report.attempt : 1;
+    if (reportAttempt !== runAttempt) continue;
+    const files = [];
+    const seen = new Set();
+    const add = (file, textSha256) => {
+      if (typeof file !== "string" || !file || typeof textSha256 !== "string" || !textSha256) return;
+      const key = relPathKey(file);
+      if (seen.has(key)) return;
+      seen.add(key);
+      files.push({ file, textSha256 });
+    };
+    for (const f of report.evidenceFiles ?? []) add(f?.file, f?.textSha256);
+    for (const binding of report.bindings ?? []) add(binding?.file?.file, binding?.file?.textSha256);
+    if (files.length) receipts.push({ stageId: run.stageId, attempt: runAttempt, planVersion: task.planVersion, files });
+  }
+  return receipts;
+}
+
+/** v2.5.1 P2-7：把阶段负责范围（writePaths）内的变更文件与 unified diff 单独取出。 */
+function scopedDiffInputs(diffRes, stageDef) {
+  const writePaths = (Array.isArray(stageDef?.writePaths) ? stageDef.writePaths : [])
+    .filter((p) => typeof p === "string" && p.trim());
+  const changedAll = diffRes?.allChangedFiles ?? diffRes?.audit?.changedFiles ?? [];
+  const unifiedDiff = typeof diffRes?.unifiedDiff === "string" ? diffRes.unifiedDiff : "";
+  if (!writePaths.length) return { changedFiles: changedAll, unifiedDiff };
+  const changedFiles = changedAll.filter((f) => writePaths.some((wp) => pathsOverlap(wp, relPathOf(f))));
+  const keys = new Set(changedFiles.map((f) => relPathKey(f)));
+  const scopedUnified = unifiedDiff
+    .split(/(?=^diff --git )/mu)
+    .filter((section) => {
+      const firstLine = section.split(/\r?\n/u, 1)[0] ?? "";
+      const m = firstLine.match(/^diff --git "?a\/(.+?)"? "?b\/(.+?)"?$/u);
+      if (!m) return false;
+      return keys.has(relPathKey(m[1])) || keys.has(relPathKey(m[2]));
+    })
+    .join("");
+  return { changedFiles, unifiedDiff: scopedUnified };
+}
+
+function computeScopedDiffFingerprint(diffRes, stageDef) {
+  if (!(stageDef?.writePaths?.length > 0)) return null;
+  const { changedFiles, unifiedDiff } = scopedDiffInputs(diffRes, stageDef);
+  return computeDiffFingerprint(unifiedDiff, changedFiles);
+}
+
+/**
+ * v2.5.1 P2-4：统一的阶段 Diff 审计条目构造器（主会话上报与助手自动上报共用）。
+ * diffFingerprint 与 scopeDiffFingerprint 成对生成，保证自动上报后原样返工也能被零增量检查拦截。
+ */
+export function buildStageAuditEntry({ hostDiffResult, stageDef = null, extra = null } = {}) {
+  if (!hostDiffResult?.ok) return null;
+  const changedAll = hostDiffResult.allChangedFiles ?? hostDiffResult.audit?.changedFiles ?? [];
+  const diffFingerprint = computeDiffFingerprint(hostDiffResult.unifiedDiff ?? "", changedAll);
+  const scopeDiffFingerprint = computeScopedDiffFingerprint(hostDiffResult, stageDef);
+  return {
+    ...(hostDiffResult.audit ?? {}),
+    diffFingerprint,
+    ...(scopeDiffFingerprint ? { scopeDiffFingerprint } : {}),
+    ...(extra && typeof extra === "object" ? extra : {}),
+    ...(hostDiffResult.reviewedFileDigests && typeof hostDiffResult.reviewedFileDigests === "object"
+      ? { reviewedFileDigests: hostDiffResult.reviewedFileDigests }
+      : {}),
+    // R3 P2-7：记录摘要绑定的快照身份，供终审核验摘要与差异快照同源（旧审计缺该字段按原样处理）。
+    ...(typeof hostDiffResult.reviewedDigestsSnapshotKey === "string" && hostDiffResult.reviewedDigestsSnapshotKey
+      ? { reviewedDigestsSnapshotKey: hostDiffResult.reviewedDigestsSnapshotKey }
+      : {}),
+    currentSnapshot: hostDiffResult.currentSnapshot,
+  };
 }
 
 /** 统一收集阶段全部显式前置检查（全局 stagePrechecks + 阶段 prechecks + 关联验收项 verifyCmd）。 */
@@ -68,21 +161,13 @@ export async function runStagePreGate({ store, task, args, human, cfg }) {
 
   // 1) 宿主计算真实工作区 Diff + 零增量/分层/循环依赖/防改测试静态扫描
   if (stageDef && planMatches && store.settings?.enableDiffAudit !== false && task.workspaceRoot) {
-    // v2.3 Bug 1 Fix: 主会话直跑（非并行 worker）未显式调用 mentor_node_start 时，
-    // 按序回退到最近一次已验收阶段的快照作为隐式 stage checkpoint，避免把前序阶段的改动重复归咎给当前阶段。
+    // 未显式开工时，只借用真实前置阶段的最新验收快照。
     let baseline = task.stageCheckpoints?.[args.stageId] ?? null;
     if (!baseline?.ok) {
-      const stages = Array.isArray(task.stages) ? task.stages : [];
-      const curIdx = stages.findIndex((s) => s && s.id === args.stageId);
-      const candidates = (curIdx > 0 ? stages.slice(0, curIdx).reverse() : stages.slice().reverse())
-        .filter((s) => s && s.id !== args.stageId);
-      for (const prevStage of candidates) {
-        const prevRun = (task.nodeRuns ?? []).find((n) => n && n.stageId === prevStage.id);
-        const prevSnap = task.lastDiffAudits?.[prevStage.id]?.currentSnapshot;
-        if (prevRun?.status === "accepted" && prevSnap?.ok) {
-          baseline = prevSnap;
-          break;
-        }
+      for (const id of stageDef.dependsOn ?? []) {
+        const snap = task.lastDiffAudits?.[id]?.currentSnapshot;
+        if (snap?.ok && (task.nodeRuns ?? []).some(r => r.stageId === id && r.status === "accepted") &&
+            (!baseline?.ok || snap.at > baseline.at)) baseline = snap;
       }
     }
     if (!baseline?.ok) {
@@ -90,25 +175,108 @@ export async function runStagePreGate({ store, task, args, human, cfg }) {
     }
     if (baseline?.ok) {
       try {
-        const diffRes = await computeStageDiffAudit({
+        const diffAuditArgs = {
           workspaceRoot: task.workspaceRoot,
           stateDir: store.settings?.stateDir ?? "",
           taskId: task.id,
           baseline,
           evidenceRefs: args.evidenceRefs ?? [],
           writePaths: stageDef.writePaths ?? [],
-        });
+          ignorePaths: task.repoPolicy?.ignorePaths ?? [],
+          attributionReceipts: buildAttributionReceipts(task, args.stageId),
+          // v2.5.1 P2-5：归属回执的有效性由当前计划版本与各阶段当前 attempt 共同界定（退回后的旧报告不再有效）
+          attributionPlanVersion: task.planVersion,
+          attributionAttempts: new Map(
+            (task.nodeRuns ?? [])
+              .filter((run) => run?.stageId)
+              .map((run) => [run.stageId, Number.isInteger(run.attempt) ? run.attempt : 1]),
+          ),
+        };
+        // R3 P2-7：差异快照与受审文件摘要必须同源。摘要按实时工作区取；取完后重采快照核对仍是同一快照，
+        // 不一致即作废本轮差异整轮重采（fail-closed，重采仍有竞态则拦截上报）。
+        let diffRes = null;
+        const digestAttempts = [];
+        for (let snapshotAttempt = 1; snapshotAttempt <= MAX_STAGE_DIFF_SNAPSHOT_ATTEMPTS; snapshotAttempt += 1) {
+          const candidate = await computeStageDiffAudit(diffAuditArgs);
+          if (!candidate.ok) { diffRes = candidate; break; }
+          const candidateChanged = candidate.allChangedFiles ?? candidate.audit?.changedFiles ?? [];
+          const digestBound = await computeSnapshotBoundFileDigests({
+            workspaceRoot: task.workspaceRoot,
+            entries: candidateChanged,
+            snapshot: candidate.currentSnapshot,
+            recaptureSnapshot: () => captureWorkspaceSnapshot({
+              workspaceRoot: task.workspaceRoot,
+              stateDir: store.settings?.stateDir ?? "",
+              taskId: task.id,
+              focusPaths: [
+                ...(stageDef.writePaths ?? []),
+                ...(args.evidenceRefs ?? []).map((ref) => (typeof ref === "string" ? ref : ref?.file)).filter(Boolean),
+              ],
+              ignorePaths: task.repoPolicy?.ignorePaths ?? [],
+            }),
+          });
+          if (digestBound.ok) {
+            // 复核 11：记录本阶段受审当时各变更文件的内容摘要，供多阶段终审复用核验「最后版本确已受审」。
+            candidate.reviewedFileDigests = digestBound.digests;
+            candidate.reviewedDigestsSnapshotKey = digestBound.snapshotKey;
+            diffRes = candidate;
+            break;
+          }
+          digestAttempts.push({
+            attempt: snapshotAttempt,
+            reason: digestBound.reason ?? "unknown",
+            ...(digestBound.expected ? { expected: digestBound.expected } : {}),
+            ...(digestBound.actual ? { actual: digestBound.actual } : {}),
+          });
+        }
+        if (!diffRes) {
+          throw new MentorError(
+            ERR.PRECHECK_FAILED,
+            `阶段 ${args.stageId} 差异快照与受审文件摘要两次读取不一致（重采 ${digestAttempts.length} 次仍失败：${digestAttempts.map((a) => a.reason).join("、") || "unknown"}），已作废本次差异采集，请等工作区写入稳定后重试上报`,
+            { stageId: args.stageId, snapshotDigestMismatch: true, attempts: digestAttempts },
+          );
+        }
         if (diffRes.ok) {
           result.hostDiffResult = diffRes;
           const changedAll = diffRes.allChangedFiles ?? diffRes.audit.changedFiles ?? [];
           const stageHasObserve = (stageDef.criterionIds ?? []).some((cid) => (task.criteria ?? []).some((c) => c?.id === cid && c.observe));
 
-          if (store.settings?.enableZeroDeltaGuard !== false && !human && reportAttempt >= 2 && (stageDef.writePaths?.length ?? 0) > 0 && !stageHasObserve) {
+          const snapshotKey = diffRes.currentSnapshot?.treeSha || diffRes.currentSnapshot?.manifestDigest;
+          const prevStageAudit = task.lastDiffAudits?.[args.stageId] ?? null;
+          // v2.5.1 P2-7：优先按当前阶段负责文件（writePaths）的完整内容摘要比较，
+          // 兄弟阶段修改无关文件不再让零增量判定失效；旧审计缺 scopeDigest 时回退原整项目摘要比较。
+          const scopeDigest = diffRes.audit?.scopeDigest ?? null;
+          const prevScopeDigest = prevStageAudit?.scopeDigest ?? null;
+          const hasScopedDigest = typeof scopeDigest === "string" && typeof prevScopeDigest === "string";
+          const sameScope = hasScopedDigest
+            ? scopeDigest === prevScopeDigest
+            : Boolean(snapshotKey) && snapshotKey === (prevStageAudit?.currentSnapshot?.treeSha || prevStageAudit?.currentSnapshot?.manifestDigest);
+          if (
+            store.settings?.enableZeroDeltaGuard !== false &&
+            !human &&
+            reportAttempt >= 2 &&
+            (stageDef.writePaths?.length ?? 0) > 0 &&
+            !stageHasObserve &&
+            sameScope &&
+            !diffRes.hasUnhashedFiles &&
+            !diffRes.truncated &&
+            !diffRes.incomplete &&
+            !prevStageAudit?.truncated &&
+            !prevStageAudit?.incomplete
+          ) {
+            const scoped = hasScopedDigest ? scopedDiffInputs(diffRes, stageDef) : null;
             const zd = checkZeroDeltaSubmission({
-              previousDiffAudit: task.lastDiffAudits?.[args.stageId] ?? null,
-              currentUnifiedDiff: diffRes.unifiedDiff,
-              currentChangedFiles: changedAll,
+              previousDiffAudit: hasScopedDigest
+                ? { ...prevStageAudit, diffFingerprint: prevStageAudit?.scopeDiffFingerprint ?? null }
+                : prevStageAudit,
+              currentUnifiedDiff: scoped ? scoped.unifiedDiff : diffRes.unifiedDiff,
+              currentChangedFiles: scoped ? scoped.changedFiles : changedAll,
               attempt: reportAttempt,
+              truncated: Boolean(diffRes.truncated),
+              incomplete: Boolean(diffRes.incomplete),
+              // v2.5.1 P2-4：上一轮审计缺 scopeDiffFingerprint（旧版自动上报）但阶段范围内容摘要一致时，
+              // 仍按零增量拦截，避免“缺指纹直接放行”。
+              scopeContentUnchanged: hasScopedDigest && sameScope,
             });
             if (zd.blocked) throw new MentorError(ERR.PRECHECK_FAILED, zd.reason, { stageId: args.stageId, zeroDelta: zd });
           }
@@ -152,8 +320,10 @@ export async function runStagePreGate({ store, task, args, human, cfg }) {
                   precheckResult: null,
                   attempt: reportAttempt,
                 });
+                const blockedScopeFingerprint = computeScopedDiffFingerprint(diffRes, stageDef);
                 const blockedAuditEntry = {
                   ...diffRes.audit,
+                  ...(blockedScopeFingerprint ? { scopeDiffFingerprint: blockedScopeFingerprint } : {}),
                   tamperScan: {
                     ok: false,
                     policy: result.tamperScanResult.policy,
@@ -296,6 +466,25 @@ export async function runStagePreGate({ store, task, args, human, cfg }) {
 }
 
 /** 阶段上报后置：按需分析影响面/契约/风险分轨、单次批量落盘并分流 Ship / Show / 独立审查。 */
+export function successorCheckpoints(current, stageId, acceptedSnap) {
+  let nextCheckpoints = current.stageCheckpoints;
+  if (acceptedSnap) {
+    const stages = current.stages ?? [];
+    for (const next of stages) {
+      if (!next?.id || next.id === stageId) continue;
+      // 复核 05：只给「直接且唯一依赖本阶段」的待开工后继继承已验收基线。
+      // 空依赖（独立节点）或多依赖节点不预填，改由真正开工时按当时工作区重新采集。
+      const deps = Array.isArray(next.dependsOn) ? next.dependsOn : [];
+      if (deps.length !== 1 || deps[0] !== stageId) continue;
+      if (nextCheckpoints?.[next.id]?.ok) continue;
+      const run = (current.nodeRuns ?? []).find((n) => n && n.stageId === next.id);
+      if (run && run.status !== "pending") continue;
+      nextCheckpoints = { ...nextCheckpoints, [next.id]: acceptedSnap };
+    }
+  }
+  return nextCheckpoints;
+}
+
 export async function enrichAndDispatchStage({ store, ctx, cfg, exec, args, r, preState, startTeam, spawnReviewer }) {
   const { precheckResult, hostDiffResult, tamperScanResult, preBlastRadius, rigorTierBeforeReport } = preState;
   let current = store.get();
@@ -317,9 +506,9 @@ export async function enrichAndDispatchStage({ store, ctx, cfg, exec, args, r, p
 
   if (hostDiffResult?.ok) {
     const changedAll = hostDiffResult.allChangedFiles ?? hostDiffResult.audit.changedFiles ?? [];
+    const stageDefForScope = (current?.stages ?? []).find((s) => s && s.id === args.stageId) ?? null;
     const hasJsTsChange = changedAll.some((f) => JS_TS_CODE_EXT_RE.test(relPathOf(f)));
     const hasAnyCodeChange = hasJsTsChange || changedAll.some((f) => ANY_CODE_EXT_RE.test(relPathOf(f)));
-    const diffFingerprint = computeDiffFingerprint(hostDiffResult.unifiedDiff, changedAll);
     const snapStateKey = hostDiffResult.currentSnapshot?.treeSha || hostDiffResult.currentSnapshot?.manifestDigest || null;
 
     let blastRadius = preBlastRadius;
@@ -354,26 +543,27 @@ export async function enrichAndDispatchStage({ store, ctx, cfg, exec, args, r, p
       diffHazards = extractDiffHazards(hostDiffResult.unifiedDiff, changedAll, { extraRules, isSuppressed });
     }
 
-    auditEntry = {
-      ...hostDiffResult.audit,
-      diffFingerprint,
-      ...(blastRadius?.ok ? { blastRadius } : {}),
-      ...(slopScan ? { slopScan } : {}),
-      ...(diffHazards?.hazards?.length ? { diffHazards } : {}),
-      ...(contractIntel.contracts.length ? { behavioralContracts: contractIntel.contracts } : {}),
-      ...(contractIntel.metamorphicHints.length ? { metamorphicHints: contractIntel.metamorphicHints } : {}),
-      ...(tamperScanResult ? {
-        tamperScan: {
-          ok: tamperScanResult.ok,
-          policy: tamperScanResult.policy,
-          blocks: tamperScanResult.blocks,
-          // v2.3 Bug 2 Fix: slopScan 仅作为审核辅助提示挂在 auditEntry.slopScan，不再混入 tamperScan.warnings 误触发 ASK
-          warnings: [...(tamperScanResult.warnings ?? [])],
-          unifiedDiffExcerpt: String(hostDiffResult.unifiedDiff ?? "").slice(0, 4096),
-        },
-      } : {}),
-      currentSnapshot: hostDiffResult.currentSnapshot,
-    };
+    auditEntry = buildStageAuditEntry({
+      hostDiffResult,
+      stageDef: stageDefForScope,
+      extra: {
+        ...(blastRadius?.ok ? { blastRadius } : {}),
+        ...(slopScan ? { slopScan } : {}),
+        ...(diffHazards?.hazards?.length ? { diffHazards } : {}),
+        ...(contractIntel.contracts.length ? { behavioralContracts: contractIntel.contracts } : {}),
+        ...(contractIntel.metamorphicHints.length ? { metamorphicHints: contractIntel.metamorphicHints } : {}),
+        ...(tamperScanResult ? {
+          tamperScan: {
+            ok: tamperScanResult.ok,
+            policy: tamperScanResult.policy,
+            blocks: tamperScanResult.blocks,
+            // v2.3 Bug 2 Fix: slopScan 仅作为审核辅助提示挂在 auditEntry.slopScan，不再混入 tamperScan.warnings 误触发 ASK
+            warnings: [...(tamperScanResult.warnings ?? [])],
+            unifiedDiffExcerpt: String(hostDiffResult.unifiedDiff ?? "").slice(0, 4096),
+          },
+        } : {}),
+      },
+    });
 
     const [mutRes, mcpPinRes] = await Promise.all([
       (store.settings?.enableDiffMutation === true && rigorFinal.tier === RIGOR_TIERS.STRICT &&
@@ -508,15 +698,7 @@ export async function enrichAndDispatchStage({ store, ctx, cfg, exec, args, r, p
       ? Object.fromEntries(Object.entries(current.airlockPatches).filter(([k]) => k !== args.stageId))
       : current.airlockPatches;
     const acceptedSnap = hostDiffResult?.currentSnapshot?.ok ? hostDiffResult.currentSnapshot : null;
-    let nextCheckpoints = current.stageCheckpoints;
-    if (acceptedSnap) {
-      const stages = current.stages ?? [];
-      const idx = stages.findIndex((s) => s?.id === args.stageId);
-      const nextStage = idx >= 0 ? stages[idx + 1] : null;
-      if (nextStage && !nextCheckpoints?.[nextStage.id]?.ok) {
-        nextCheckpoints = { ...(nextCheckpoints ?? {}), [nextStage.id]: acceptedSnap };
-      }
-    }
+    const nextCheckpoints = successorCheckpoints(current, args.stageId, acceptedSnap);
     store.set({
       ...current,
       nodeRuns: shipRuns,

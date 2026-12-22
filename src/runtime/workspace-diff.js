@@ -23,7 +23,7 @@ import {
   chmod,
   lstat,
   mkdir,
-  readdir,
+  opendir,
   readFile,
   realpath,
   rename,
@@ -32,7 +32,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { isSensitivePath } from "../review/evidence-reader.js";
+import { isSensitivePath, readEvidenceText } from "../review/evidence-reader.js";
 import { atomicWriteJson } from "./atomic-json.js";
 import { pathsOverlap } from "../tools/parallel.js";
 import { globMatchesPath } from "../common.js";
@@ -40,7 +40,11 @@ import { globMatchesPath } from "../common.js";
 const GIT_TIMEOUT_MS = 12_000;
 const GIT_MAX_BUFFER = 8 * 1024 * 1024;
 const MAX_GIT_RESTORE_BLOB_BYTES = 64 * 1024 * 1024;
-const MAX_SCAN_FILES = 6_000;
+const MAX_SCAN_FILES = 20_000;
+const MAX_FILES_PER_DIR = 1_000;
+const MAX_FILES_PER_SUBTREE = 2_000;
+const MAX_FILES_PER_TOP_DIR = 8_000;
+const MAX_MENTORIGNORE_BYTES = 64 * 1024;
 const MAX_BLOB_BYTES = 512 * 1024;
 const MAX_HASH_LARGE_FILE_BYTES = 64 * 1024 * 1024;
 const MAX_TASK_BACKUP_BYTES = 20 * 1024 * 1024;
@@ -625,7 +629,99 @@ async function captureGitSnapshot({ workspaceRoot, gitProbe }) {
  * 2. 非 Git 目录模式安全快照（lstat 防环路 + SHA-256 清单 + 轻量备份）
  * ------------------------------------------------------------------ */
 
-async function scanWorkspaceManifest({ workspaceRoot, stateDir, taskId, saveBlobs = true, pin = false }) {
+/**
+ * 读取工作区根目录可选 `.mentorignore`（文件规则）与策略 `ignorePaths`（策略规则）。
+ * v2.5.1 P2-9：两类规则分开保存与比较，避免把旧文件规则当作策略规则重新注入而不发现删除/替换/顺序变化。
+ * 仍只读普通非符号链接文件，<=64 KiB。
+ */
+async function loadWorkspaceIgnoreSources(rootReal, extraIgnorePaths = []) {
+  const normalizePat = (raw) => {
+    if (typeof raw !== "string") return null;
+    let p = raw.trim();
+    if (!p || p.startsWith("#")) return null;
+    p = toPosix(p).replace(/^\.\//u, "").replace(/^\/+/u, "").replace(/\/+$/u, "");
+    if (!p || p === "." || p.split("/").includes("..")) return null;
+    return p;
+  };
+  const filePatterns = [];
+  try {
+    const ignoreFile = path.join(rootReal, ".mentorignore");
+    const st = await lstat(ignoreFile);
+    if (!st.isSymbolicLink() && st.isFile() && st.size <= MAX_MENTORIGNORE_BYTES) {
+      const text = await readFile(ignoreFile, "utf8");
+      for (const line of text.split(/\r?\n/u)) {
+        const p = normalizePat(line);
+        if (p) filePatterns.push(p);
+      }
+    }
+  } catch {}
+  const policyPatterns = [];
+  for (const extra of Array.isArray(extraIgnorePaths) ? extraIgnorePaths : []) {
+    const p = normalizePat(extra);
+    if (p) policyPatterns.push(p);
+  }
+  const fileRules = [...new Set(filePatterns)];
+  const policyRules = [...new Set(policyPatterns)];
+  const patterns = [...new Set([...fileRules, ...policyRules])].slice(0, 128);
+  return { patterns, filePatterns: fileRules, policyPatterns: policyRules };
+}
+
+function matchesIgnorePattern(rel, patterns) {
+  if (!patterns.length || !rel) return false;
+  const norm = toPosix(rel).replace(/^\.\//u, "");
+  const normKey = pathKey(norm);
+  for (const pat of patterns) {
+    if (pat.includes("*") || pat.includes("?")) {
+      if (globMatchesPath(pat, norm)) return true;
+    } else {
+      const pk = pathKey(pat);
+      if (normKey === pk || normKey.startsWith(`${pk}/`)) return true;
+    }
+  }
+  return false;
+}
+
+/** 从 writePaths / evidenceRefs 抽取可供优先扫描的静态路径/目录前缀（去掉 glob 尾部）。 */
+function extractFocusPrefixes(rootReal, workspaceRoot, focusPaths = []) {
+  const out = [];
+  const seen = new Set();
+  const roots = [rootReal, workspaceRoot].filter(Boolean);
+  for (const raw of Array.isArray(focusPaths) ? focusPaths : []) {
+    const str = typeof raw === "string" ? raw : raw?.file ?? raw?.path ?? "";
+    if (!str || typeof str !== "string") continue;
+    let rel = normalizeToWorkspaceRel(roots, str).replace(/^\.\//u, "").replace(/^\/+/u, "");
+    if (!rel || rel === ".") continue;
+    const wildcardIdx = rel.search(/[*?[\]]/u);
+    if (wildcardIdx >= 0) {
+      const prefix = rel.slice(0, wildcardIdx).replace(/\/+$/u, "");
+      const slashIdx = prefix.lastIndexOf("/");
+      rel = wildcardIdx > 0 && rel[wildcardIdx - 1] === "/"
+        ? prefix
+        : (slashIdx >= 0 ? prefix.slice(0, slashIdx) : "");
+    }
+    rel = rel.replace(/\/+$/u, "");
+    if (!rel || rel.split("/").includes("..")) continue;
+    const key = pathKey(rel);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(rel);
+  }
+  return out;
+}
+
+async function scanWorkspaceManifest({
+  workspaceRoot,
+  stateDir,
+  taskId,
+  saveBlobs = true,
+  pin = false,
+  focusPaths = [],
+  ignorePaths = [],
+  maxScanFiles = MAX_SCAN_FILES,
+  maxFilesPerDir = MAX_FILES_PER_DIR,
+  maxFilesPerSubtree = MAX_FILES_PER_SUBTREE,
+  maxFilesPerTopDir = MAX_FILES_PER_TOP_DIR,
+}) {
   const rootReal = await realpath(workspaceRoot);
   let stateReal = null;
   if (stateDir) {
@@ -633,111 +729,333 @@ async function scanWorkspaceManifest({ workspaceRoot, stateDir, taskId, saveBlob
   }
   const stateKey = stateReal ? (process.platform === "win32" ? stateReal.toLowerCase() : stateReal) : null;
   const rootKey = process.platform === "win32" ? rootReal.toLowerCase() : rootReal;
-  const visitedDirs = new Set([rootKey]);
+  const effectiveMaxFiles = Number.isInteger(maxScanFiles) && maxScanFiles > 0 ? maxScanFiles : MAX_SCAN_FILES;
+  const effectiveMaxPerDir = Number.isInteger(maxFilesPerDir) && maxFilesPerDir > 0 ? maxFilesPerDir : MAX_FILES_PER_DIR;
+  const effectiveMaxPerSubtree = Number.isInteger(maxFilesPerSubtree) && maxFilesPerSubtree > 0 ? maxFilesPerSubtree : MAX_FILES_PER_SUBTREE;
+  const effectiveMaxPerTopDir = Number.isInteger(maxFilesPerTopDir) && maxFilesPerTopDir > 0 ? maxFilesPerTopDir : MAX_FILES_PER_TOP_DIR;
+  const {
+    patterns: ignorePatterns,
+    filePatterns: ignoreFilePatterns,
+    policyPatterns: ignorePolicyPatterns,
+  } = await loadWorkspaceIgnoreSources(rootReal, ignorePaths);
+
+  const visitedDirs = new Set();
+  const seenFileKeys = new Set();
   const files = {};
   let fileCount = 0;
   let skippedSensitive = 0;
   let skippedToolCache = 0;
+  let skippedIgnored = 0;
   let unreadableCount = 0;
   const unreadablePaths = [];
+  const cappedDirsSet = new Set();
+  const subtreeFileCounts = new Map();
+  const topDirFileCounts = new Map();
+  const cappedSubtreeKeys = new Set();
+  const cappedTopDirKeys = new Set();
   let unhashedLargeFiles = 0;
   let truncated = false;
 
-  async function walk(currentDir, relPrefix) {
-    if (fileCount >= MAX_SCAN_FILES) {
-      truncated = true;
+  const getSubtreeInfo = (rel) => {
+    const segs = toPosix(rel).split("/").filter(Boolean);
+    return {
+      topDir: segs.length >= 1 ? segs[0] : null,
+      depth2Dir: segs.length >= 2 ? `${segs[0]}/${segs[1]}` : null,
+    };
+  };
+
+  const recordCappedDir = (dirRel) => {
+    const clean = dirRel || ".";
+    const { depth2Dir, topDir } = getSubtreeInfo(clean);
+    // 若父级子树（如 out/02-pak）已被封顶，合并子目录（如 out/02-pak/locales__*）到父目录，方便用户直接写入 .mentorignore
+    if (depth2Dir && cappedSubtreeKeys.has(pathKey(depth2Dir))) {
+      cappedDirsSet.add(depth2Dir);
       return;
     }
-    let entries;
-    try {
-      entries = await readdir(currentDir, { withFileTypes: true });
-    } catch {
-      unreadableCount += 1;
-      if (unreadablePaths.length < 20) unreadablePaths.push(relPrefix || ".");
+    if (topDir && cappedTopDirKeys.has(pathKey(topDir))) {
+      cappedDirsSet.add(topDir);
       return;
     }
-    for (const entry of entries) {
-      if (fileCount >= MAX_SCAN_FILES) {
+    cappedDirsSet.add(clean);
+  };
+
+  const isDirUnderCappedSubtree = (relPrefix) => {
+    if (!relPrefix) return false;
+    const { topDir, depth2Dir } = getSubtreeInfo(relPrefix);
+    if (depth2Dir && cappedSubtreeKeys.has(pathKey(depth2Dir))) return true;
+    if (topDir && cappedTopDirKeys.has(pathKey(topDir))) return true;
+    return false;
+  };
+
+  const checkAndIncrementSubtreeQuota = (fileRel, enforceSubtreeCap) => {
+    if (!enforceSubtreeCap) return true;
+    const parentRel = fileRel.includes("/") ? fileRel.slice(0, fileRel.lastIndexOf("/")) : "";
+    if (!parentRel) return true;
+    const { topDir, depth2Dir } = getSubtreeInfo(parentRel);
+    if (depth2Dir) {
+      const k2 = pathKey(depth2Dir);
+      if (cappedSubtreeKeys.has(k2)) {
         truncated = true;
-        break;
+        return false;
       }
-      const name = entry.name;
-      if (isIgnoredSegment(name)) continue;
-      if (stateKey && rootKey === stateKey && ["snapshots", "sessions", "history", "quarantine"].includes(name)) continue;
-      const rel = relPrefix ? `${relPrefix}/${name}` : name;
-      if (isSensitivePath(rel)) {
-        skippedSensitive += 1;
-        continue;
+      const next2 = (subtreeFileCounts.get(k2) ?? 0) + 1;
+      if (next2 > effectiveMaxPerSubtree) {
+        cappedSubtreeKeys.add(k2);
+        // 清理已记录在该子树下的碎叶子路径，统一归并到 depth2Dir（例如 out/02-pak）
+        const prefixLow = `${k2}/`;
+        for (const existing of [...cappedDirsSet]) {
+          if (pathKey(existing).startsWith(prefixLow)) cappedDirsSet.delete(existing);
+        }
+        cappedDirsSet.add(depth2Dir);
+        truncated = true;
+        return false;
       }
-      // 仅对常规文件快速跳过外部插件纯数据缓存（符号链接不走此分支，仍由下方 lstat 硬拦；代码脚本文件绝不跳过）
-      if (entry.isFile() && isBenignExternalCachePath(rel)) {
-        skippedToolCache += 1;
-        continue;
+      subtreeFileCounts.set(k2, next2);
+    }
+    if (topDir) {
+      const k1 = pathKey(topDir);
+      if (cappedTopDirKeys.has(k1)) {
+        truncated = true;
+        return false;
       }
-      const abs = path.join(currentDir, name);
-      let st;
+      const next1 = (topDirFileCounts.get(k1) ?? 0) + 1;
+      if (next1 > effectiveMaxPerTopDir) {
+        cappedTopDirKeys.add(k1);
+        const prefixLow = `${k1}/`;
+        for (const existing of [...cappedDirsSet]) {
+          if (pathKey(existing).startsWith(prefixLow)) cappedDirsSet.delete(existing);
+        }
+        cappedDirsSet.add(topDir);
+        truncated = true;
+        return false;
+      }
+      topDirFileCounts.set(k1, next1);
+    }
+    return true;
+  };
+
+  async function recordRegularFile(abs, rel, st, { enforceSubtreeCap = true } = {}) {
+    const fKey = pathKey(rel);
+    if (seenFileKeys.has(fKey)) return true;
+    if (isSensitivePath(rel)) {
+      skippedSensitive += 1;
+      return true;
+    }
+    if (isBenignExternalCachePath(rel)) {
+      skippedToolCache += 1;
+      return true;
+    }
+    if (fileCount >= effectiveMaxFiles) {
+      truncated = true;
+      return false;
+    }
+    if (!checkAndIncrementSubtreeQuota(rel, enforceSubtreeCap)) {
+      return false;
+    }
+    seenFileKeys.add(fKey);
+    fileCount += 1;
+    if (st.size <= MAX_BLOB_BYTES) {
       try {
-        st = await lstat(abs);
+        const buf = await readFile(abs);
+        const hash = sha256Buf(buf);
+        const backedUp = saveBlobs ? await saveManifestBlob({ stateDir, taskId, hash, buf }) : false;
+        files[rel] = { sha256: hash, size: st.size, mtimeMs: Math.trunc(st.mtimeMs), backedUp, contentHashed: true };
+      } catch {
+        unreadableCount += 1;
+        if (unreadablePaths.length < 20) unreadablePaths.push(rel);
+      }
+    } else if (st.size <= MAX_HASH_LARGE_FILE_BYTES) {
+      // 大文件（512 KiB ~ 64 MiB）流式计算真实 SHA-256（O(1) 内存），防止同大小同时间戳内容替换逃逸零增量审计
+      try {
+        const hash = await sha256FileStreaming(abs);
+        files[rel] = { sha256: hash, size: st.size, mtimeMs: Math.trunc(st.mtimeMs), backedUp: false, contentHashed: true };
+      } catch {
+        unreadableCount += 1;
+        if (unreadablePaths.length < 20) unreadablePaths.push(rel);
+      }
+    } else {
+      // 超大文件（>64 MiB）不读全量内容，显式标记 contentHashed:false 供零增量认证识别
+      unhashedLargeFiles += 1;
+      files[rel] = { sha256: `large:${st.size}:${Math.trunc(st.mtimeMs)}`, size: st.size, mtimeMs: Math.trunc(st.mtimeMs), backedUp: false, contentHashed: false };
+    }
+    return true;
+  }
+
+  /**
+   * 广度优先（BFS）+ `opendir` 流式目录扫描 + 单目录/子树双级配额：
+   * 彻底杜绝单个含数百子目录与数十万产物的子树（如 out/02-pak/locales__*）吃光全局扫描配额，
+   * 确保同级目录（如 tools/、out/03-pe、out/07-report）与重点写域全部可见，同时在 cappedDirs 中归并上报真正需要忽略的父目录。
+   */
+  async function scanBfsFrom(startDirs, { respectIgnore = true, enforceSubtreeCap = true } = {}) {
+    const queue = [];
+    for (const item of startDirs) {
+      let dirReal;
+      try {
+        dirReal = await realpath(item.abs);
       } catch (err) {
         if (err?.code !== "ENOENT") {
           unreadableCount += 1;
-          if (unreadablePaths.length < 20) unreadablePaths.push(rel);
+          if (unreadablePaths.length < 20) unreadablePaths.push(item.rel || ".");
         }
         continue;
       }
-      // 严禁跟随符号链接/Windows Junction，防目录环路与越界读盘
-      if (st.isSymbolicLink()) continue;
-      if (st.isDirectory()) {
-        let dirReal;
-        try {
-          dirReal = await realpath(abs);
-        } catch (err) {
-          if (err?.code !== "ENOENT") {
-            unreadableCount += 1;
-            if (unreadablePaths.length < 20) unreadablePaths.push(rel);
+      const dKey = process.platform === "win32" ? dirReal.toLowerCase() : dirReal;
+      if (stateKey && dKey === stateKey && stateKey !== rootKey) continue;
+      if (visitedDirs.has(dKey)) continue;
+      visitedDirs.add(dKey);
+      queue.push({ abs: item.abs, rel: item.rel });
+    }
+
+    let head = 0;
+    while (head < queue.length) {
+      if (fileCount >= effectiveMaxFiles) {
+        truncated = true;
+        break;
+      }
+      const { abs: currentDir, rel: relPrefix } = queue[head];
+      head += 1;
+      if (enforceSubtreeCap && isDirUnderCappedSubtree(relPrefix)) {
+        truncated = true;
+        continue;
+      }
+      let dirHandle;
+      try {
+        dirHandle = await opendir(currentDir);
+      } catch {
+        unreadableCount += 1;
+        if (unreadablePaths.length < 20) unreadablePaths.push(relPrefix || ".");
+        continue;
+      }
+      let dirEntryCount = 0;
+      let dirCapped = false;
+      try {
+        for await (const entry of dirHandle) {
+          if (fileCount >= effectiveMaxFiles) {
+            truncated = true;
+            break;
           }
-          continue;
-        }
-        const key = process.platform === "win32" ? dirReal.toLowerCase() : dirReal;
-        if (stateKey && key === stateKey && stateKey !== rootKey) continue;
-        if (visitedDirs.has(key)) continue;
-        visitedDirs.add(key);
-        await walk(abs, rel);
-      } else if (st.isFile()) {
-        if (isBenignExternalCachePath(rel)) {
-          skippedToolCache += 1;
-          continue;
-        }
-        fileCount += 1;
-        if (st.size <= MAX_BLOB_BYTES) {
+          if (enforceSubtreeCap && isDirUnderCappedSubtree(relPrefix)) {
+            truncated = true;
+            break;
+          }
+          const name = entry.name;
+          if (isIgnoredSegment(name)) continue;
+          if (stateKey && rootKey === stateKey && !relPrefix && ["snapshots", "sessions", "history", "quarantine"].includes(name)) continue;
+          const rel = relPrefix ? `${relPrefix}/${name}` : name;
+          if (respectIgnore && matchesIgnorePattern(rel, ignorePatterns)) {
+            skippedIgnored += 1;
+            continue;
+          }
+          if (isSensitivePath(rel)) {
+            skippedSensitive += 1;
+            continue;
+          }
+          if (entry.isFile() && isBenignExternalCachePath(rel)) {
+            skippedToolCache += 1;
+            continue;
+          }
+          if (dirEntryCount >= effectiveMaxPerDir) {
+            dirCapped = true;
+            truncated = true;
+            break;
+          }
+          dirEntryCount += 1;
+
+          const abs = path.join(currentDir, name);
+          let st;
           try {
-            const buf = await readFile(abs);
-            const hash = sha256Buf(buf);
-            const backedUp = saveBlobs ? await saveManifestBlob({ stateDir, taskId, hash, buf }) : false;
-            files[rel] = { sha256: hash, size: st.size, mtimeMs: Math.trunc(st.mtimeMs), backedUp, contentHashed: true };
-          } catch {
-            unreadableCount += 1;
-            if (unreadablePaths.length < 20) unreadablePaths.push(rel);
+            st = await lstat(abs);
+          } catch (err) {
+            if (err?.code !== "ENOENT") {
+              unreadableCount += 1;
+              if (unreadablePaths.length < 20) unreadablePaths.push(rel);
+            }
+            continue;
           }
-        } else if (st.size <= MAX_HASH_LARGE_FILE_BYTES) {
-          // 大文件（512 KiB ~ 64 MiB）流式计算真实 SHA-256（O(1) 内存），防止同大小同时间戳内容替换逃逸零增量审计
-          try {
-            const hash = await sha256FileStreaming(abs);
-            files[rel] = { sha256: hash, size: st.size, mtimeMs: Math.trunc(st.mtimeMs), backedUp: false, contentHashed: true };
-          } catch {
-            unreadableCount += 1;
-            if (unreadablePaths.length < 20) unreadablePaths.push(rel);
+          // 严禁跟随符号链接/Windows Junction，防目录环路与越界读盘
+          if (st.isSymbolicLink()) continue;
+          if (st.isDirectory()) {
+            if (enforceSubtreeCap && isDirUnderCappedSubtree(rel)) {
+              truncated = true;
+              continue;
+            }
+            let dirReal;
+            try {
+              dirReal = await realpath(abs);
+            } catch (err) {
+              if (err?.code !== "ENOENT") {
+                unreadableCount += 1;
+                if (unreadablePaths.length < 20) unreadablePaths.push(rel);
+              }
+              continue;
+            }
+            const key = process.platform === "win32" ? dirReal.toLowerCase() : dirReal;
+            if (stateKey && key === stateKey && stateKey !== rootKey) continue;
+            if (visitedDirs.has(key)) continue;
+            visitedDirs.add(key);
+            queue.push({ abs, rel });
+          } else if (st.isFile()) {
+            const ok = await recordRegularFile(abs, rel, st, { enforceSubtreeCap });
+            if (!ok) {
+              if (fileCount >= effectiveMaxFiles) break;
+              if (enforceSubtreeCap && isDirUnderCappedSubtree(relPrefix)) break;
+            }
           }
-        } else {
-          // 超大文件（>64 MiB）不读全量内容，显式标记 contentHashed:false 供零增量认证识别
-          unhashedLargeFiles += 1;
-          files[rel] = { sha256: `large:${st.size}:${Math.trunc(st.mtimeMs)}`, size: st.size, mtimeMs: Math.trunc(st.mtimeMs), backedUp: false, contentHashed: false };
         }
+      } catch {
+        unreadableCount += 1;
+        if (unreadablePaths.length < 20) unreadablePaths.push(relPrefix || ".");
+      } finally {
+        try { await dirHandle.close(); } catch {}
+      }
+      if (dirCapped) {
+        recordCappedDir(relPrefix || ".");
       }
     }
   }
 
-  await walk(rootReal, "");
+  // 1) 优先扫描阶段声明的 focusPaths（writePaths + evidenceRefs），确保目标交付目录/文件永不被无关超大目录挤出窗口
+  const focusPrefixes = extractFocusPrefixes(rootReal, workspaceRoot, focusPaths);
+  const focusDirs = [];
+  for (const rel of focusPrefixes) {
+    const segs = rel.split("/").filter(Boolean);
+    if (segs.some(isIgnoredSegment) || isSensitivePath(rel)) continue;
+    // v2.5.1 P2-8：重点文件与普通遍历走同一忽略规则，避免重点路径绕过 ignore 导致回滚时步调不一致
+    if (matchesIgnorePattern(rel, ignorePatterns)) {
+      skippedIgnored += 1;
+      continue;
+    }
+    let cur = rootReal;
+    let safe = true;
+    let leafStat = null;
+    for (let i = 0; i < segs.length; i += 1) {
+      cur = path.join(cur, segs[i]);
+      try {
+        const st = await lstat(cur);
+        if (st.isSymbolicLink()) { safe = false; break; }
+        if (i === segs.length - 1) leafStat = st;
+        else if (!st.isDirectory()) { safe = false; break; }
+      } catch {
+        safe = false;
+        break;
+      }
+    }
+    if (!safe || !leafStat) continue;
+    if (leafStat.isFile()) {
+      await recordRegularFile(cur, rel, leafStat, { enforceSubtreeCap: false });
+    } else if (leafStat.isDirectory()) {
+      focusDirs.push({ abs: cur, rel });
+    }
+  }
+  if (focusDirs.length > 0) {
+    await scanBfsFrom(focusDirs, { respectIgnore: true, enforceSubtreeCap: true });
+  }
+
+  // 2) 再按 BFS 扫描整个工作区（已访问目录与文件自动跳过，不重复 I/O）
+  await scanBfsFrom([{ abs: rootReal, rel: "" }], { respectIgnore: true, enforceSubtreeCap: true });
+
+  const cappedDirs = [...cappedDirsSet].slice(0, 20);
+
   const snapId = `m_${Date.now().toString(36)}_${randomBytes(4).toString("hex")}`;
   const manifestDigest = createHash("sha256")
     .update(Object.keys(files).sort().map((k) => `${k}:${files[k].sha256}`).join("\n"), "utf8")
@@ -752,25 +1070,37 @@ async function scanWorkspaceManifest({ workspaceRoot, stateDir, taskId, saveBlob
     fileCount,
     skippedSensitive,
     skippedToolCache,
+    ...(skippedIgnored > 0 ? { skippedIgnored } : {}),
     unreadableCount,
     ...(unreadablePaths.length ? { unreadablePaths } : {}),
+    ...(cappedDirs.length ? { cappedDirs } : {}),
     unhashedLargeFiles,
     hasUnhashedFiles: unhashedLargeFiles > 0,
     truncated,
     incomplete,
+    ignorePatterns,
+    ignoreFilePatterns,
+    ignorePolicyPatterns,
+    focusPaths: focusPrefixes,
   };
   await saveManifestSnapshot({ stateDir, taskId, snapId, manifest, pin });
   return {
     ok: true,
     mode: "manifest",
+    ignorePatterns,
+    ignoreFilePatterns,
+    ignorePolicyPatterns,
+    focusPaths: focusPrefixes,
     id: snapId,
     manifestDigest,
     workspaceRoot: rootReal,
     fileCount,
     skippedSensitive,
     skippedToolCache,
+    ...(skippedIgnored > 0 ? { skippedIgnored } : {}),
     unreadableCount,
     ...(unreadablePaths.length ? { unreadablePaths } : {}),
+    ...(cappedDirs.length ? { cappedDirs } : {}),
     unhashedLargeFiles,
     hasUnhashedFiles: unhashedLargeFiles > 0,
     truncated,
@@ -791,7 +1121,18 @@ async function probeGitRepoFast(workspaceRoot) {
 }
 
 /** 捕获当前工作区快照（自动选择 Git 无侵入 plumbing 或非 Git 安全清单）。 */
-export async function captureWorkspaceSnapshot({ workspaceRoot, stateDir = "", taskId = "default", pin = false } = {}) {
+export async function captureWorkspaceSnapshot({
+  workspaceRoot,
+  stateDir = "",
+  taskId = "default",
+  pin = false,
+  focusPaths = [],
+  ignorePaths = [],
+  maxScanFiles = MAX_SCAN_FILES,
+  maxFilesPerDir = MAX_FILES_PER_DIR,
+  maxFilesPerSubtree = MAX_FILES_PER_SUBTREE,
+  maxFilesPerTopDir = MAX_FILES_PER_TOP_DIR,
+} = {}) {
   if (!workspaceRoot || typeof workspaceRoot !== "string") {
     return { ok: false, reason: "workspace-root-missing" };
   }
@@ -801,7 +1142,19 @@ export async function captureWorkspaceSnapshot({ workspaceRoot, stateDir = "", t
       const gitSnap = await captureGitSnapshot({ workspaceRoot, gitProbe });
       if (gitSnap.ok) return gitSnap;
     }
-    return await scanWorkspaceManifest({ workspaceRoot, stateDir, taskId, saveBlobs: true, pin });
+    return await scanWorkspaceManifest({
+      workspaceRoot,
+      stateDir,
+      taskId,
+      saveBlobs: true,
+      pin,
+      focusPaths,
+      ignorePaths,
+      maxScanFiles,
+      maxFilesPerDir,
+      maxFilesPerSubtree,
+      maxFilesPerTopDir,
+    });
   } catch (err) {
     return { ok: false, reason: "snapshot-failed", detail: String(err?.message ?? err) };
   }
@@ -1082,6 +1435,100 @@ function normalizeToWorkspaceRel(roots, filePath) {
 }
 
 /**
+ * v2.5.1 P2-6：把其他阶段已验证的助手回执（报告 evidenceFiles/bindings 指纹）整理为 pathKey → 候选归属列表。
+ * v2.5.1 P2-5：传入选定上下文时，只有计划版本一致且报告 attempt 等于该阶段当前轮次的回执才算
+ * 可用的“实际写入归属”凭据；被退回的旧报告不再排除他人的未声明/越界文件。
+ */
+function collectAttributionReceipts(receipts, roots, { planVersion = null, attempts = null } = {}) {
+  const map = new Map();
+  for (const receipt of Array.isArray(receipts) ? receipts : []) {
+    const stageId = typeof receipt?.stageId === "string" && receipt.stageId ? receipt.stageId : null;
+    if (!stageId) continue;
+    if (planVersion !== null && receipt?.planVersion !== planVersion) continue;
+    if (attempts) {
+      const currentAttempt = attempts instanceof Map ? attempts.get(stageId) : attempts[stageId];
+      const receiptAttempt = Number.isInteger(receipt?.attempt) ? receipt.attempt : null;
+      if (!Number.isInteger(currentAttempt) || receiptAttempt !== currentAttempt) continue;
+    }
+    for (const raw of Array.isArray(receipt?.files) ? receipt.files : []) {
+      const file = typeof raw === "string" ? raw : raw?.file;
+      const textSha256 = typeof raw === "object" && raw ? raw.textSha256 : null;
+      if (typeof file !== "string" || !file.trim() || typeof textSha256 !== "string" || !textSha256) continue;
+      const rel = normalizeToWorkspaceRel(roots, file);
+      if (!rel || rel === "." || rel.split("/").includes("..")) continue;
+      const key = pathKey(rel);
+      const list = map.get(key) ?? [];
+      if (!list.some((item) => item.stageId === stageId && item.textSha256 === textSha256)) {
+        list.push({ stageId, rel, textSha256 });
+      }
+      map.set(key, list);
+    }
+  }
+  return map;
+}
+
+async function verifyCurrentTextDigest(rootReal, rel, cache) {
+  if (cache.has(rel)) return cache.get(rel);
+  let digest = null;
+  try {
+    const text = readEvidenceText(rootReal, rel);
+    digest = createHash("sha256").update(text, "utf8").digest("hex");
+  } catch {
+    digest = null;
+  }
+  cache.set(rel, digest);
+  return digest;
+}
+
+/**
+ * v2.5.1 P2-7：只对当前阶段负责文件（writePaths 覆盖的文件）计算完整内容摘要，
+ * 使零增量判定不被兄弟阶段修改的无关文件干扰（内容摘要包含全部内容哈希而非仅 diff 行数）。
+ */
+async function computeStageScopeDigest({ snapshot, writePaths, stateDir, taskId }) {
+  if (!snapshot?.ok || !Array.isArray(writePaths) || writePaths.length === 0) return null;
+  const inScope = (rel) => writePaths.some((wp) => pathsOverlap(wp, rel));
+  const entries = [];
+  if (snapshot.mode === "manifest") {
+    const manifest = await loadManifestSnapshot({ stateDir, taskId, snapId: snapshot.id });
+    const files = manifest?.files;
+    if (!files || typeof files !== "object") return null;
+    for (const [rel, entry] of Object.entries(files)) {
+      if (!inScope(rel)) continue;
+      entries.push(`${toPosix(rel)}:${entry?.sha256 ?? ""}`);
+    }
+  } else if (snapshot.mode === "git") {
+    const relSubdir = snapshot.relSubdir || "";
+    const pathspecs = writePaths.map((wp) => (relSubdir ? `${relSubdir}/${wp}` : wp));
+    const noFilterFlags = await collectFilterDisableFlags(snapshot.repoRoot);
+    const res = await runGitExec(snapshot.repoRoot, [
+      ...noFilterFlags,
+      "-c", "core.quotepath=false",
+      "ls-tree", "-r", "-z", "--full-tree",
+      snapshot.treeSha, "--", ...pathspecs,
+    ]);
+    if (!res.ok) return null;
+    for (const record of res.stdout.split("\0")) {
+      if (!record) continue;
+      const tab = record.indexOf("\t");
+      if (tab < 0) continue;
+      const oid = record.slice(0, tab).split(/\s+/u)[2] ?? "";
+      let rel = toPosix(record.slice(tab + 1));
+      if (relSubdir) {
+        const prefix = `${relSubdir.toLowerCase()}/`;
+        if (!rel.toLowerCase().startsWith(prefix)) continue;
+        rel = rel.slice(relSubdir.length + 1);
+      }
+      if (!inScope(rel)) continue;
+      entries.push(`${rel}:${oid}`);
+    }
+  } else {
+    return null;
+  }
+  entries.sort();
+  return createHash("sha256").update(entries.join("\n"), "utf8").digest("hex");
+}
+
+/**
  * 计算阶段真实 Diff 审计摘要（紧凑供落盘与审查员前置事实核对）及全量未截断变更列表。
  */
 export async function computeStageDiffAudit({
@@ -1092,6 +1539,14 @@ export async function computeStageDiffAudit({
   current = null,
   evidenceRefs = [],
   writePaths = [],
+  ignorePaths = [],
+  attributionReceipts = [],
+  attributionPlanVersion = null,
+  attributionAttempts = null,
+  maxScanFiles = MAX_SCAN_FILES,
+  maxFilesPerDir = MAX_FILES_PER_DIR,
+  maxFilesPerSubtree = MAX_FILES_PER_SUBTREE,
+  maxFilesPerTopDir = MAX_FILES_PER_TOP_DIR,
 } = {}) {
   if (!baseline || !baseline.ok) {
     return { ok: false, reason: "baseline-missing" };
@@ -1103,7 +1558,23 @@ export async function computeStageDiffAudit({
   if (baseline.workspaceRoot && wsReal && normalizeRootKey(baseline.workspaceRoot) !== normalizeRootKey(wsReal)) {
     return { ok: false, reason: "workspace-root-mismatch" };
   }
-  const latest = current?.ok ? current : await captureWorkspaceSnapshot({ workspaceRoot, stateDir, taskId });
+  const focusTargets = [
+    ...(Array.isArray(writePaths) ? writePaths : []),
+    ...(Array.isArray(evidenceRefs) ? evidenceRefs.map((ref) => (typeof ref === "string" ? ref : ref?.file)).filter(Boolean) : []),
+  ];
+  const latest = current?.ok
+    ? current
+    : await captureWorkspaceSnapshot({
+        workspaceRoot,
+        stateDir,
+        taskId,
+        focusPaths: focusTargets,
+        ignorePaths,
+        maxScanFiles,
+        maxFilesPerDir,
+        maxFilesPerSubtree,
+        maxFilesPerTopDir,
+      });
   if (!latest.ok) {
     return { ok: false, reason: latest.reason || "current-snapshot-failed", detail: latest.detail };
   }
@@ -1126,8 +1597,34 @@ export async function computeStageDiffAudit({
   const declaredKeys = new Set(declared.map(pathKey));
   const changedKeys = new Set(rawDiff.changedFiles.map((f) => pathKey(f.path)));
 
+  // v2.5.1 P2-6：全局变更保留在 changedFiles/allChangedFiles 用于审计；
+  // 归属只由“其他阶段已验证的助手回执”确定（回执指纹必须与当前文件内容一致）。
+  // 未命中任何已验回执的改动视为未知，仍进入 undeclaredFiles/outsideWritePaths，绝不静默忽略。
+  const receiptMap = collectAttributionReceipts(attributionReceipts, normRoots, {
+    planVersion: attributionPlanVersion,
+    attempts: attributionAttempts,
+  });
+  const attributedElsewhere = [];
+  const attributedElsewhereKeys = new Set();
+  if (receiptMap.size > 0) {
+    const digestCache = new Map();
+    for (const f of rawDiff.changedFiles) {
+      const key = pathKey(f.path);
+      const candidates = receiptMap.get(key);
+      if (!candidates) continue;
+      for (const candidate of candidates) {
+        const digest = await verifyCurrentTextDigest(wsReal, candidate.rel, digestCache);
+        if (digest && digest === candidate.textSha256) {
+          attributedElsewhere.push({ path: f.path, stageId: candidate.stageId });
+          attributedElsewhereKeys.add(key);
+          break;
+        }
+      }
+    }
+  }
+
   const undeclaredFiles = rawDiff.changedFiles
-    .filter((f) => !declaredKeys.has(pathKey(f.path)))
+    .filter((f) => !declaredKeys.has(pathKey(f.path)) && !attributedElsewhereKeys.has(pathKey(f.path)))
     .map((f) => f.path);
 
   const normalizedWritePaths = Array.isArray(writePaths)
@@ -1136,14 +1633,30 @@ export async function computeStageDiffAudit({
   const outsideWritePaths = normalizedWritePaths.length > 0
     ? rawDiff.changedFiles
         .filter((f) => !normalizedWritePaths.some((wp) => pathsOverlap(wp, f.path)))
+        .filter((f) => !attributedElsewhereKeys.has(pathKey(f.path)))
         .map((f) => f.path)
     : [];
 
-  const unchangedCitedFiles = declared.filter((f) => !changedKeys.has(pathKey(f)));
+  // v2.5.1 P2-7：当前阶段负责文件（writePaths 覆盖）的完整内容摘要，供零增量判定按归属比较
+  const scopeDigest = await computeStageScopeDigest({
+    snapshot: latest,
+    writePaths: normalizedWritePaths,
+    stateDir,
+    taskId,
+  });
+
+  const snapshotTruncated = Boolean(baseline?.truncated || latest?.truncated);
+  const snapshotIncomplete = Boolean(baseline?.incomplete || latest?.incomplete || snapshotTruncated);
+  const hasUnhashedFiles = Boolean(baseline?.hasUnhashedFiles || latest?.hasUnhashedFiles);
+  // 快照截断或不完整时，未出现在差异表中的引用文件可能落在扫描窗口外，不将其误报为“未改动”
+  const unchangedCitedFiles = snapshotIncomplete
+    ? []
+    : declared.filter((f) => !changedKeys.has(pathKey(f)));
 
   const totalAddedLines = rawDiff.changedFiles.reduce((s, f) => s + (f.addedLines || 0), 0);
   const totalRemovedLines = rawDiff.changedFiles.reduce((s, f) => s + (f.removedLines || 0), 0);
 
+  const cappedDirs = [...new Set([...(baseline?.cappedDirs ?? []), ...(latest?.cappedDirs ?? [])])].slice(0, 20);
   const audit = {
     mode: latest.mode,
     baselineId: baseline.id,
@@ -1152,12 +1665,21 @@ export async function computeStageDiffAudit({
     totalChangedFiles: rawDiff.changedFiles.length,
     changedFiles: rawDiff.changedFiles.slice(0, MAX_DIFF_FILES_REPORTED),
     truncatedFiles: rawDiff.changedFiles.length > MAX_DIFF_FILES_REPORTED,
+    ...(snapshotTruncated ? { truncated: true } : {}),
+    ...(snapshotIncomplete ? { incomplete: true } : {}),
+    ...(hasUnhashedFiles ? { hasUnhashedFiles: true } : {}),
+    ...(cappedDirs.length ? { cappedDirs } : {}),
     totalAddedLines,
     totalRemovedLines,
     totalDiffLines: totalAddedLines + totalRemovedLines,
     declaredCount: declared.length,
     undeclaredFiles: undeclaredFiles.slice(0, 30),
     outsideWritePaths: outsideWritePaths.slice(0, 30),
+    ...(attributedElsewhere.length ? {
+      attributedElsewhere: attributedElsewhere.slice(0, 30),
+      attributedElsewhereCount: attributedElsewhere.length,
+    } : {}),
+    ...(scopeDigest ? { scopeDigest } : {}),
     unchangedCitedFiles: unchangedCitedFiles.slice(0, 20),
     ...(latest.skippedToolCache > 0 ? { ignoredToolCacheCount: latest.skippedToolCache } : {}),
   };
@@ -1168,9 +1690,9 @@ export async function computeStageDiffAudit({
     allChangedFiles: rawDiff.changedFiles,
     currentSnapshot: latest,
     unifiedDiff: rawDiff.unifiedDiff,
-    truncated: Boolean(baseline?.truncated || latest?.truncated),
-    incomplete: Boolean(baseline?.incomplete || latest?.incomplete || baseline?.truncated || latest?.truncated),
-    hasUnhashedFiles: Boolean(baseline?.hasUnhashedFiles || latest?.hasUnhashedFiles),
+    truncated: snapshotTruncated,
+    incomplete: snapshotIncomplete,
+    hasUnhashedFiles,
   };
 }
 
@@ -1368,6 +1890,8 @@ export async function rollbackToSnapshot({
   protectedSiblingFiles = [],
   unboundedSiblingStages = [],
   allowSiblingOverwrite = false,
+  policyIgnorePaths = null,
+  beforeWrite = null,
 } = {}) {
   if (!workspaceRoot || !targetSnapshot?.ok) {
     return { ok: false, reason: "target-snapshot-missing", message: "缺少可回滚的阶段快照" };
@@ -1382,7 +1906,37 @@ export async function rollbackToSnapshot({
       message: "目标快照归属其他工作区，已拒绝跨项目回滚",
     };
   }
-  const nowSnap = await captureWorkspaceSnapshot({ workspaceRoot, stateDir, taskId });
+  // v2.5.1 P2-9：按真实来源比较忽略范围——策略规则来自调用方（缺省用快照记录），文件规则重新读取当前 .mentorignore，
+  // 不再把旧快照的全部规则重新注入策略，因此删除/替换/顺序变化都能被检测。
+  const targetPolicyIgnore = Array.isArray(targetSnapshot.ignorePolicyPatterns)
+    ? targetSnapshot.ignorePolicyPatterns
+    : Array.isArray(targetSnapshot.ignorePatterns)
+      ? targetSnapshot.ignorePatterns
+      : [];
+  const policyIgnore = Array.isArray(policyIgnorePaths) ? policyIgnorePaths : targetPolicyIgnore;
+  // v2.5.1 P2-8：回滚采集复用快照记录的重点路径与同一忽略规则，保证两次扫描范围一致
+  const nowSnap = await captureWorkspaceSnapshot({
+    workspaceRoot,
+    stateDir,
+    taskId,
+    ignorePaths: policyIgnore,
+    focusPaths: Array.isArray(targetSnapshot.focusPaths) ? targetSnapshot.focusPaths : [],
+  });
+  if (nowSnap.ok && nowSnap.mode === "manifest") {
+    const sameOrdered = (a, b) => JSON.stringify(a ?? []) === JSON.stringify(b ?? []);
+    const hasSplitSources = Array.isArray(targetSnapshot.ignoreFilePatterns) && Array.isArray(targetSnapshot.ignorePolicyPatterns);
+    const scopeChanged = hasSplitSources
+      ? !sameOrdered(targetSnapshot.ignorePolicyPatterns, nowSnap.ignorePolicyPatterns ?? []) ||
+        !sameOrdered(targetSnapshot.ignoreFilePatterns, nowSnap.ignoreFilePatterns ?? [])
+      : ((!targetSnapshot.ignorePatterns && targetSnapshot.skippedIgnored > 0) ||
+        !sameOrdered(
+          [...(targetSnapshot.ignorePatterns ?? [])].sort(),
+          [...(nowSnap.ignorePatterns ?? [])].sort(),
+        ));
+    if (scopeChanged) {
+      return { ok: false, reason: "rollback-ignore-scope-changed", message: "快照忽略范围无法匹配，已停止回滚" };
+    }
+  }
   if (!nowSnap.ok) {
     return { ok: false, reason: nowSnap.reason || "current-snapshot-failed", message: "无法采集当前工作区状态" };
   }
@@ -1616,6 +2170,34 @@ export async function rollbackToSnapshot({
   const deletedFiles = [];
   const skippedFiles = [];
 
+  // 复核 04：所有预检与快照等待结束后、真正写盘前，由调用方复核任务是否仍处于可回滚的同一状态
+  // （ID/计划版本/终态/在途工作/并发改写）。复核不通过时整段中止，磁盘零改动。
+  if (typeof beforeWrite === "function") {
+    let verdict;
+    try {
+      verdict = await beforeWrite({ toRestore, toDelete, targetSnapshotId: targetSnapshot.id });
+    } catch (checkErr) {
+      verdict = {
+        ok: false,
+        reason: "pre-write-check-failed",
+        message: `回滚写盘前状态复核失败，已中止回滚且未改动磁盘：${String(checkErr?.message ?? checkErr)}`,
+      };
+    }
+    if (verdict && verdict.ok === false) {
+      return {
+        ok: false,
+        dryRun: false,
+        abortedBeforeWrite: true,
+        mode: targetSnapshot.mode,
+        targetSnapshotId: targetSnapshot.id,
+        reason: verdict.reason ?? "pre-write-aborted",
+        message: verdict.message ?? "回滚写盘前状态复核未通过，已中止回滚且未改动磁盘",
+        toRestore,
+        toDelete,
+      };
+    }
+  }
+
   for (const rel of toRestore) {
     const abs = safeTargets.get(rel);
     const payload = restorePayloads.get(rel);
@@ -1636,7 +2218,8 @@ export async function rollbackToSnapshot({
     }
   }
   const failedDeletes = [];
-  for (const rel of toDelete) {
+  if (failedRestores.length) skippedFiles.push(...toDelete);
+  for (const rel of failedRestores.length ? [] : toDelete) {
     const abs = safeTargets.get(rel);
     const delRes = await safeUnlinkRetry(abs);
     if (delRes.ok) deletedFiles.push(rel);

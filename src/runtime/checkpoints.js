@@ -1,4 +1,5 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { readFile as readFileBytes, stat as statFile } from "node:fs/promises";
 import path from "node:path";
 import { verificationPoint } from "../plan/dag.js";
 import { evidenceImpact, changedBindings, findRecheckLoop, reopenEvidence } from "../review/criterion-evidence.js";
@@ -283,8 +284,26 @@ export function buildInlineReviewPayload(task, job, { unifiedDiff = "" } = {}) {
   }
 
   const stageDiffEntry = job.kind === "stage" ? (task.lastDiffAudits?.[job.stageId] ?? null) : null;
-  if (job.kind === "stage" && ((stageDiffEntry?.undeclaredFiles?.length ?? 0) > 0 || (stageDiffEntry?.outsideWritePaths?.length ?? 0) > 0)) {
-    return { eligible: false, reason: "undeclared-or-outside-files-require-retrace" };
+  if (job.kind === "stage") {
+    // v2.5.1 P2-6：其他阶段经“已验证助手回执”确认归属的文件不算本阶段未声明/越界；
+    // 未归属的未知改动仍保留在两个清单里，继续关闭快速审查（fail-closed）。
+    const normDiffKey = (p) => {
+      const norm = String(p ?? "").replace(/\\/gu, "/").replace(/^\.\//u, "");
+      return process.platform === "win32" ? norm.toLowerCase() : norm;
+    };
+    const attributedKeys = new Set(
+      (stageDiffEntry?.attributedElsewhere ?? [])
+        .map((item) => (typeof item === "string" ? item : item?.path))
+        .filter(Boolean)
+        .map(normDiffKey),
+    );
+    const hasOwnUndeclared = (stageDiffEntry?.undeclaredFiles ?? [])
+      .some((file) => !attributedKeys.has(normDiffKey(file)));
+    const hasOwnOutside = (stageDiffEntry?.outsideWritePaths ?? [])
+      .some((file) => !attributedKeys.has(normDiffKey(file)));
+    if (hasOwnUndeclared || hasOwnOutside) {
+      return { eligible: false, reason: "undeclared-or-outside-files-require-retrace" };
+    }
   }
 
   const rawDiff = typeof unifiedDiff === "string" && unifiedDiff.length > 0
@@ -503,6 +522,163 @@ export function buildInlineReviewPayload(task, job, { unifiedDiff = "" } = {}) {
     nonce,
     inlineText,
   };
+}
+
+/* ------------------------------------------------------------------ *
+ * 复核 11：多阶段受审文件内容摘要
+ * 记录阶段报告当时各变更文件的 SHA-256（写入 lastDiffAudits[stage].reviewedFileDigests），
+ * 终审复用判定时按「最后受审摘要」核验当前磁盘内容，防止 A 通过后、B 开工前被改写且
+ * 被 B 基线吸收的文件仅凭同名路径蒙混过关。
+ * ------------------------------------------------------------------ */
+
+const REVIEWED_DIGEST_MAX_FILE_BYTES = 32 * 1024 * 1024;
+
+function normalizeReviewedRel(raw) {
+  const rel = String(typeof raw === "string" ? raw : raw?.path ?? raw?.file ?? "")
+    .replace(/\\/gu, "/")
+    .replace(/^\.\//u, "");
+  if (!rel || rel === "." || rel.startsWith("/") || rel.split("/").includes("..")) return "";
+  return rel;
+}
+
+function reviewedPathKey(rel) {
+  return process.platform === "win32" ? rel.toLowerCase() : rel;
+}
+
+/** 按工作区相对路径计算内容 SHA-256；文件不存在记为 null，其它不可读/过大情况不写入结果（判定时按未核验处理）。 */
+export async function computeWorkspaceFileDigests(workspaceRoot, entries = []) {
+  const out = {};
+  const root = typeof workspaceRoot === "string" && workspaceRoot ? path.resolve(workspaceRoot) : "";
+  if (!root) return out;
+  const seen = new Set();
+  for (const entry of Array.isArray(entries) ? entries : []) {
+    const rel = normalizeReviewedRel(entry);
+    if (!rel) continue;
+    const abs = path.resolve(root, rel);
+    const relative = path.relative(root, abs);
+    if (!relative || relative.startsWith("..") || path.isAbsolute(relative) ||
+        (process.platform === "win32" && relative.includes(":"))) continue;
+    const key = reviewedPathKey(rel);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    try {
+      const st = await statFile(abs);
+      if (!st.isFile()) { out[key] = null; continue; }
+      if (st.size > REVIEWED_DIGEST_MAX_FILE_BYTES) continue;
+      const bytes = await readFileBytes(abs);
+      out[key] = createHash("sha256").update(bytes).digest("hex");
+    } catch (error) {
+      const code = error?.code;
+      if (code === "ENOENT" || code === "ENOTDIR") out[key] = null;
+    }
+  }
+  return out;
+}
+
+/** R3 P2-7：快照身份键（模式 + 树对象/清单摘要）；两次采集键一致才视为同一工作区状态。 */
+export function reviewedSnapshotIdentityKey(snapshot) {
+  if (!snapshot || snapshot.ok !== true) return "";
+  const key = snapshot.mode === "git" ? snapshot.treeSha : snapshot.mode === "manifest" ? snapshot.manifestDigest : "";
+  return typeof key === "string" && key ? `${snapshot.mode}:${key}` : "";
+}
+
+function sameReviewedDigestMap(a, b) {
+  const keysA = Object.keys(a ?? {});
+  const keysB = Object.keys(b ?? {});
+  if (keysA.length !== keysB.length) return false;
+  for (const key of keysA) {
+    if (!Object.prototype.hasOwnProperty.call(b, key) || a[key] !== b[key]) return false;
+  }
+  return true;
+}
+
+/**
+ * R3 P2-7：受审文件摘要必须与用于展示差异的固定快照同源。
+ * 顺序：取实时摘要 D1 → 重采快照核对仍是差异快照同一身份 → 再取摘要 D2。
+ * 任一环节不一致或无法核验即返回 ok:false，由调用方作废整份差异并重采（fail-closed），
+ * 避免把差异之外的新版本记成「已受审」。
+ */
+export async function computeSnapshotBoundFileDigests({
+  workspaceRoot = "",
+  entries = [],
+  snapshot = null,
+  recaptureSnapshot = null,
+} = {}) {
+  const expectedKey = reviewedSnapshotIdentityKey(snapshot);
+  if (!expectedKey) return { ok: false, reason: "snapshot-identity-unavailable" };
+  const list = Array.isArray(entries) ? entries : [];
+  if (list.length === 0) return { ok: true, digests: {}, snapshotKey: expectedKey };
+  if (typeof recaptureSnapshot !== "function") return { ok: false, reason: "snapshot-verify-unavailable" };
+  let first = null;
+  try {
+    first = await computeWorkspaceFileDigests(workspaceRoot, list);
+  } catch (error) {
+    return { ok: false, reason: "digest-read-failed", detail: String(error?.message ?? error) };
+  }
+  let after = null;
+  try {
+    after = await recaptureSnapshot();
+  } catch (error) {
+    return { ok: false, reason: "snapshot-recapture-failed", detail: String(error?.message ?? error) };
+  }
+  const actualKey = reviewedSnapshotIdentityKey(after);
+  if (!actualKey) return { ok: false, reason: "snapshot-recapture-unavailable" };
+  if (actualKey !== expectedKey) {
+    return { ok: false, reason: "snapshot-changed-during-digest-capture", expected: expectedKey, actual: actualKey };
+  }
+  let second = null;
+  try {
+    second = await computeWorkspaceFileDigests(workspaceRoot, list);
+  } catch (error) {
+    return { ok: false, reason: "digest-read-failed", detail: String(error?.message ?? error) };
+  }
+  if (!sameReviewedDigestMap(first, second)) return { ok: false, reason: "digest-changed-during-snapshot-verify" };
+  return { ok: true, digests: first, snapshotKey: expectedKey };
+}
+
+/**
+ * 多阶段融合覆盖核验：对全任务基线至今改动过的每个文件，取「最后受审」审计记录的内容摘要，
+ * 与当前磁盘内容逐字节比对；缺失摘要（含升级前的旧审计）或摘要不一致均视为未受审。
+ */
+export async function findInterStageUnreviewedFiles({ task, stages = [], changedFiles = [] } = {}) {
+  const reviewed = new Map();
+  for (const stage of Array.isArray(stages) ? stages : []) {
+    const audit = task?.lastDiffAudits?.[stage?.id];
+    if (!audit || typeof audit !== "object") continue;
+    const auditAt = Number.isFinite(audit.at)
+      ? audit.at
+      : (Number.isFinite(audit.currentSnapshot?.at) ? audit.currentSnapshot.at : 0);
+    const rawDigests = audit.reviewedFileDigests && typeof audit.reviewedFileDigests === "object"
+      ? audit.reviewedFileDigests
+      : null;
+    // R3 P2-7：摘要带绑定快照身份时，必须与该审计的差异快照一致；对不上说明摘要非同一快照来源，按未受审处理。
+    const boundSnapshotKey = typeof audit.reviewedDigestsSnapshotKey === "string" ? audit.reviewedDigestsSnapshotKey : "";
+    const auditSnapshotKey = reviewedSnapshotIdentityKey(audit.currentSnapshot);
+    const digests = !boundSnapshotKey || (auditSnapshotKey && auditSnapshotKey === boundSnapshotKey) ? rawDigests : null;
+    for (const f of Array.isArray(audit.changedFiles) ? audit.changedFiles : []) {
+      const rel = normalizeReviewedRel(f);
+      if (!rel) continue;
+      const key = reviewedPathKey(rel);
+      const prior = reviewed.get(key);
+      if (prior && prior.at > auditAt) continue;
+      const hasDigest = Boolean(digests && Object.prototype.hasOwnProperty.call(digests, key));
+      reviewed.set(key, { at: auditAt, hasDigest, digest: hasDigest ? digests[key] : undefined });
+    }
+  }
+  const changed = (Array.isArray(changedFiles) ? changedFiles : [])
+    .map((f) => normalizeReviewedRel(f))
+    .filter(Boolean);
+  if (changed.length === 0) return [];
+  const liveDigests = await computeWorkspaceFileDigests(task?.workspaceRoot, changed);
+  const unreviewed = [];
+  for (const rel of changed) {
+    const key = reviewedPathKey(rel);
+    const record = reviewed.get(key);
+    if (!record || !record.hasDigest) { unreviewed.push(rel); continue; }
+    if (!Object.prototype.hasOwnProperty.call(liveDigests, key)) { unreviewed.push(rel); continue; }
+    if (liveDigests[key] !== record.digest) unreviewed.push(rel);
+  }
+  return unreviewed;
 }
 
 /**

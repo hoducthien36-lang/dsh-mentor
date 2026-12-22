@@ -73,6 +73,8 @@ export const ERR = Object.freeze({
   // 持久化
   REVISION_CONFLICT: "E_REVISION_CONFLICT",
   STATE_CORRUPT: "E_STATE_CORRUPT",
+  // R3D P2：面板命令持久化失败（dispatchCommand 返回此码，不再内联字面量）
+  PERSIST_FAILED: "E_PERSIST_FAILED",
   // 任务定位（预期状态，不是内部故障）
   NO_TASK: "E_NO_TASK",
   WORKSPACE_REQUIRED: "E_WORKSPACE_REQUIRED",

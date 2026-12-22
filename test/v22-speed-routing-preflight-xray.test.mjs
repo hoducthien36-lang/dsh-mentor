@@ -651,7 +651,11 @@ test("V22-09 (M3): planning 档位切换器可见性、瓶颈 X-Ray 遥测、/me
 
     // 4) UI 锚点 + 卫生红线
     const clientSrc = await readFile(path.resolve(import.meta.dirname, "../lib/client.js"), "utf8");
-    assert.match(clientSrc, /\(v21Chips\.length \|\| canSwitchProfile\)/, "planning 期档位切换器必须独立可见");
+    assert.match(
+      clientSrc,
+      /\(v21Chips\.length \|\| canSwitchProfile\)|!\['archived','completed'\]\.includes\(task\.phase\)[\s\S]{0,160}mt-v21-profile-switch/,
+      "planning 期档位切换器必须独立可见",
+    );
     assert.match(clientSrc, /CAS 缓存 /);
     assert.match(clientSrc, /审阅占 /);
     assert.equal(existsSync(path.resolve(import.meta.dirname, "../lib/index.js.bak-20261122-before-verify-schema")), false, "遗留 .bak 必须清理");

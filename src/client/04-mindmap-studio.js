@@ -1,11 +1,31 @@
-  const MM_ROOT_W = 126;
-  const MM_ROOT_H = 58;
-  const MM_STAGE_W = 156;
-  const MM_STAGE_H = 62;
+  // A stage may have earlier attempts. Use one snapshot for every progress view.
+  function currentStageRuns(task) {
+    const latest = new Map();
+    for (const run of Array.isArray(task?.nodeRuns) ? task.nodeRuns : []) {
+      if (!run?.stageId) continue;
+      const previous = latest.get(run.stageId);
+      if (!previous || Number(run.attempt || 0) >= Number(previous.attempt || 0)) {
+        latest.set(run.stageId, run);
+      }
+    }
+    return latest;
+  }
+
+  function visibleStageStatus(task, run) {
+    const status = run?.status || 'pending';
+    if (!['running', 'executing', 'in_progress'].includes(status)) return status;
+    if (task.enabled === false) return 'stopped';
+    return task.phase === 'paused' ? 'paused' : status;
+  }
+
+  const MM_ROOT_W = 36;
+  const MM_ROOT_H = 36;
+  const MM_STAGE_W = 168;
+  const MM_STAGE_H = 66;
   const MM_LEAF_W = 142;
   const MM_LEAF_H = 22;
-  const MM_COL_GAP = 26;
-  const MM_ROW_GAP = 12;
+  const MM_COL_GAP = 64;
+  const MM_ROW_GAP = 18;
   const MM_LEAF_GAP = 6;
   const MM_PAD = 10;
 
@@ -68,8 +88,7 @@
    */
   function layoutMindMap(task, { showLeaves = false } = {}) {
     const stages = Array.isArray(task?.stages) ? task.stages : [];
-    const runs = Array.isArray(task?.nodeRuns) ? task.nodeRuns : [];
-    const runById = new Map(runs.filter(Boolean).map((r) => [r.stageId, r]));
+    const runById = currentStageRuns(task);
     const claimById = new Map();
     for (const c of (task?.progress?.claims || [])) {
       if (c && c.id) claimById.set(c.id, c);
@@ -141,7 +160,9 @@
     const rootY = Math.round((totalHeight - MM_ROOT_H) / 2);
     const root = { id: '__root__', x: rootX, y: rootY, w: MM_ROOT_W, h: MM_ROOT_H };
 
-    const stageXBase = rootX + MM_ROOT_W + MM_COL_GAP;
+    // A shared starting point is useful only when several branches start in parallel.
+    const showRoot = stages.filter(stage => !parentsOf.get(stage.id)?.length).length > 1;
+    const stageXBase = showRoot ? rootX + MM_ROOT_W + MM_COL_GAP : MM_PAD;
     const stageStepX = MM_STAGE_W + MM_COL_GAP;
     const nodePos = new Map();
     const nodes = [];
@@ -157,7 +178,7 @@
         const slotH = heights[idx];
         const y = Math.round(cursorY + (slotH - MM_STAGE_H) / 2);
         const run = runById.get(stage.id);
-        const status = (run && run.status) || 'pending';
+        const status = visibleStageStatus(task, run);
         const tone = dagNodeTone(status);
         const item = { id: stage.id, stage, run, status, tone, x, y, w: MM_STAGE_W, h: MM_STAGE_H, col };
         nodePos.set(stage.id, item);
@@ -186,6 +207,7 @@
     for (const node of nodes) {
       const deps = parentsOf.get(node.id) || [];
       if (deps.length === 0) {
+        if (!showRoot) continue;
         const x1 = root.x + root.w;
         const y1 = Math.round(root.y + root.h / 2);
         const x2 = node.x;
@@ -218,7 +240,7 @@
     const maxLeafRight = leaves.reduce((m, l) => Math.max(m, l.x + l.w), maxNodeRight);
     const width = maxLeafRight + MM_PAD;
 
-    return { root, nodes, leaves, edges, width, height: totalHeight, parentsOf, childrenOf };
+    return { root, showRoot, nodes, leaves, edges, width, height: totalHeight, parentsOf, childrenOf };
   }
 
   /** 计算点击聚焦时，属于目标节点上下游链路的节点集合 */
@@ -280,11 +302,11 @@
 
   function computeTraceWaterfall(task) {
     const stages = Array.isArray(task?.stages) ? task.stages : [];
-    const runs = Array.isArray(task?.nodeRuns) ? task.nodeRuns : [];
+    const runs = currentStageRuns(task);
     const audits = task?.lastDiffAudits && typeof task.lastDiffAudits === 'object' ? task.lastDiffAudits : {};
     let totalAdded = 0, totalRemoved = 0, totalImpacted = 0, totalSlop = 0;
     const segments = stages.map((st) => {
-      const run = runs.find((r) => r?.stageId === st.id);
+      const run = runs.get(st.id);
       const audit = audits[st.id];
       const added = Number(audit?.totalAddedLines || 0);
       const removed = Number(audit?.totalRemovedLines || 0);
@@ -294,8 +316,8 @@
       totalRemoved += removed;
       totalImpacted += impacted;
       totalSlop += slop;
-      const status = run?.status || 'pending';
-      const tone = status === 'accepted' ? 'ok' : status === 'rework' ? 'warn' : status === 'failed' ? 'err' : 'live';
+      const status = visibleStageStatus(task, run);
+      const tone = status === 'failed' ? 'err' : dagNodeTone(status);
       return {
         stageId: st.id,
         title: st.title || st.id,
@@ -326,7 +348,7 @@
     if (task.phase === 'paused') return { label: '恢复暂停任务', command: '/mentor resume' };
     if (openBlocking.length > 0) return { label: '查看并解决 ' + openBlocking.length + ' 项阻塞缺陷', command: '请优先修复未关闭的 blocking 缺陷并附 Hashline 锚点重新上报。' };
     if (task.phase === 'completed') return { label: '导出签名验证收据', command: '/mentor receipt' };
-    const rework = (task.nodeRuns || []).find((r) => r?.status === 'rework');
+    const rework = [...currentStageRuns(task).values()].find(run => run.status === 'rework');
     if (rework) return { label: '归因并修复 ' + rework.stageId, command: '/mentor blame ' + rework.stageId };
     return { label: '查看影响面与进度', command: '/mentor blast' };
   }
@@ -348,43 +370,34 @@
       '<details><summary>完整任务快照 JSON</summary><pre>' + safe(JSON.stringify(task || {}, null, 2).slice(0, 64000)) + '</pre></details></body></html>';
   }
 
-  function quoteTextToComposer(text) {
+  async function quoteTextToComposer(text) {
     const value = String(text ?? '').trim();
     if (!value) return { ok: false, mode: 'empty' };
     try {
       if (typeof document !== 'undefined') {
-        const candidates = [
-          ...document.querySelectorAll('[data-composer-seat] textarea, [data-composer-seat] [contenteditable="true"], textarea, [contenteditable="true"][role="textbox"]'),
-        ].filter((el) => !el.closest?.('.mt-work'));
-        const input = candidates[0] || null;
+        const candidates = [...document.querySelectorAll('[data-composer-seat] textarea')]
+          .filter(el => !el.disabled && !el.readOnly && !el.closest('.mt-work,[inert],[aria-hidden="true"]') &&
+            el.getClientRects().length && getComputedStyle(el).visibility === 'visible');
+        const input = candidates.length === 1 ? candidates[0] : null;
         if (input) {
-          if ('value' in input) {
-            const sep = input.value && !input.value.endsWith('\n') ? '\n' : '';
-            const nextVal = input.value + sep + value;
-            const proto = typeof HTMLTextAreaElement !== 'undefined' && input instanceof HTMLTextAreaElement
-              ? HTMLTextAreaElement.prototype
-              : (typeof HTMLInputElement !== 'undefined' ? HTMLInputElement.prototype : null);
-            const nativeSetter = proto ? Object.getOwnPropertyDescriptor(proto, 'value')?.set : null;
-            if (nativeSetter) nativeSetter.call(input, nextVal);
-            else input.value = nextVal;
-            input.dispatchEvent(new Event('input', { bubbles: true }));
-          } else {
-            input.textContent = (input.textContent || '') + '\n' + value;
-            input.dispatchEvent(new Event('input', { bubbles: true }));
-          }
+          const sep = input.value && !input.value.endsWith('\n') ? '\n' : '';
+          const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
+          if (setter) setter.call(input, input.value + sep + value);
+          else input.value += sep + value;
+          input.dispatchEvent(new Event('input', { bubbles: true }));
           input.focus?.();
           return { ok: true, mode: 'composer' };
         }
       }
       if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-        void navigator.clipboard.writeText(value);
+        await navigator.clipboard.writeText(value);
         return { ok: true, mode: 'clipboard' };
       }
     } catch {}
     return { ok: false, mode: 'failed' };
   }
 
-  function MindMapView({ task, claims, checkpoints, busy, rollbackBusy, onPreviewRollback }) {
+  function MindMapView({ task, claims, checkpoints, busy, rollbackBusy, onPreviewRollback, footerAction }) {
     const stages = Array.isArray(task?.stages) ? task.stages : [];
     const [showLeaves, setShowLeaves] = React.useState(() => stages.length <= 2);
     const [selectedId, setSelectedId] = React.useState(null);
@@ -396,6 +409,7 @@
     const [rewindOpen, setRewindOpen] = React.useState(false);
     const [rewindPostmortem, setRewindPostmortem] = React.useState('');
     const [toastMsg, setToastMsg] = React.useState('');
+    const [viewHeight, setViewHeight] = React.useState(0);
     const [viewWidth, setViewWidth] = React.useState(0);
     const viewportRef = React.useRef(null);
     const dragRef = React.useRef(null);
@@ -420,6 +434,9 @@
       try { ensureStyle(el); } catch {}
       const measure = () => {
         const w = el.clientWidth || 0;
+        const style = getComputedStyle(el);
+        const cap = parseFloat(style.maxHeight);
+        if (Number.isFinite(cap)) setViewHeight(cap - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom));
         if (w > 0) setViewWidth((prev) => (Math.abs(prev - w) > 2 ? w : prev));
       };
       measure();
@@ -434,29 +451,19 @@
     const layout = layoutMindMap(task, { showLeaves });
     if (!layout.root) return null;
 
-    const autoZoom = viewWidth > 40 && layout.width > (viewWidth - 20)
-      ? Math.max(0.45, Math.min(1, Math.floor(((viewWidth - 22) / layout.width) * 100) / 100))
-      : 1;
+    const autoZoom = Math.min(1,
+      viewWidth > 40 ? (viewWidth - 22) / layout.width : 1,
+      viewHeight > 40 ? viewHeight / layout.height : 1);
     const zoom = manualZoom === null ? autoZoom : manualZoom;
     const lod = mindMapSemanticLod(zoom);
 
-    const accepted = (task.nodeRuns || []).filter((r) => r && r.status === 'accepted').length;
     const focusSet = mindMapFocusSet(selectedId, layout.parentsOf, layout.childrenOf);
     const selectedNode = selectedId ? layout.nodes.find((n) => n.id === selectedId) : null;
     const claimById = new Map((claims || []).filter(Boolean).map((c) => [c.id, c]));
     const waterfall = computeTraceWaterfall(task);
-    const nextChip = suggestNextPromptChip(task);
-
-    // 按列计算波次泳道头（Wave 1, Wave 2...）
-    const waveColumns = [];
-    const seenCols = new Set();
-    for (const n of layout.nodes) {
-      const colKey = Math.round(n.x / 10) * 10;
-      if (!seenCols.has(colKey)) {
-        seenCols.add(colKey);
-        waveColumns.push({ x: n.x, idx: waveColumns.length + 1 });
-      }
-    }
+    const repeatedAction = (task.phase === 'paused' && footerAction === 'mentor_task_resume')
+      || (task.phase === 'awaiting-approval' && footerAction === 'mentor_task_approve');
+    const nextChip = repeatedAction || task.enabled === false ? null : suggestNextPromptChip(task);
 
     const stageHintText = (node) => {
       const pre = node.run?.lastPrecheck || task.lastPrechecks?.[node.id];
@@ -472,7 +479,7 @@
         const done = cids.filter((id) => claimById.get(id)?.proofs?.length).length;
         return { text: '验收 ' + done + '/' + cids.length + (node.run?.attempt > 1 ? ' · 第' + node.run.attempt + '轮' : ''), err: false };
       }
-      return { text: node.run?.attempt > 1 ? '第' + node.run.attempt + '轮' : dagStatusLabel(node.status), err: false };
+      return { text: node.run?.attempt > 1 ? '第' + node.run.attempt + '轮' : '', err: false };
     };
 
     const flashToast = (msg) => {
@@ -484,6 +491,12 @@
       }, 2400);
     };
 
+    const insertSuggestion = async (text, success) => {
+      const result = await quoteTextToComposer(text);
+      if (!result.ok) flashToast('无法填入输入框或复制到剪贴板');
+      else flashToast(result.mode === 'clipboard' ? '已复制到剪贴板' : success);
+    };
+
     const toggleSelect = (id) => {
       setTimelineExpanded(false);
       setRewindOpen(false);
@@ -493,7 +506,12 @@
       const base = cur === null ? autoZoom : cur;
       return Math.max(0.45, Math.min(1.55, Math.round((base + delta) * 100) / 100));
     });
-    const resetView = () => { setManualZoom(null); setPan({ x: 0, y: 0 }); };
+    const resetView = () => {
+      setManualZoom(null);
+      setPan({ x:0, y:0 });
+      setSelectedId(null);
+      viewportRef.current?.scrollTo?.(0,0);
+    };
 
     React.useEffect(() => {
       const el = viewportRef.current;
@@ -552,20 +570,6 @@
     const matrixTransform = 'matrix(' + zoom + ',0,0,' + zoom + ',' + Math.round(pan.x) + ',' + Math.round(pan.y) + ')';
 
     return h('div', { className: 'mt-mm-shell', 'data-mindmap': '1', 'data-lod': lod, tabIndex: 0, onKeyDown: handleKeyDown },
-      h('div', { className: 'mt-mm-bar' },
-        h('div', { className: 'mt-mm-legend' },
-          h('span', { className: 'mt-mm-lod-pill', 'data-lod-pill': lod, title: '三段式语义缩放：宏观(<75%) / 中观(75-115%) / 微观(>115%)' }, mindMapLodLabel(lod)),
-          h('span', { className: 'mt-mm-legend-item' }, h('i', { className: 'mt-mm-legend-dot', 'data-tone': 'ok' }), '通过'),
-          h('span', { className: 'mt-mm-legend-item' }, h('i', { className: 'mt-mm-legend-dot', 'data-tone': 'live' }), '进行中'),
-          h('span', { className: 'mt-mm-legend-item' }, h('i', { className: 'mt-mm-legend-dot', 'data-tone': 'warn' }), '返工'),
-          toastMsg ? h('span', { className: 'mt-mm-legend-item', style: { color: 'var(--mt-accent)' } }, '· ' + toastMsg) : null),
-        h('div', { className: 'mt-mm-tools' },
-          h('button', { type: 'button', className: 'mt-mm-tool' + (showLeaves ? ' active' : ''), 'aria-pressed': showLeaves, onClick: () => setShowLeaves((v) => !v), title: '展开或收期末梢验收与变更分支' }, showLeaves ? '收起分支' : '展开分支'),
-          h('button', { type: 'button', className: 'mt-mm-tool' + (showWaterfall ? ' active' : ''), 'aria-pressed': showWaterfall, onClick: () => setShowWaterfall((v) => !v), title: '切换底部 Trace Waterfall 指标条' }, '瀑布流'),
-          h('button', { type: 'button', className: 'mt-mm-tool', onClick: handleExportHtml, title: '一键导出离线 HTML 审计简报' }, '导出'),
-          h('button', { type: 'button', className: 'mt-mm-tool', onClick: () => stepZoom(-0.15), 'aria-label': '缩小导图', title: '缩小 (可切换宏观 LOD)' }, '−'),
-          h('button', { type: 'button', className: 'mt-mm-tool' + (manualZoom === null && pan.x === 0 && pan.y === 0 ? ' active' : ''), onClick: resetView, 'aria-label': '自动适应视口', title: 'Fit 自适应视口 (快捷键 F)' }, Math.round(zoom * 100) + '%'),
-          h('button', { type: 'button', className: 'mt-mm-tool', onClick: () => stepZoom(0.15), 'aria-label': '放大导图', title: '放大 (可切换微观 LOD)' }, '+'))),
       h('div', {
         className: 'mt-mm-viewport',
         ref: viewportRef,
@@ -580,20 +584,21 @@
           className: 'mt-mm-stage',
           style: {
             width: Math.ceil(layout.width * zoom) + 'px',
-            height: Math.ceil((layout.height + 24) * zoom) + 'px',
+            height: Math.ceil(layout.height * zoom) + 'px',
           },
         },
           h('div', {
+            className: 'mt-mm-canvas',
             style: {
               position: 'relative',
               width: layout.width + 'px',
-              height: (layout.height + 24) + 'px',
+              height: layout.height + 'px',
               transform: matrixTransform,
               transformOrigin: '0 0',
+              transition: panning ? 'none' : undefined,
             },
           },
-            waveColumns.map((w) => h('span', { key: 'wave-' + w.idx, className: 'mt-mm-wave-label', style: { left: w.x + 'px' } }, 'Wave ' + w.idx)),
-            h('div', { style: { position: 'relative', top: '20px', width: layout.width + 'px', height: layout.height + 'px' } },
+            h('div', {style:{position:'relative',width:layout.width+'px',height:layout.height+'px'}},
             h('svg', { className: 'mt-mm-svg', width: layout.width, height: layout.height, 'aria-hidden': 'true' },
               layout.edges.map((e) => {
                 const isFocused = !focusSet || (e.kind === 'leaf'
@@ -617,19 +622,11 @@
                     'data-dim': isFocused ? undefined : '1',
                   }));
               })),
-            h('button', {
-              type: 'button',
-              className: 'mt-mm-node mt-mm-root',
-              'data-mindmap-root': '1',
-              style: { left: layout.root.x + 'px', top: layout.root.y + 'px', width: layout.root.w + 'px', height: layout.root.h + 'px' },
-              onClick: () => setSelectedId(null),
-              title: task.objective || '任务总目标',
-            },
-              h('span', { className: 'mt-mm-node-top' },
-                h('span', { className: 'mt-mm-node-id' }, '目标'),
-                h('span', { className: 'mt-mm-node-stat mt-num' }, accepted + '/' + stages.length)),
-              h('span', { className: 'mt-mm-node-title' }, task.objective || '导师任务'),
-              h('span', { className: 'mt-mm-node-sub' }, labelStatus(task.phase) + (task.planVersion ? ' · v' + task.planVersion : ''))),
+            layout.showRoot ? h('button', {
+              type:'button', className:'mt-mm-node mt-mm-root', 'data-mindmap-root':'1',
+              style:{left:layout.root.x+'px', top:layout.root.y+'px', width:layout.root.w+'px', height:layout.root.h+'px'},
+              onClick:()=>setSelectedId(null), title:task.objective || '任务总目标', 'aria-label':'显示全部分支',
+            }, panelIcon('branch',20)) : null,
             layout.nodes.map((node) => {
               const hint = stageHintText(node);
               const audit = task.lastDiffAudits?.[node.id];
@@ -642,6 +639,7 @@
                 type: 'button',
                 className: 'mt-mm-node mt-mm-stage-node',
                 'data-stage-id': node.id,
+                'data-status': node.status,
                 'data-tone': node.tone,
                 'data-heat': heat,
                 'data-selected': isSelected ? '1' : undefined,
@@ -649,21 +647,27 @@
                 'aria-pressed': isSelected,
                 style: { left: node.x + 'px', top: node.y + 'px', width: node.w + 'px', height: node.h + 'px' },
                 onClick: () => toggleSelect(node.id),
-                title: (node.stage.title || node.id) + ' · ' + dagStatusLabel(node.status),
+                title: ['第 ' + (node.col+1) + ' 批', node.id, node.stage.title, dagStatusLabel(node.status), hint.text].filter(Boolean).join(' · '),
+                'aria-label': [node.stage.title || node.id, dagStatusLabel(node.status), hint.text].filter(Boolean).join('，'),
               },
-                h('span', { className: 'mt-mm-node-top' },
-                  h('span', { className: 'mt-mm-node-id' }, node.id),
-                  h('span', { className: 'mt-mm-node-stat', 'data-tone': node.tone }, dagStatusLabel(node.status))),
-                h('span', { className: 'mt-mm-node-title' }, node.stage.title || node.id),
-                h('span', { className: 'mt-mm-node-sub', 'data-err': hint.err ? '1' : undefined }, hint.text),
+                h('span', {className:'mt-node-symbol', 'aria-hidden':true},
+                  node.tone === 'ok' ? panelIcon('check',17)
+                    : node.tone === 'warn' || node.status === 'failed' ? panelIcon('issues',17)
+                    : node.tone === 'live' ? h('i')
+                    : panelIcon(node.status === 'paused' ? 'pause' : 'clock',17)),
+                h('span', {className:'mt-node-copy'},
+                  h('span', {className:'mt-mm-node-title'}, node.stage.title || node.id),
+                  h('span', {className:'mt-node-caption', 'data-err':hint.err ? '1' : undefined},
+                    h('span', {className:'mt-mm-node-stat'}, dagStatusLabel(node.status)),
+                    hint.text ? h('span', {className:'mt-mm-node-sub'}, hint.text) : null)),
                 lod === 'micro'
                   ? h('span', { className: 'mt-mm-micro-chips', 'data-micro-detail': '1' },
                       audit?.blastRadius?.totalImpactedFiles ? h('span', { className: 'mt-mm-micro-chip' }, '影响 ' + audit.blastRadius.totalImpactedFiles) : null,
                       audit?.slopScan && !audit.slopScan.ok ? h('span', { className: 'mt-mm-micro-chip' }, 'Slop ' + audit.slopScan.duplicateBlocks.length) : null,
-                      node.run?.attempt > 1 ? h('span', { className: 'mt-mm-micro-chip' }, node.run.attempt + ' attempts') : null)
+                      node.run?.attempt > 1 ? h('span', { className: 'mt-mm-micro-chip' }, '第 ' + node.run.attempt + ' 次') : null)
                   : null);
             }),
-            lod !== 'macro' ? layout.leaves.map((leaf) => {
+            layout.leaves.map((leaf) => {
               const isDim = Boolean(focusSet && !focusSet.has(leaf.stageId));
               return h('div', {
                 key: leaf.id,
@@ -673,7 +677,23 @@
                 style: { left: leaf.x + 'px', top: leaf.y + 'px', maxWidth: leaf.w + 'px', height: leaf.h + 'px' },
                 title: leaf.title || leaf.text,
               }, leaf.text);
-            }) : null)))),
+            }))))),
+      h('div', {className:'mt-mm-bar'},
+        h('div', {className:'mt-mm-tools',role:'group','aria-label':'导图工具'},
+          h('button', {type:'button',className:'mt-mm-tool','aria-pressed':showLeaves,
+            title:'验收与变更分支','aria-label':'验收与变更分支',onClick:()=>setShowLeaves(v=>!v)},panelIcon('split')),
+          h('button', {type:'button',className:'mt-mm-tool','aria-pressed':showWaterfall,
+            title:'工作量与变更统计','aria-label':'工作量与变更统计',onClick:()=>setShowWaterfall(v=>!v)},panelIcon('bars')),
+          h('button', {type:'button',className:'mt-mm-tool',title:'导出离线审计简报','aria-label':'导出离线审计简报',onClick:handleExportHtml},panelIcon('export')),
+          nextChip ? h('button', {type:'button',className:'mt-mm-tool mt-mm-next-chip','data-next-chip':'1',
+            title:'填入输入框 · '+nextChip.label,'aria-label':'填入输入框 · '+nextChip.label,
+            onClick:()=>insertSuggestion(nextChip.command,'已填入下一步建议')},panelIcon('arrow',15),h('span',null,nextChip.label)) : null),
+        toastMsg ? h('span',{className:'mt-mm-feedback',role:'status'},toastMsg) : null,
+        h('div', {className:'mt-mm-tools',role:'group','aria-label':'导图缩放'},
+          h('button',{type:'button',className:'mt-mm-tool','aria-label':'缩小导图',onClick:()=>stepZoom(-0.15)},panelIcon('minus',14)),
+          h('button',{type:'button',className:'mt-mm-tool mt-mm-lod-pill','data-lod-pill':lod,
+            title:mindMapLodLabel(lod)+' · 适应视口 (F)','aria-label':'自动适应视口',onClick:resetView},Math.round(zoom*100)+'%'),
+          h('button',{type:'button',className:'mt-mm-tool','aria-label':'放大导图',onClick:()=>stepZoom(0.15)},panelIcon('plus',14)))),
       selectedNode
         ? (() => {
             const st = selectedNode.stage;
@@ -688,14 +708,14 @@
               (audit ? ' 变更=' + (audit.totalChangedFiles || 0) + '文件(+' + (audit.totalAddedLines || 0) + '/-' + (audit.totalRemovedLines || 0) + ')' : '');
             return h('div', { className: 'mt-mm-inspector', 'data-mindmap-inspector': st.id },
               h('div', { className: 'mt-mm-insp-head' },
-                h('span', { className: 'mt-pill' }, st.id),
+                h('span', { className: 'mt-pill' }, '第 ' + (selectedNode.col+1) + ' 批 · ' + st.id),
                 h('span', { className: 'mt-mm-insp-title' }, st.title || st.id),
                 h('button', {
                   type: 'button',
                   className: 'mt-pill',
                   onClick: () => setTimelineExpanded((v) => !v),
                   title: '切换聚合 ↔ 展开尝试时间线',
-                }, dagStatusLabel(selectedNode.status) + ' · ' + attempts + ' attempts ' + (timelineExpanded ? '▴' : '▾')),
+                }, dagStatusLabel(selectedNode.status) + ' · ' + attempts + ' 次尝试 ' + (timelineExpanded ? '▴' : '▾')),
                 canRollback
                   ? h('button', { type: 'button', className: 'mt-chip-btn', disabled: busy || rollbackBusy, onClick: () => onPreviewRollback(st.id) }, rollbackBusy ? '预览中…' : '预览回滚')
                   : null,
@@ -710,7 +730,7 @@
                 ? h('div', { className: 'mt-mm-timeline', 'data-attempt-timeline': '1' },
                     stageReviews.length
                       ? stageReviews.map((rv, i) => h('div', { key: rv.id || i, className: 'mt-mm-timeline-row' },
-                          h('span', null, 'Attempt ' + (rv.scope?.attempt || (i + 1)) + ' · ' + labelStatus(rv.verdict)),
+                          h('span', null, '第 ' + (rv.scope?.attempt || (i + 1)) + ' 次 · ' + labelStatus(rv.verdict)),
                           h('span', { className: 'mt-num' }, (rv.findings?.length || 0) + ' finding · ' + clockText(rv.at))))
                       : h('div', { className: 'mt-mm-timeline-row' }, '当前共 ' + attempts + ' 轮尝试，暂无历史审查记录。'))
                 : null,
@@ -727,10 +747,7 @@
                 h('button', {
                   type: 'button',
                   className: 'mt-chip-btn',
-                  onClick: () => {
-                    const res = quoteTextToComposer(quotePayload);
-                    flashToast(res.mode === 'composer' ? '已引用到输入框' : res.mode === 'clipboard' ? '已复制节点摘要' : '未找到输入框且无法写入剪贴板');
-                  },
+                  onClick: () => insertSuggestion(quotePayload, '已引用到输入框'),
                 }, '引用到输入框'),
                 h('button', {
                   type: 'button',
@@ -742,14 +759,17 @@
                     h('input', {
                       type: 'text',
                       className: 'mt-mm-rewind-input',
-                      placeholder: '可选：写入给未来分支的失败复盘（SendDMail Postmortem）',
+                      placeholder: '可选，给新分支留一条复盘说明',
                       value: rewindPostmortem,
                       onChange: (e) => setRewindPostmortem(e.target.value),
                     }),
                     h('div', { className: 'mt-work-row' },
-                      h('button', { type: 'button', className: 'mt-chip-btn', onClick: () => { quoteTextToComposer('/mentor rewind ' + st.id + ' --code'); flashToast('已生成仅代码回退命令'); } }, '仅回退代码'),
-                      h('button', { type: 'button', className: 'mt-chip-btn', onClick: () => { quoteTextToComposer('/mentor rewind ' + st.id + ' --context' + (rewindPostmortem ? ' --postmortem ' + rewindPostmortem : '')); flashToast('已生成仅对话分叉命令'); } }, '仅回退对话'),
-                      h('button', { type: 'button', className: 'mt-chip-btn', onClick: () => { quoteTextToComposer('/mentor rewind ' + st.id + ' --both' + (rewindPostmortem ? ' --postmortem ' + rewindPostmortem : '')); flashToast('已生成同步回退+分叉命令'); } }, '同步回退并分叉')))
+                      [['code','仅回退代码'],['context','仅回退对话'],['both','同步回退并分叉']].map(([mode,label]) => {
+                        const note = mode !== 'code' && rewindPostmortem ? ' --postmortem ' + rewindPostmortem : '';
+                        const command = '/mentor rewind ' + st.id + ' --' + mode + note;
+                        return h('button', {key:mode, type:'button', className:'mt-chip-btn',
+                          onClick:()=>insertSuggestion(command, '已填入回退命令')}, label);
+                      })))
                 : null);
           })()
         : null,
@@ -769,18 +789,6 @@
                 style: { flexGrow: Math.max(1, seg.attempts + Math.min(5, Math.floor(seg.churn / 20))) },
                 title: seg.stageId + ' · ' + seg.attempts + ' 轮 · ' + seg.churn + ' 行变动',
               }))))
-        : null,
-      nextChip
-        ? h('div', { style: { marginTop: '6px', display: 'flex', justifyContent: 'flex-end' } },
-            h('button', {
-              type: 'button',
-              className: 'mt-mm-next-chip',
-              'data-next-chip': '1',
-              onClick: () => {
-                quoteTextToComposer(nextChip.command);
-                flashToast('已填入下一步建议');
-              },
-            }, '下一步 · ' + nextChip.label))
         : null);
   }
 

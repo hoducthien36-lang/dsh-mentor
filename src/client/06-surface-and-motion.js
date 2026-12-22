@@ -227,6 +227,7 @@
         ? Boolean(window.matchMedia('(prefers-reduced-motion: reduce)')?.matches)
         : false;
       globalThis.__mtDiag={...(globalThis.__mtDiag||{}),motionPolicy:policy,systemReducedMotion:systemReduced};
+      // 用户在外观里显式选择「纸张(paper)」缩放收放动效时尊重显式意图，不因 Windows MinAnimate=0 静默吞掉
       if(policy!=='paper'){
         if(state.scene){state.scene.layer.remove();state.scene=null;cancelAnimationFrame(state.frame);}
         if(policy==='off'||systemReduced||previous===null||previous===open){settle();return;}
@@ -286,24 +287,30 @@
     return h(React.Fragment, null,
       h('span', {ref:anchor, hidden:true, 'data-mentor-anchor':''}),
       position ? portalTo(h('section', {...props, ref:panel, 'aria-hidden':!open, 'data-appearance-theme':appearance.theme,
+        'data-motion-policy':appearance.motion,
         ...(compact ? {'data-compact':'1'} : {}),
+        'data-short':parseFloat(position.maxHeight) < 455 ? '1' : undefined,
         style:{...position,visibility:'hidden',transformOrigin:'50% 50%','--mt-panel-alpha':panelAlpha,'--mt-panel-blur':panelBlur+'px',backgroundColor:'rgba(var(--mt-panel-rgb,250,250,252), '+panelAlpha+')',backdropFilter:backdrop,WebkitBackdropFilter:backdrop}}, children), document.body) : null);
   }
   function TaskPicker({live, minCount = 2}) {
-    if (!live.tasks || live.tasks.length < minCount) return null;
-    return h('select', {className:'mt-work-picker', 'aria-label':'选择导师任务', value:liveState.taskId || '', disabled:live.busy, onChange:e=>selectTask(e.target.value)},
+    const tasks=Array.isArray(live.tasks)?live.tasks.filter(t=>t&&t.taskId):[];
+    // 没有可选项时不渲染切换器（即使 liveState.taskId 仍记着已选/失效任务）。
+    if (!tasks.length) return null;
+    const selected=liveState.taskId||'';
+    // 已选任务不在列表里 = 失效选择；即使列表不足两项也要露出切换器，
+    // 让用户能看到并切走，而不是被旧选择卡在错误态。
+    const staleSelection=Boolean(selected)&&!tasks.some(t=>t.taskId===selected);
+    if (tasks.length < minCount && !staleSelection) return null;
+    return h('select', {className:'mt-work-picker', 'aria-label':'选择导师任务', value:selected, disabled:live.busy, onChange:e=>selectTask(e.target.value)},
       h('option', {value:''}, '当前任务'),
-      live.tasks.map(t=>h('option', {key:t.taskId, value:t.taskId}, (t.objective||'未命名任务').slice(0,28)+' · '+labelStatus(t.phase))));
+      staleSelection?h('option',{key:'stale-'+selected, value:selected, disabled:true}, '已失效任务 · 请重新选择'):null,
+      tasks.map(t=>h('option', {key:t.taskId, value:t.taskId}, (t.objective||'未命名任务').slice(0,28)+' · '+labelStatus(t.phase))));
   }
   const PRIMARY_ACTIONS=new Set(['mentor_task_approve','mentor_task_resume','mentor_task_continue','mentor_review_retry','mentor_task_on']);
   const scrollMemory=new Map();
   function mentorFocus(task, error) {
-    const stages = task.stages || [];
-    const runs = new Map();
-    for (const run of task.nodeRuns || []) {
-      const previous = runs.get(run.stageId);
-      if (!previous || (run.attempt || 0) >= (previous.attempt || 0)) runs.set(run.stageId, run);
-    }
+    const stages = (task.stages || []).filter(Boolean);
+    const runs = currentStageRuns(task);
     const done = stages.filter(s => runs.get(s.id)?.status === 'accepted').length;
     const active = stages.filter(s => ['running', 'in_progress', 'executing'].includes(runs.get(s.id)?.status));
     const next = task.nextStep?.text || '';
@@ -332,14 +339,48 @@
     return {title, label, tone, detail, done, total: stages.length, showIssues};
   }
 
+  const panelGlyphs = {
+    play: 'M7 4.8a1 1 0 0 1 1.5-.86l12 7.2a1 1 0 0 1 0 1.72l-12 7.2A1 1 0 0 1 7 19.2z',
+    speed: 'M3 18a10 10 0 1 1 18 0 M12 14l5-6 M5 13h1 M8 8l1 1 M12 6v1 M18 13h1 M13 15a1.5 1.5 0 1 1-3 0 1.5 1.5 0 1 1 3 0',
+    down: 'm6 9 6 6 6-6',
+    map: 'M2 9h6v6H2z M16 3h6v6h-6z M16 15h6v6h-6z M8 12h4V6h4 M12 12v6h4',
+    list: 'M4 6h.01 M4 12h.01 M4 18h.01 M9 6h12 M9 12h12 M9 18h12',
+    export: 'M12 3v12 M7 10l5 5 5-5 M4 15v5h16v-5',
+    bars: 'M4 19V9 M10 19V4 M16 19v-7 M22 19V7',
+    split: 'M5 4v16 M5 16c0-8 14 0 14-10 M16 6l3-3 3 3 M2 17l3 3 3-3',
+    clock: 'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0 M12 7v5l3 2',
+    pause: 'M8 6v12 M16 6v12',
+    minus: 'M5 12h14',
+    plus: 'M5 12h14 M12 5v14',
+
+    overview: 'M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z',
+    reviews: 'M9 4H6a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2h-3 M9 2h6v5H9z M8 13l3 3 5-5',
+    issues: 'M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0 M12 7v6 M12 17h.01',
+    agents: 'M14 8a4 4 0 1 1-8 0 4 4 0 0 1 8 0 M2 20c0-7 16-7 16 0 M17 5a3.5 3.5 0 0 1 0 6.5 M19 15q3 1 3 5',
+    archive: 'M3 4h18v4H3z M5 8v12h14V8 M10 12h4',
+    branch: 'M5 12h4c4 0 2-7 7-7h2 M5 12h13 M5 12h4c4 0 2 7 7 7h2',
+    arrow: 'M5 12h14 M13 6l6 6-6 6',
+    check: 'M5 12l4 4L19 6',
+    more: 'M5 12h.01 M12 12h.01 M19 12h.01',
+  };
+  function panelIcon(name, size = 16) {
+    return h('svg', {width:size, height:size, viewBox:'0 0 24 24', fill:name === 'play' ? 'currentColor' : 'none', stroke:'currentColor',
+      strokeWidth:name === 'more' ? 3.5 : 1.8, strokeLinecap:'round', strokeLinejoin:'round', 'aria-hidden':true},
+      h('path', {d:panelGlyphs[name]}));
+  }
+
   function FocusMark({tone}) {
-    return h('span', {className:'mt-focus-mark', 'data-tone':tone, 'aria-hidden':true}, h('i'), h('i'), h('i'));
+    return h('span', {className:'mt-focus-mark','data-tone':tone,'aria-hidden':true},
+      h('svg', {viewBox:'0 0 32 32',width:26,height:26,fill:'currentColor'},
+        h('path', {d:'M2 10.5 16 3l14 7.5L16 18z'}),
+        h('path', {opacity:.65,d:'m2 16 4-2.1L16 19l10-5.1 4 2.1-14 7.5z'}),
+        h('path', {opacity:.38,d:'m2 21.5 4-2.1 10 5.2 10-5.2 4 2.1L16 29z'})));
   }
 
   function FocusLead({focus}) {
+    const title = focus.title;
     return h('section', {className:'mt-focus-lead', 'data-tone':focus.tone},
-      h('p', {className:'mt-focus-label'}, focus.label),
-      h('h3', null, focus.title),
+      h('h3', {title}, title),
       focus.detail ? h('p', {className:'mt-focus-detail'}, focus.detail) : null);
   }
 

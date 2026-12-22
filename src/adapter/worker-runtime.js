@@ -12,7 +12,7 @@ import { isWriteToolName, extractWriteTargetPaths } from "../runtime/policy-casc
 import { globMatchesPath } from "../common.js";
 import { captureReceipts } from "../review/criterion-evidence.js";
 import { startWorkerWatchdog } from "../review/worker-policy.js";
-import { HANDLERS, publishWorkerSuccess, stageReportGated } from "../tools/handlers.js";
+import { HANDLERS, publishWorkerSuccess, stageReportGated, assertNoExclusiveTaskOp } from "../tools/handlers.js";
 import { ERR, MentorError } from "../errors.js";
 import { assertEvidenceSync } from "../review/evidence-check.js";
 import { readEvidenceText } from "../review/evidence-reader.js";
@@ -23,7 +23,7 @@ import { failure, recoverInterrupted } from "./action-guidance.js";
 import { S, TOOLS } from "./config-and-tools.js";
 import { loadCreateUserMessage } from "../runtime/host-message.js";
 import { runStagePrechecks, runAutoSyntaxPrechecks, runAutoSyntaxPrechecksAll } from "../runtime/prechecks.js";
-import { runStagePreGate, collectStagePrechecks } from "./stage-pipeline.js";
+import { runStagePreGate, collectStagePrechecks, buildStageAuditEntry } from "./stage-pipeline.js";
 import { summarizeModelRoute } from "../runtime/model-routing.js";
 import { applyEvidenceDirection, noteRecipients, recordTeamNote, teamContext } from "../runtime/team.js";
 import { scheduleTeam, requireWorkerAttempt } from "../runtime/team-runtime.js";
@@ -78,8 +78,13 @@ export function ownMentorRun(store, taskId, key, controller) {
   map.set(key, owner);
   return owner;
 }
+/**
+ * 释放一个执行者（复核 02）：dispose 超时/抛错不再只写日志——
+ * 成功返回 { status:"stopped" }，无法确认已停止返回 { status:"failed", stage:"dispose", error }，
+ * 且失败时保留 owner 追踪（不删除 owner），让上层 fail-closed 阻止替换任务。
+ */
 export async function releaseMentorRun(store, key, owner) {
-  if (!owner) return;
+  if (!owner) return { key: key ?? null, taskId: null, status: "no-runtime" };
   if (owner.handle && !owner.disposal) owner.disposal = (async () => {
     let timer;
     try {
@@ -91,28 +96,104 @@ export async function releaseMentorRun(store, key, owner) {
           timer = setTimeout(() => reject(new Error(`child disposal 超时 ${timeout}ms`)), timeout);
         }),
       ]);
+      return { ok: true, error: null };
     }
-    catch (error) { process.stderr.write("[dsh-mentor] child disposal: " + String(error?.message ?? error) + "\n"); }
+    catch (error) {
+      const message = String(error?.message ?? error);
+      process.stderr.write("[dsh-mentor] child disposal: " + message + "\n");
+      return { ok: false, error: message, timedOut: /超时/u.test(message) };
+    }
     finally { clearTimeout(timer); }
   })();
-  await owner.disposal;
+  let disposal = null;
+  try {
+    disposal = await owner.disposal;
+  } catch (error) {
+    disposal = { ok: false, error: String(error?.message ?? error) };
+  }
+  if (disposal && disposal.ok === false) {
+    // 无法确认停止：保留 owner 追踪，供后续重试/诊断；不把释放当成成功
+    return {
+      key: key ?? null,
+      taskId: owner.taskId ?? null,
+      status: "failed",
+      stage: "dispose",
+      error: disposal.error ?? "child-disposal-failed",
+      ...(disposal.timedOut ? { timedOut: true } : {}),
+    };
+  }
   const map = mentorRuntimeOwners.get(store);
   if (map?.get(key) === owner) map.delete(key);
+  return { key: key ?? null, taskId: owner.taskId ?? null, status: "stopped" };
 }
+
+/**
+ * 取消一个任务（或全部）的执行者（复核 02/03）：总是返回明确结果，不再以 undefined 冒充成功。
+ *   · 无执行者 → { ok:true, noRuntime:true, cancelled:0 }；
+ *   · 每个执行者：abort 抛错或 dispose 超时/抛错 → failed（保留追踪，不删除 owner）；
+ *   · 至少一个 failed → { ok:false, failed:n, error }，上层据此阻止替换任务；
+ *   · 返回值同时兼容旧 classifyRuntimeCancelResult（cancelled 数量 + noRuntime + ok/error）。
+ */
 export async function cancelMentorRuntime(store, taskId, reason = "task-stopped") {
   const queue = pendingMainReviews.get(store);
+  let pendingReviewsSettled = false;
   if (queue?.entries?.size && (taskId == null || [...queue.entries.values()].some(entry => entry.taskId === taskId))) {
     settlePendingReview(store, reason);
+    pendingReviewsSettled = true;
   }
   const owners = [...(mentorRuntimeOwners.get(store)?.values() ?? [])].filter((owner) => taskId == null || owner.taskId === taskId);
-  await Promise.all(owners.map(async (owner) => {
-    try { owner.controller.abort(new Error(reason)); }
-    catch (error) { process.stderr.write("[dsh-mentor] child abort: " + String(error?.message ?? error) + "\n"); }
-    await releaseMentorRun(store, owner.key, owner);
+  if (owners.length === 0) {
+    // 复核 03：没有助手/审查者时显式报 no-runtime，让上层区分「本来就没有可取消的运行者」和「取消成功」
+    return { ok: true, reason, cancelled: 0, stopped: 0, failed: 0, noRuntime: true, results: [], pendingReviewsSettled };
+  }
+  const results = await Promise.all(owners.map(async (owner) => {
+    const record = { key: owner.key ?? null, taskId: owner.taskId ?? null, status: "stopped", error: null };
+    try {
+      owner.controller.abort(new Error(reason));
+    } catch (error) {
+      const message = String(error?.message ?? error);
+      process.stderr.write("[dsh-mentor] child abort: " + message + "\n");
+      // abort 抛错说明无法确认该执行者已停止：不 abort 后仍继续释放，直接记为失败并保留追踪
+      record.status = "failed";
+      record.stage = "abort";
+      record.error = message;
+      return record;
+    }
+    try {
+      const released = await releaseMentorRun(store, owner.key, owner);
+      if (released?.status === "failed") {
+        record.status = "failed";
+        record.stage = released.stage ?? "dispose";
+        record.error = released.error ?? "child-release-failed";
+      }
+    } catch (error) {
+      record.status = "failed";
+      record.stage = "release";
+      record.error = String(error?.message ?? error);
+    }
+    return record;
   }));
   // Child continuations resume after releaseMentorRun; let their synchronous
   // finally/settlement writes join the persistence chains before draining.
-  if (owners.length) await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  const failed = results.filter((r) => r.status === "failed");
+  const stopped = results.filter((r) => r.status === "stopped");
+  return {
+    ok: failed.length === 0,
+    reason,
+    cancelled: stopped.length,
+    stopped: stopped.length,
+    failed: failed.length,
+    noRuntime: false,
+    results,
+    ...(failed.length > 0
+      ? {
+          error: failed.map((r) => `${r.taskId ?? r.key ?? "?"}:${r.stage ?? "cancel"}:${r.error ?? "failed"}`).join("; "),
+          failedResults: failed,
+        }
+      : {}),
+    pendingReviewsSettled,
+  };
 }
 export function assertRuntimeCurrent(store, taskId, planVersion) {
   if (store.shuttingDown) throw new MentorError(ERR.TASK_INACTIVE,"插件正在卸载");
@@ -500,6 +581,10 @@ export function createWorkerOrchestrator({
   tryFastFinalizeCompletion,
 } = {}) {
   function startTeam(ctx, store, agent) {
+    // 复核 04：任务回滚/导入等独占临界区期间排斥派工（团队调度入口同样要拦）
+    const startTask = store.get();
+    if (startTask?.id) assertNoExclusiveTaskOp(startTask.id, "派工");
+    const wave = { ids: new Set() };
     return scheduleTeam(ctx, store, agent, {
       delegate: HANDLERS.mentor_delegate_nodes,
       checkpoint: requestCheckpoint,
@@ -523,19 +608,21 @@ export function createWorkerOrchestrator({
         if (stagePre?.hostDiffResult?.ok) {
           const latestAfter = st.get();
           if (latestAfter?.id === curTask?.id && latestAfter.planVersion === curTask?.planVersion && !st.shuttingDown) {
-            const auditEntry = {
-              ...stagePre.hostDiffResult.audit,
-              currentSnapshot: stagePre.hostDiffResult.currentSnapshot,
-            };
-            st.set({
-              ...latestAfter,
-              lastDiffAudits: { ...(latestAfter.lastDiffAudits ?? {}), [reportArgs.stageId]: auditEntry },
-            });
+            // v2.5.1 P2-4：复用统一审计条目构造器，与主会话上报一样补齐 scopeDiffFingerprint，
+            // 避免助手自动上报后原样返工绕过零增量检查。
+            const stageDef = (latestAfter.stages ?? []).find((s) => s && s.id === reportArgs.stageId) ?? null;
+            const auditEntry = buildStageAuditEntry({ hostDiffResult: stagePre.hostDiffResult, stageDef });
+            if (auditEntry) {
+              st.set({
+                ...latestAfter,
+                lastDiffAudits: { ...(latestAfter.lastDiffAudits ?? {}), [reportArgs.stageId]: auditEntry },
+              });
+            }
           }
         }
         return res;
       },
-      run: runDelegation,
+      run: (ctx, store, exec, binding) => runDelegation(ctx, store, exec, binding, undefined, wave),
       spawn: spawnReviewer,
       continue: continueMain,
       canTryFastFinalize: (s) => canPrecheckFastFinalize(s, s.settings),
@@ -631,7 +718,7 @@ export function createWorkerOrchestrator({
     });
   }
 
-  async function runDelegation(ctx, store, exec, value, onSuccess) {
+  async function runDelegation(ctx, store, exec, value, onSuccess, wave = { ids: new Set() }) {
     const task = store.get();
     const main = exec?.agent;
     const planVersion = value.planVersion ?? task?.planVersion;
@@ -646,7 +733,17 @@ export function createWorkerOrchestrator({
       if (completed.value?.phase === "paused" && completed.value.point === "R5") {
         const stopping = cancelMentorRuntime(store, value.taskId, "worker-validation-failed");
         recoverInterrupted(store, "助手执行失败，任务已暂停");
-        await stopping;
+        const cancelOutcome = await stopping;
+        // 复核 02：取消/释放失败不再静默 —— 结果随回执暴露（无法确认停止的执行者仍保留追踪）
+        if (cancelOutcome?.ok === false) {
+          process.stderr.write("[dsh-mentor] worker-validation-failed 取消失败：" + String(cancelOutcome.error ?? "unknown") + "\n");
+          completed.value.runtimeCancel = {
+            ok: false,
+            failed: cancelOutcome.failed ?? null,
+            error: cancelOutcome.error ?? null,
+            results: cancelOutcome.results ?? [],
+          };
+        }
       }
       return completed;
     }
@@ -657,6 +754,23 @@ export function createWorkerOrchestrator({
     try {
       assertRuntimeCurrent(store, value.taskId, planVersion);
       if (!ctx?.agents?.create || !main?.session) throw new Error("host-agents-unavailable");
+      if (task.workspaceRoot && store.settings?.enableDiffAudit !== false &&
+          dispatch.some(item => !task.stageCheckpoints?.[item.stageId]?.ok)) {
+        // 同步登记本轮单节点派工，首次异步让出后统一采集。
+        for (const item of dispatch) wave.ids.add(item.stageId);
+        const { captureWorkspaceSnapshot } = await import("../runtime/workspace-diff.js");
+        const baseline = await (wave.snapshot ??= captureWorkspaceSnapshot({
+          workspaceRoot: task.workspaceRoot, taskId: task.id, stateDir: store.settings?.stateDir ?? "",
+          pin: true, ignorePaths: task.repoPolicy?.ignorePaths ?? [],
+          focusPaths: (task.stages ?? []).filter(s => wave.ids.has(s.id)).flatMap(s => s.writePaths ?? []),
+        }));
+        assertRuntimeCurrent(store, value.taskId, planVersion);
+        const live = store.get();
+        if (!baseline.ok || live.workspaceRoot !== task.workspaceRoot) throw new Error("worker-baseline-unavailable");
+        const stageCheckpoints = { ...live.stageCheckpoints };
+        for (const id of wave.ids) if (!stageCheckpoints[id]?.ok) stageCheckpoints[id] = baseline;
+        store.set({ ...live, stageCheckpoints });
+      }
       llm = await loadCreateUserMessage();
       if (typeof llm.createUserMessage !== "function") throw new Error("llm-unavailable");
       try { subagent = await import("@deepseek-ai/dsh-subagent"); } catch { /* metadata optional */ }

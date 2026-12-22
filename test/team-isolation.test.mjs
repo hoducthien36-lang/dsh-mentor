@@ -31,14 +31,35 @@ async function setup(t) {
   return { store, call, children, main, notices, plugin };
 }
 
-const wait = async predicate => {
-  for (let round = 0; round < 60; round++) {
+const wait = async (predicate, now = () => performance.now(), sleep = delay) => {
+  const start = now();
+  for (;;) {
     const value = predicate();
     if (value) return value;
-    await delay(10);
+    if (now() - start >= 10_000) break;
+    await sleep(10);
   }
-  assert.fail("workflow stalled");
+  assert.fail("workflow stalled after 10s waiting for " + predicate.toString());
 };
+test("B1-16 workflow deadline and predicate diagnostics", async () => {
+  let clock = 0;
+  const pending = () => false;
+  await assert.rejects(wait(pending, () => clock, async () => {
+    assert.ok(clock < 10_000);
+    clock = clock ? 10_000 : 9999;
+  }), error => {
+    assert.equal(clock, 10_000);
+    assert.equal(error.message, "workflow stalled after 10s waiting for " + pending.toString());
+    return true;
+  });
+  for (const threshold of [10, 800]) {
+    clock = 0;
+    const result = await wait(() => clock >= threshold && "ready", () => clock, async ms => { clock += ms; });
+    assert.equal(result, "ready");
+    assert.equal(clock, threshold);
+  }
+});
+
 const plan = {
   criteria: ["a","b","c"].map(id => ({id,text:id})),
   stages: ["a","b","c"].map(id => ({id,title:id,criterionIds:[id],dependsOn:id==="c"?["a"]:[]})),
@@ -72,6 +93,9 @@ test("A passes and C starts while B is still running, with direct handoff and fi
   assert.ok((await call("mentor_plan_submit",plan)).ok);
   await approve(fixture,store.get().reviewJobs.at(-1));
   const a=await worker(fixture,"a"), b=await worker(fixture,"b");
+  const checkpoints = store.get().stageCheckpoints;
+  assert.ok(checkpoints.a?.ok);
+  assert.equal(checkpoints.a.id, checkpoints.b.id);
   assert.match(a.guard({agent:a.agent,name:"ego_cli"}),/worker-tool-not-allowed/);
   assert.match(a.guard({agent:a.agent,name:"write"}),/worker-tool-not-allowed/);
   assert.equal(a.guard({agent:a.agent,name:"mentor_team_deliver"}),undefined);

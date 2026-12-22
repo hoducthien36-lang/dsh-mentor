@@ -25,6 +25,8 @@ export function computeDiffFingerprint(unifiedDiff = "", changedFiles = []) {
 
 /**
  * 检查返工阶段（attempt >= 2）是否相比上一轮审查提交了零代码增量（Zero-Delta）。
+ * 当基线或当前工作区快照被截断（如超大非 Git 仓触发 6,000 文件上限）或存在不可读项时，
+ * 差异集合无法覆盖窗口外文件，必须 fail-open 豁免，绝不可把「没扫到」当成「没改动」。
  */
 export function checkZeroDeltaSubmission({
   previousDiffAudit = null,
@@ -32,9 +34,42 @@ export function checkZeroDeltaSubmission({
   currentChangedFiles = [],
   attempt = 1,
   allowZeroDelta = false,
+  truncated = false,
+  incomplete = false,
+  scopeContentUnchanged = false,
 } = {}) {
   const currentFingerprint = computeDiffFingerprint(currentUnifiedDiff, currentChangedFiles);
-  if (allowZeroDelta || attempt < 2 || !previousDiffAudit?.diffFingerprint) {
+  const snapshotPartial = Boolean(
+    truncated ||
+    incomplete ||
+    previousDiffAudit?.truncated ||
+    previousDiffAudit?.incomplete,
+  );
+  if (snapshotPartial) {
+    return {
+      blocked: false,
+      isZeroDelta: false,
+      skippedReason: "snapshot-truncated-or-incomplete",
+      currentFingerprint,
+      previousFingerprint: previousDiffAudit?.diffFingerprint ?? null,
+      reason: null,
+    };
+  }
+  if (allowZeroDelta || attempt < 2) {
+    return { blocked: false, isZeroDelta: false, currentFingerprint, previousFingerprint: previousDiffAudit?.diffFingerprint ?? null };
+  }
+  if (!previousDiffAudit?.diffFingerprint) {
+    // v2.5.1 P2-4：上一轮审计缺范围指纹（旧版自动上报）时不再直接放行；
+    // 调用方若已用 scopeDigest 证明阶段负责文件内容完全未变，仍按零增量拦截。
+    if (scopeContentUnchanged === true) {
+      return {
+        blocked: true,
+        isZeroDelta: true,
+        currentFingerprint,
+        previousFingerprint: currentFingerprint,
+        reason: `第 ${attempt} 轮上报较上一轮阶段负责文件内容完全一致（Zero-Delta 指纹 ${currentFingerprint}；上一轮审计缺少范围指纹，按内容摘要兜底判定），已拦截空转重复送审；请真正修改代码或解决整改项后再上报。`,
+      };
+    }
     return { blocked: false, isZeroDelta: false, currentFingerprint, previousFingerprint: previousDiffAudit?.diffFingerprint ?? null };
   }
   const isZeroDelta = previousDiffAudit.diffFingerprint === currentFingerprint;

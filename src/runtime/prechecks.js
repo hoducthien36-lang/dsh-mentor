@@ -9,7 +9,7 @@
 
 import { execFile, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { lstatSync, realpathSync } from "node:fs";
+import { lstatSync, realpathSync, existsSync } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
 import * as nodeModule from "node:module";
 import path from "node:path";
@@ -555,7 +555,120 @@ const SCRUB_ENV_KEYS = new Set([
 
 const SECRET_ENV_KEY_RE = /(?:^|_)(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL|PRIVATE_KEY|AUTH_TOKEN|ACCESS_KEY)(?:$|_)|^(?:OPENAI_|ANTHROPIC_|DEEPSEEK_|GEMINI_|GITHUB_TOKEN|GH_TOKEN|NPM_TOKEN|AWS_SECRET|AWS_SESSION)/iu;
 
-export function scrubbedEnv({ scrubSecrets = false } = {}) {
+let cachedRealNode = null;
+
+function isUsableRealNodeBinary(candidate, currentExecPath) {
+  if (!candidate || typeof candidate !== "string") return false;
+  if (currentExecPath) {
+    try {
+      const candKey = process.platform === "win32" ? path.resolve(candidate).toLowerCase() : path.resolve(candidate);
+      const execKey = process.platform === "win32" ? path.resolve(currentExecPath).toLowerCase() : path.resolve(currentExecPath);
+      if (candKey === execKey) return false;
+    } catch {}
+  }
+  try {
+    const probeEnv = { ...process.env };
+    for (const k of Object.keys(probeEnv)) {
+      if (k.toUpperCase() === "ELECTRON_RUN_AS_NODE") delete probeEnv[k];
+    }
+    const probe = spawnSync(candidate, ["-v"], {
+      windowsHide: true,
+      encoding: "utf8",
+      timeout: 2500,
+      env: probeEnv,
+    });
+    return !probe.error && probe.status === 0 && /^v\d+\./u.test(String(probe.stdout ?? "").trim());
+  } catch {
+    return false;
+  }
+}
+
+function isElectronHostProcess(execPath = process.execPath) {
+  if (process.versions?.electron) return true;
+  if (!execPath || typeof execPath !== "string") return false;
+  const base = path.basename(execPath).toLowerCase();
+  return base === "electron" || base === "electron.exe" || base.includes("harness.exe");
+}
+
+/**
+ * 解析真正独立的 Node.js 可执行文件：
+ * 在 Electron 桌面宿主（如 Windows 下的 `DeepSeek Harness.exe`）中，`process.execPath` 指向 Electron 二进制，
+ * 直接拿它跑 `node --test` 会导致无环境变量时假退出 0、带 `ELECTRON_RUN_AS_NODE=1` 时清理临时目录触发 EPERM。
+ * 优先级：
+ *   1. 非 Electron 进程 → 直接返回 `process.execPath`；
+ *   2. Electron 进程 → 优先探测宿主自带的独立 Node（`resources/runtime/primary-runtime/dependencies/node/bin/node(.exe)` 等），
+ *      其次探测系统 `PATH` 上的 `node(.exe)`，校验 `-v` 输出 `v<major>.` 后缓存复用；
+ *   3. 仅在系统完全不存在独立 Node 时才降级回 `process.execPath` 并标记 `isElectronFallback: true`。
+ */
+export function resolveNodeExecutable({
+  isElectron = isElectronHostProcess(),
+  execPath = process.execPath,
+  resourcesPath = process.resourcesPath ?? "",
+  probe = null,
+  bypassCache = false,
+} = {}) {
+  const defaultIsElectron = isElectronHostProcess();
+  const useDefaultCache = !bypassCache && probe === null && isElectron === defaultIsElectron && execPath === process.execPath;
+  if (useDefaultCache && cachedRealNode) return cachedRealNode;
+
+  if (!isElectron) {
+    const res = { bin: execPath, isElectronFallback: false, source: "process-execPath" };
+    if (useDefaultCache) cachedRealNode = res;
+    return res;
+  }
+
+  const nodeName = process.platform === "win32" ? "node.exe" : "node";
+  const execDir = execPath ? path.dirname(execPath) : "";
+  const resourceDirs = [
+    resourcesPath,
+    execDir ? path.join(execDir, "resources") : "",
+    execDir ? path.resolve(execDir, "..", "Resources") : "",
+  ].filter(Boolean);
+
+  const fileCandidates = [];
+  for (const rDir of resourceDirs) {
+    fileCandidates.push(
+      path.join(rDir, "runtime", "primary-runtime", "dependencies", "node", "bin", nodeName),
+      path.join(rDir, "runtime", "primary-runtime", "dependencies", "node", nodeName),
+      path.join(rDir, "node", "bin", nodeName),
+      path.join(rDir, "node", nodeName),
+    );
+  }
+  if (execDir) {
+    fileCandidates.push(path.join(execDir, nodeName));
+  }
+
+  const checkBin = typeof probe === "function"
+    ? (cand) => Boolean(probe(cand))
+    : (cand) => isUsableRealNodeBinary(cand, execPath);
+
+  const tried = new Set();
+  for (const cand of fileCandidates) {
+    const key = process.platform === "win32" ? cand.toLowerCase() : cand;
+    if (tried.has(key)) continue;
+    tried.add(key);
+    if (typeof probe !== "function" && !existsSync(cand)) continue;
+    if (checkBin(cand)) {
+      const res = { bin: cand, isElectronFallback: false, source: "bundled-node" };
+      if (useDefaultCache) cachedRealNode = res;
+      return res;
+    }
+  }
+
+  for (const pathBin of process.platform === "win32" ? ["node.exe", "node"] : ["node"]) {
+    if (checkBin(pathBin)) {
+      const res = { bin: pathBin, isElectronFallback: false, source: "path-node" };
+      if (useDefaultCache) cachedRealNode = res;
+      return res;
+    }
+  }
+
+  const fallback = { bin: execPath, isElectronFallback: true, source: "electron-fallback" };
+  if (useDefaultCache) cachedRealNode = fallback;
+  return fallback;
+}
+
+export function scrubbedEnv({ scrubSecrets = false, resolvedNode = null } = {}) {
   const env = { ...process.env };
   // Windows 环境变量大小写不敏感，必须按大写统一剔除防 Node_Options 绕过；
   // v2.0 M0 (B4)：执行仓库自定义命令时同步剔除宿主 API Key/Token/Secret 环境变量，防凭据外泄。
@@ -569,8 +682,26 @@ export function scrubbedEnv({ scrubSecrets = false } = {}) {
     }
   }
   env.GIT_TERMINAL_PROMPT = "0";
-  // Electron 宿主（DSH Desktop）下 process.execPath 是 Electron 二进制，必须加 ELECTRON_RUN_AS_NODE=1
-  if (process.versions?.electron) env.ELECTRON_RUN_AS_NODE = "1";
+  const resolved = resolvedNode ?? resolveNodeExecutable();
+  if (resolved.isElectronFallback) {
+    // 仅在系统无独立 Node、被迫回落 Electron 二进制时设置 ELECTRON_RUN_AS_NODE=1
+    env.ELECTRON_RUN_AS_NODE = "1";
+  } else {
+    for (const key of Object.keys(env)) {
+      if (key.toUpperCase() === "ELECTRON_RUN_AS_NODE") delete env[key];
+    }
+    // Electron 桌面宿主下将解析到的独立 Node 所在目录前置进 PATH，确保 shell precheck（如 `node --test`）也命中真 Node
+    if (resolved.source === "bundled-node" && path.isAbsolute(resolved.bin)) {
+      const nodeDir = path.dirname(resolved.bin);
+      const pathKeyName = Object.keys(env).find((k) => k.toUpperCase() === "PATH") || "PATH";
+      const curPath = String(env[pathKeyName] ?? "");
+      const parts = curPath.split(path.delimiter).filter(Boolean);
+      const already = parts.some((p) => (process.platform === "win32" ? p.toLowerCase() === nodeDir.toLowerCase() : p === nodeDir));
+      if (!already) {
+        env[pathKeyName] = curPath ? `${nodeDir}${path.delimiter}${curPath}` : nodeDir;
+      }
+    }
+  }
   return env;
 }
 
@@ -591,8 +722,8 @@ export function checkJsSyntaxFromSource(source, filename = "check.js") {
       return { ok: false, stderr: String(err?.message ?? err) };
     }
   }
-  // ESM 走隔离 node --input-type=module --check（stdin 传入源码，不依赖 package.json type 字段，绝不执行代码）
-  const res = spawnSync(process.execPath, ["--input-type=module", "--check"], {
+  // ESM 走隔离独立 node --input-type=module --check（stdin 传入源码，不依赖 package.json type 字段，绝不执行代码）
+  const res = spawnSync(resolveNodeExecutable().bin, ["--input-type=module", "--check"], {
     input: code,
     encoding: "utf8",
     windowsHide: true,
@@ -681,7 +812,7 @@ function checkEsmSyntaxAsync(code, timeoutMs = 5000) {
     };
     let child;
     try {
-      child = spawn(process.execPath, ["--input-type=module", "--check"], {
+      child = spawn(resolveNodeExecutable().bin, ["--input-type=module", "--check"], {
         windowsHide: true,
         env: scrubbedEnv({ scrubSecrets: true }),
         stdio: ["pipe", "pipe", "pipe"],
@@ -1001,7 +1132,7 @@ export async function runAutoSyntaxPrechecks({
         stderr: esmCheck.stderr,
       };
     } else {
-      out = await binaryRunner(process.execPath, ["--check", absCheck.cwd], {
+      out = await binaryRunner(resolveNodeExecutable().bin, ["--check", absCheck.cwd], {
         cwd: cwdCheck.cwd,
         timeoutMs: perFileTimeout,
       });
@@ -1327,9 +1458,9 @@ export async function runScopedChangedTestPrechecks({
     let bin = null;
     let args = [];
     if (t.runnerKind === "node-test") {
-      // 仅当文件使用 node:test 时自动跑 node --test，避免把 vitest/jest 文件误当 node:test 报错
+      // 仅当文件使用 node:test 时自动跑真实 node --test（避开 Electron Harness.exe 假通过 / EPERM）
       if (!/from\s+["']node:test["']|require\s*\(\s*["']node:test["']\s*\)/u.test(fileContent)) continue;
-      bin = process.execPath;
+      bin = resolveNodeExecutable().bin;
       args = ["--test", "--test-force-exit", t.abs];
     } else if (t.runnerKind === "py-test") {
       // 优先使用标准库 unittest 跑纯 unittest 测试文件，避免未装 pytest 时误报

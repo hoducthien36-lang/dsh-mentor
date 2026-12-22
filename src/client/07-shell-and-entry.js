@@ -1,13 +1,14 @@
   function ComposerBar() {
     const live=useLiveState(), task=live.task;
     const [open,setOpen]=React.useState(barOpenState.open);
-    const [expanded,setExpanded]=React.useState(()=>{try{return localStorage.getItem('dsh-mentor:collapsed')==='open';}catch{return false;}});
-    const [tab,setTab]=React.useState('overview');
+    const [expanded,setExpanded]=React.useState(()=>{try{return localStorage.getItem('dsh-mentor:collapsed')!=='closed';}catch{return false;}});
+    const [tab,selectTab]=React.useState('overview');
     const [savedAppearance,setAppearance]=React.useState(readPanelAppearance);
     const reducedTransparency = useReducedTransparency();
     const appearance = reducedTransparency && savedAppearance.followSystemTransparency
       ? {...savedAppearance, transparency:0, blur:0} : savedAppearance;
     const [showAppearance,setShowAppearance]=React.useState(false);
+    const setTab = target => { setShowAppearance(false); selectTab(target); };
     const [closingId,setClosingId]=React.useState(null);
     const [showClosed,setShowClosed]=React.useState(false);
     const drafts=React.useRef(new Map());
@@ -52,6 +53,12 @@
             h('span',{className:'mt-callout-text'},'已归档「'+(undoArchive.objective||undoArchive.taskId)+'」'),
             h('button',{type:'button',className:'mt-btn-link',disabled:live.busy,onClick:async()=>{const r=await runControl('mentor_task_restore',{taskId:undoArchive.taskId,revision:undoArchive.revision,enforceUndoWindow:true});if(r?.ok)focusLater('mt-work-expand');}},'撤销归档')))
       : null;
+    const pendingNotice = live.pendingOperation
+      ? h('div',{className:'mt-stale-notice','data-pending-op':live.pendingOperation.id||'1',role:'status'},
+          h('span',null,pendingOperationText(live)),
+          h('button',{type:'button',className:'mt-btn-text',onClick:refreshLive},'刷新确认'),
+          h('button',{type:'button',className:'mt-btn-text',onClick:()=>publishLive({pendingOperation:null})},'知道了'))
+      : null;
     React.useEffect(()=>{try{
       document.documentElement.setAttribute('data-mt-bar',open?'rendered':'hidden');
       globalThis.__mtDiag={...(globalThis.__mtDiag||{}),bar:open?'rendered':'hidden',taskId:task?.taskId||null,phase:task?.phase||null,revision:task?.revision??null,uiBuild:'20261125-v9-pro'};
@@ -68,13 +75,19 @@
     };
     if(!hasTask)return h(ComposerSurface,{className:'mt-work mt-work-empty-card','aria-label':'导师任务',appearance,open,onKeyDown:onPanelKey},
       h('div',{className:'mt-work-top'},
-        h('span',{className:'mt-work-logo','aria-hidden':true},'M'),
+        h(FocusMark,{tone:live.error?'error':'normal'}),
         h('strong',{className:'mt-work-title'},'导师任务'),
         h(TaskPicker,{live,minCount:1}),
         h('div',{className:'mt-work-empty-tools'},refreshButton(),appearanceButton)),
       appearanceSettings,
       undoBanner,
-      empty(live.error ? '读取任务失败：'+live.error : live.loaded ? '暂无导师任务，在对话中说明目标即可开始。' : '正在读取任务…'));
+      pendingNotice,
+      h('div',{className:'mt-start',role:live.error?'alert':'status'},
+        live.error ? h('p',{className:'mt-work-error'},'读取任务失败：'+live.error)
+          : live.loaded ? h(React.Fragment,null,
+              h('strong',null,'暂无导师任务'),
+              h('p',null,'在下方输入目标，在这里跟进计划和进度。'))
+            : h('p',null,'正在读取任务…')));
     const toggle=()=>{const next=!expanded;if(!next){collapse();return;}setExpanded(true);try{localStorage.setItem('dsh-mentor:collapsed','open');}catch{}};
     const allowed=task.nextStep?.allowedActions||[];
     const canContinue=task.enabled!==false && ['active','planning','reviewing'].includes(task.phase) && !['REVIEW_FAILED','REVIEW_IN_PROGRESS','WORK_IN_PROGRESS'].includes(task.nextStep?.code);
@@ -105,33 +118,41 @@
     const focus = mentorFocus(task, statusError);
     const objective = task.objective || '导师任务';
     const bodyKey = (taskKey || 'task') + ':' + tab;
+    const currentProfile = task.v21?.efficiencyProfile ||
+      ({strict:'strict', express:'turbo'}[task.rigor?.tier] || 'balanced');
     const actionButton = ([action, title]) => h('button', {
       key:action, type:'button', disabled:live.busy,
       className:!showIssues && action === primaryAction ? 'mt-ctrl-primary' : action === 'mentor_task_off' ? 'mt-ctrl-subtle' : undefined,
       onClick:() => runControl(action),
-    }, title);
+    }, action === primaryAction && !showIssues ? panelIcon('play',14) : null, title);
     const showIssues = focus.showIssues && tab !== 'issues';
     const primary = showIssues ? null : controls.find(([a]) => a === primaryAction);
     const secondary = controls.filter(([a]) => !primary || a !== primary[0]);
     return h(ComposerSurface,{className:'mt-work mt-focus','aria-label':'导师任务','data-phase':task.phase,appearance,open,onKeyDown:onPanelKey},
-      h('div',{className:'mt-work-top'},
-        h('button',{type:'button',id:'mt-work-expand',className:'mt-work-expand',onClick:toggle,'aria-expanded':expanded,title:objective,
+      h('div',{className:'mt-mast','data-tone':focus.tone},
+        h('div',{className:'mt-work-top'},
+        h('button',{type:'button',id:'mt-work-expand',className:'mt-work-expand',onClick:toggle,'aria-expanded':expanded,title:[objective,focus.detail].filter(Boolean).join(' · '),
           'aria-label':(expanded?'收起任务详情':'展开任务详情')+' · '+objective+' · '+focus.title},
           h(FocusMark,{tone:focus.tone}),
-          h('span',{className:'mt-work-title'},expanded ? objective : focus.title),
+          h('span',{className:'mt-work-title'},expanded ? (objective === focus.title ? '导师任务' : objective) : focus.title),
+          expanded ? h('span',{className:'mt-phase-label'},focus.label) : null,
           !expanded && objective !== focus.title ? h('span',{className:'mt-focus-sr'},objective) : null,
-          focus.total ? h('span',{className:'mt-work-count','aria-label':'已完成 '+focus.done+' 个阶段，共 '+focus.total+' 个阶段'},focus.done+'/'+focus.total) : null,
+          focus.total ? h('span',{className:'mt-work-count','aria-label':'已完成 '+focus.done+' 个阶段，共 '+focus.total+' 个阶段'},
+            h('span',{className:'mt-progress-ring','aria-hidden':true,style:{'--mt-done':(100*focus.done/focus.total)+'%'}}),
+            focus.done+'/'+focus.total) : null,
           h('span',{className:'mt-work-chev','aria-hidden':true}))),
-      h('div',{className:expanded && tab !== 'overview' && statusError ? 'mt-work-next' : 'mt-work-next mt-focus-sr',role:'status'},
+      expanded ? h(FocusLead,{focus}) : null),
+      h('div',{className:'mt-work-next mt-focus-sr',role:'status'},
         h('span',null,focus.label+' · '+focus.title)),
       undoBanner,
+      pendingNotice,
       expanded?h(React.Fragment,null,
         h('nav',{className:'mt-work-tabs','aria-label':'任务视图'},
           h('div',{className:'mt-work-tablist',role:'tablist','aria-label':'任务视图',onKeyDown:onTabKey},tabs.map(t=>h('button',{
             key:t.id,id:'mt-tab-'+t.id,type:'button',role:'tab',
             className:tab===t.id?'selected':'','aria-selected':tab===t.id,'aria-controls':'mt-tabpanel',
             tabIndex:tab===t.id?0:-1,onClick:()=>setTab(t.id)},
-            t.label,
+            panelIcon(t.id,15),t.label,
             t.dot?h('span',{className:'mt-tab-dot','aria-hidden':true}):null,
             t.count?h('span',{className:'mt-tab-n'+(t.warn?' mt-tab-n-warn':'')},t.count):null))),
           h(TaskPicker,{live,minCount:2})),
@@ -148,7 +169,7 @@
           tab==='agents'?h(ParticipantCards,{task})
             :tab==='reviews'?h(ReviewContent,{task,busy:live.busy})
             :tab==='issues'?h(IssueContent,{task,busy:live.busy,closingId,setClosingId,draftsRef:drafts,showClosed,setShowClosed})
-            :h(OverviewContent,{task,busy:live.busy,onSwitchTab:setTab,focus})),
+            :h(OverviewContent,{task,busy:live.busy,onSwitchTab:setTab,footerAction:primary?.[0]})),
         appearanceSettings,
         h('footer',{className:'mt-work-footer'},
           live.staleNotice?h('div',{className:'mt-stale-notice',role:'status'},
@@ -157,11 +178,21 @@
           h('div',{className:'mt-work-foot-row'},
             h('div',{className:'mt-focus-tools'},
               appearanceButton, refreshButton(),
+              taskKey && !['archived','completed'].includes(task.phase)
+                ? h('label',{className:'mt-v21-profile-switch','data-v21-profile':currentProfile},
+                    panelIcon('speed',16),
+                    h('select', {value:currentProfile, disabled:live.busy, 'aria-label':'执行模式',
+                      onChange:event=>runControl('mentor_profile_set',{profile:event.target.value})},
+                      h('option',{value:'balanced'},'平衡'),
+                      h('option',{value:'turbo'},'极速'),
+                      h('option',{value:'strict'},'严格')),
+                    panelIcon('down',12))
+                : null,
               live.busy ? h('span',{className:'mt-work-muted',role:'status'},'处理中…') : null),
             h('div',{className:'mt-work-controls'},
               showIssues ? h('button',{type:'button',className:'mt-ctrl-primary',onClick:()=>{setTab('issues');focusLater('mt-tab-issues');}},'查看问题') : primary ? actionButton(primary) : null,
               secondary.length ? h('details',{className:'mt-focus-secondary'},
-                h('summary',null,'更多操作'),
+                h('summary',{'aria-label':'更多操作',title:'更多操作'},panelIcon('more',18)),
                 h('div',null,secondary.map(actionButton))) : null)))):null);
   }
 
@@ -224,9 +255,9 @@
       setNotice(r?.ok?'已归档任务':r?.error?.message||'归档失败');
     };
     return h('span',{className:'mt-header-actions'},
-      h('button',{type:'button',className:'mt-toggle'+(open?' mt-toggle-on':''),'aria-label':open?'隐藏导师任务面板':'显示导师任务面板','aria-pressed':open,'aria-expanded':open,'data-mentor-toggle':'',onClick:event=>barOpenState.toggle(event.currentTarget)},'导师模式'),
-      h('button',{type:'button',className:'mt-toggle mt-clear'+(confirming?' mt-clear-confirm':''),disabled:!task||task.phase==='archived'||live.busy,'aria-label':confirming?'确认归档当前导师任务':'归档当前导师任务',title:task?'归档当前选中任务，保留记录':'没有可归档任务',onClick:clear},live.action==='mentor_task_clear'?'归档中…':confirming?'确认归档？':'Clear'),
-      notice||activeControlError(live)||live.error?h('span',{className:'mt-toast',role:'status'},notice||activeControlError(live)||live.error):null);
+      h('button',{type:'button',className:'mt-toggle'+(open?' mt-toggle-on':''),'aria-label':open?'隐藏导师任务面板':'显示导师任务面板','aria-pressed':open,'aria-expanded':open,'data-mentor-toggle':'',onClick:event=>barOpenState.toggle(event.currentTarget)},panelIcon('branch',16),'导师模式'),
+      h('button',{type:'button',className:'mt-toggle mt-clear'+(confirming?' mt-clear-confirm':''),disabled:!task||task.phase==='archived'||live.busy,'aria-label':confirming?'确认归档当前导师任务':'归档当前导师任务',title:task?'归档当前选中任务，保留记录':'没有可归档任务',onClick:clear},live.action==='mentor_task_clear'?'归档中…':confirming?'确认归档？':panelIcon('archive',15)),
+      notice||pendingOperationText(live)||activeControlError(live)||live.error?h('span',{className:'mt-toast',role:'status'},notice||pendingOperationText(live)||activeControlError(live)||live.error):null);
   }
 
   /**
@@ -925,6 +956,10 @@
     readPanelAppearance,
     DEFAULT_PANEL_APPEARANCE,
     runControl,
+    selectTask,
+    refreshLive,
+    isTaskNotFoundError,
+    pendingOperationText,
     getLiveState: () => liveState.value,
     IssueContent,
     OverviewContent,

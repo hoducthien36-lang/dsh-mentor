@@ -27,7 +27,10 @@
     if (!(ms > 0)) return promise;
     return new Promise((resolve, reject) => {
       const t = setTimeout(() => {
-        reject(new Error(`${label} 取数超时（${ms}ms）`));
+        const err = new Error(`${label} 取数超时（${ms}ms）`);
+        err.code = "E_TIMEOUT";
+        err.timeout = true;
+        reject(err);
       }, ms);
       promise.then(
         (v) => {
@@ -40,6 +43,33 @@
         },
       );
     });
+  }
+
+  /**
+   * 明确的任务不存在错误（旧选择失效）与普通网络错误分开处理：
+   * 只有服务端明确说任务不存在/未加载时才清空失效选择；网络抖动保留现有重试。
+   */
+  function isTaskNotFoundError(envOrError) {
+    const error = envOrError && envOrError.error ? envOrError.error : envOrError;
+    if (!error) return false;
+    const code = typeof error.code === "string" ? error.code : "";
+    if (code === "E_TASK_NOT_FOUND" || code === "TASK_NOT_FOUND") return true;
+    const msg = String(error.message ?? error ?? "");
+    // 只认定「任务」为主语的明确不存在错误；泛化 E_NOT_FOUND / 其它对象未找到不算。
+    return (
+      /任务不存在/.test(msg) ||
+      /任务尚未加载/.test(msg) ||
+      /task[_\s-]*not[_\s-]*found/i.test(msg)
+    );
+  }
+
+  function isTimeoutError(err) {
+    return Boolean(
+      err &&
+        (err.timeout === true ||
+          err.code === "E_TIMEOUT" ||
+          /取数超时/.test(String(err.message ?? err))),
+    );
   }
 
   function fetchState(ctx, selection = {}) {
@@ -77,14 +107,31 @@
         }
         throw err;
       })
-      .then(normalizeState)
-      .catch((err) => ({
-        ok: false,
-        error: {
-          code: "E_FETCH_FAILED",
-          message: String((err && err.message) ?? err),
-        },
-      }));
+      .then((env) => {
+        const normalized = normalizeState(env);
+        if (normalized && normalized.ok !== true && isTaskNotFoundError(normalized)) {
+          return {
+            ...normalized,
+            error: {
+              ...(normalized.error || {}),
+              code: "E_TASK_NOT_FOUND",
+              message:
+                normalized.error?.message || "任务不存在或尚未加载，请刷新任务列表",
+            },
+          };
+        }
+        return normalized;
+      })
+      .catch((err) => {
+        const message = String((err && err.message) ?? err);
+        return {
+          ok: false,
+          error: {
+            code: isTaskNotFoundError({ message }) ? "E_TASK_NOT_FOUND" : "E_FETCH_FAILED",
+            message,
+          },
+        };
+      });
   }
 
   /**
@@ -99,19 +146,31 @@
    * @param {object} [params]
    * @returns {Promise<{ok:boolean, value?:object, error?:{code:string,message:string,details?:object}}>}
    */
+  let operationSeq = 0;
+  function nextOperationId() {
+    operationSeq += 1;
+    return `op-${Date.now().toString(36)}-${operationSeq.toString(36)}`;
+  }
+
   function callCommand(ctx, action, params = {}) {
+    const operationId =
+      typeof params?.operationId === "string" && params.operationId
+        ? params.operationId
+        : nextOperationId();
+    const requestParams = { ...params, operationId };
     const connection =
       ctx && typeof ctx.get === "function" ? ctx.get("connection") : undefined;
     if (!connection || !connection.rpc || typeof connection.rpc.call !== "function") {
       return Promise.resolve({
         ok: false,
-        error: { code: "E_NO_CONNECTION", message: "connection 服务不可用" },
+        operationId,
+        error: { code: "E_NO_CONNECTION", message: "connection 服务不可用", operationId },
       });
     }
     const run = (channel, method) => {
       let pending;
       try {
-        pending = connection.rpc.call(channel, method, { action, params });
+        pending = connection.rpc.call(channel, method, { action, params: requestParams });
       } catch (err) {
         return Promise.reject(err);
       }
@@ -120,25 +179,49 @@
     return run("/api", "mentor/state")
       .catch((err) => {
         const msg = String((err && err.message) ?? err);
+        if (isTimeoutError(err)) throw err;
         if (/HTTP 404\b/.test(msg) || /\b404\b/.test(msg)) {
           return run("/mentor", "state");
         }
         throw err;
       })
       .then((raw) => {
-        if (raw && typeof raw === "object" && "ok" in raw) return raw;
+        if (raw && typeof raw === "object" && "ok" in raw) {
+          return { ...raw, operationId };
+        }
         return {
           ok: false,
-          error: { code: "E_BAD_RESPONSE", message: "控制响应形状异常" },
+          operationId,
+          error: { code: "E_BAD_RESPONSE", message: "控制响应形状异常", operationId },
         };
       })
-      .catch((err) => ({
-        ok: false,
-        error: {
-          code: "E_COMMAND_FAILED",
-          message: String((err && err.message) ?? err),
-        },
-      }));
+      .catch((err) => {
+        if (isTimeoutError(err)) {
+          // 超时只结束等待，不撤销后台操作；不能当成确定失败。
+          // 带操作 ID 返回，由调用方按 ID 记录并在后续状态刷新里确认结果。
+          return {
+            ok: false,
+            pending: true,
+            operationId,
+            error: {
+              code: "E_COMMAND_TIMEOUT",
+              message: `操作结果待确认（操作 ID ${operationId}）：请求超时，后台可能仍在执行，请稍后核对任务状态`,
+              operationId,
+              pending: true,
+            },
+          };
+        }
+        const message = String((err && err.message) ?? err);
+        return {
+          ok: false,
+          operationId,
+          error: {
+            code: isTaskNotFoundError({ message }) ? "E_TASK_NOT_FOUND" : "E_COMMAND_FAILED",
+            message,
+            operationId,
+          },
+        };
+      });
   }
 
   /* ================================================================== *
@@ -377,7 +460,7 @@
     if (status === "accepted" || status === "passed") return "ok";
     if (status === "rework" || status === "rejected" || status === "awaiting-integration") return "warn";
     if (status === "reported" || status === "provisional" || status === "reviewing") return "live";
-    if (status === "running" || status === "in_progress") return "live";
+    if (status === "running" || status === "in_progress" || status === "executing") return "live";
     return "wait";
   }
 
@@ -394,6 +477,11 @@
         "awaiting-integration": "待核对",
         running: "执行中",
         in_progress: "执行中",
+        executing: "执行中",
+        paused: "已暂停",
+        stopped: "已停止",
+        failed: "失败",
+        blocked: "受阻",
         pending: "待开始",
       }[status] || "待开始"
     );

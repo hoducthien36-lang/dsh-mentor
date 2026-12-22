@@ -234,6 +234,20 @@ export function applyEvidenceDirection(store, note) {
   return { ...route, running: change.running };
 }
 
+/**
+ * 团队调度已接手、但还没落成可观察审查作业的阶段（交付待上报 / 已上报待送审 / 推测待定审阅）。
+ * 这些阶段由 scheduleTeam 的 settle 自动核对、上报并派发审查，主会话不需要介入。
+ * 只认 team 批次（scheduleTeam 派发时打 team:true），人工派工的 awaiting-integration 仍归主会话。
+ */
+export function teamSettlingStages(task) {
+  if (!task?.team?.enabled) return [];
+  const teamBatches = new Set((task.delegations ?? []).filter(batch => batch?.team === true).map(batch => batch.batchId));
+  return (task.nodeRuns ?? [])
+    .filter(run => run?.batchId && teamBatches.has(run.batchId) &&
+      ["awaiting-integration", "reported", "provisional"].includes(run.status))
+    .map(run => run.stageId);
+}
+
 export function teamAttention(task) {
   if (!task?.team?.enabled) return null;
   const action = (owner, text, waiting = false) => ({ owner, text, waiting });
@@ -263,6 +277,8 @@ export function teamAttention(task) {
   if (pending.length) return action("reviewer", "独立审查中：" + pending.map(j => j.stageId).join("、"), true);
   const held = Object.entries(task.team.directions ?? {}).filter(([,entry]) => entry.hold);
   if (held.length) return action("user", "阶段已暂缓，等待调整方向：" + held.map(([id]) => id).join("、"));
+  const settling = teamSettlingStages(task);
+  if (settling.length) return action("worker", "阶段结果交接中：" + settling.join("、"), true);
   return action("main", task.phase === "planning" ? "主会话准备执行计划" : "主会话核对下一步");
 }
 

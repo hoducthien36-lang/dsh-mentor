@@ -2,6 +2,22 @@
 
 All notable changes to `dsh-mentor` are documented in this file.
 
+## [2.5.2] - 2026-12-22
+
+### Electron Desktop Node Prechecks, Giant-Repo BFS Subtree Scanner, Multi-Round Persistence/Takeover/Passport Hardening & Client UI Refresh
+- **Electron Desktop Real-Node Resolution (`src/runtime/prechecks.js`, `src/runtime/diff-mutation.js`, `src/adapter/slash-commands.js`)**:
+  - Added `resolveNodeExecutable()` to detect Electron desktop hosts (`process.versions.electron` / `DeepSeek Harness.exe`), prioritize bundled standalone `node.exe` (`resources/runtime/primary-runtime/dependencies/node/bin/node(.exe)`) and system `PATH` `node`, strip `ELECTRON_RUN_AS_NODE` during probing and child execution, prepend bundled `node` bin dir to `PATH` for shell prechecks, and fall back to `ELECTRON_RUN_AS_NODE=1` only when no standalone Node exists anywhere.
+  - Eliminated fake exit-0 runs (without `ELECTRON_RUN_AS_NODE`) and Windows `EPERM` temp-dir cleanup failures (under `ELECTRON_RUN_AS_NODE=1`) across `runScopedChangedTestPrechecks`, `runAutoSyntaxPrechecks`, ESM syntax checks, diff-scoped mutation runs, and CLI runner validation.
+- **Giant Non-Git Workspace Scanner & Truncated Zero-Delta Guard (`src/runtime/workspace-diff.js`, `src/runtime/verification-intel.js`, `src/adapter/stage-pipeline.js`, `src/runtime/policy-cascade.js`, `lib/index.js`)**:
+  - Replaced DFS `readdir` with streaming BFS `opendir`, raised `MAX_SCAN_FILES` to `20_000`, added per-dir (`1_000`) + depth-2 subtree (`2_000`) + depth-1 top-dir (`8_000`) budgets, `focusPaths` priority scanning, `.mentorignore` + policy `ignorePaths` support (separately tracked for consistent rollback comparison), and parent-directory rollup in `cappedDirs` so giant artifact subtrees (e.g. `out/02-pak/locales__*`) never starve sibling directories.
+  - Made `checkZeroDeltaSubmission` fail-open whenever snapshots are `truncated` or `incomplete`, and scoped zero-delta fingerprinting to stage-owned `writePaths` with verified worker receipt attribution (`scopeDiffFingerprint`).
+- **Multi-Round Full-Chain Resilience Hardening (`B1` / `DR` / `R3` / `R3b` / `R3c` / `R3d`)**:
+  - Hardened cross-session ownership, startup deduplication, deterministic dual-copy owner selection, unique archive naming, exclusive task operation ledger (`withOperation`), and persisted RPC failure reporting (`ERR.PERSIST_FAILED`) across `src/runtime/session-stores.js`, `src/persist/store.js`, `src/adapter/store-factory.js`, `src/rpc/command.js`, and `src/tools/handlers.js`.
+  - Hardened Task Passport export/verify/import, `phase-writer` atomic restore, team runtime scheduling (no premature main-session wake), rollback sibling-stage attribution & successor checkpoint cleanup (`src/runtime/task-passport.js`, `src/runtime/phase-writer.js`, `src/adapter/admin-actions.js`, `src/adapter/worker-runtime.js`, `src/runtime/team-runtime.js`, `src/runtime/checkpoints.js`).
+- **Client UI Refresh, Motion Restoration & Real Browser E2E (`src/client/02..07`, `lib/client.js`)**:
+  - Polished Mind-Map Studio layout, live panels, terminal-state handling, and restored explicit `paper` Genie zoom animation under Windows `MinAnimate=0` (`prefers-reduced-motion: reduce`) plus smooth `.mt-mm-canvas` zoom transitions.
+  - Added real headless Chrome CDP E2E suite (`test/client-e2e.test.mjs`) alongside 7 behavioral regression suites (`test/b1-regression.test.mjs`, `test/dr-regression.test.mjs`, `test/re-review.test.mjs`, `test/review3.test.mjs`, `test/r3b.test.mjs`, `test/r3c.test.mjs`, `test/r3d.test.mjs`) and `CK-40`..`CK-44` (**81 test files / 922 tests passing**, `6/6` benchmark PASS).
+
 ## [2.5.1] - 2026-12-07
 
 ### Full 35/35 Static-Audit & Independent Red-Team Hardening
