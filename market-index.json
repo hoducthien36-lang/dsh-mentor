@@ -70,6 +70,18 @@
       },
       "versions": [
         {
+          "version": "2.5.2",
+          "publishTimestamp": 1797925524,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/hoducthien36-lang/dsh-mentor.git",
+            "commit": "31ff5d433c2da815d7339507f82367b0cb1cd5ae"
+          },
+          "engines": {
+            "dsh": ">=0.2.1"
+          }
+        },
+        {
           "version": "2.5.1",
           "publishTimestamp": 1796607323,
           "source": {
